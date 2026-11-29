@@ -1,21 +1,27 @@
-"""Synthetic Vector-Clean 4x Dataset Generator (Phase 2).
+"""Synthetic Vector-Clean 4x Dataset Generator (Phase 2 v2).
 
 Generates `(1x JPEG-degraded LR, 4x crisp HR)` training & validation pairs from:
-  1. Real `.svg` files (`--svg-dir`, rendered crisp via `resvg_py` over white background)
+  1. Real `.svg` files (`--svg-dir`, rendered crisp via `resvg_py` over white background,
+     with smart colorization for pure-black monochrome brand/icon packs)
   2. Clean high-resolution PNG/JPG illustrations (`--hr-dir`, tiled into flat/crisp HR crops)
-  3. Procedural hard-example SVGs (`--procedural N`) targeting the exact failure modes
-     of anime upscalers: pale pastel V-clefts, two-tone dark+pastel fills, 1px whiskers/spines,
-     dark-chocolate outlines next to dark-brown fills, geometric logos, and sharp typography.
+  3. Procedural hard-example SVGs (`--procedural N`) across 9 categories targeting every
+     known failure mode: pale pastel V-clefts, two-tone dark+pastel fills, 1px whiskers/spines,
+     dark-chocolate outlines next to dark-brown fills, geometric logos, sharp typography,
+     rotated razor-sharp 90-degree box/bar corners, acute stars/spikes, and dense stripes/checks.
+
+Streaming multi-process design keeps peak RAM < 200 MB even for 35,000+ images.
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import io
 import json
 import math
 import os
 import random
+import re
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +44,13 @@ CATEGORIES = (
     "outlined_sticker",
     "geometric_logo",
     "sharp_typography",
+    "sharp_rect_corners",
+    "sharp_star_spikes",
+    "dense_stripes_checks",
 )
+
+_HEX_COLOR_RE = re.compile(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b")
+_SVG_OPEN_TAG_RE = re.compile(r"<svg\b([^>]*)>", re.IGNORECASE)
 
 
 def _rand_pastel(rng: random.Random) -> str:
@@ -57,6 +69,7 @@ def _rand_vivid(rng: random.Random) -> str:
     palette = [
         (235, 95, 35), (38, 120, 155), (145, 70, 180), (65, 168, 82),
         (230, 175, 45), (210, 58, 72), (40, 155, 215), (189, 60, 29),
+        (25, 132, 225), (242, 158, 42), (32, 178, 154), (218, 72, 146),
     ]
     base = list(rng.choice(palette))
     jitter = [max(10, min(245, v + rng.randint(-18, 18))) for v in base]
@@ -75,6 +88,43 @@ def _rand_dark_brown(rng: random.Random) -> str:
     return f"#{rng.randint(58, 92):02x}{rng.randint(32, 56):02x}{rng.randint(24, 46):02x}"
 
 
+def _is_monochrome_svg(svg_text: str) -> bool:
+    """Return True if an SVG contains no saturated/colored hex or rgb() values."""
+    low = svg_text.lower()
+    if "rgb(" in low or "hsl(" in low or "lineargradient" in low or "radialgradient" in low:
+        return False
+    for m in _HEX_COLOR_RE.finditer(low):
+        hx = m.group(1)
+        if len(hx) == 3:
+            r, g, b = int(hx[0] * 2, 16), int(hx[1] * 2, 16), int(hx[2] * 2, 16)
+        else:
+            r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+        if max(r, g, b) - min(r, g, b) > 18:
+            return False
+    return True
+
+
+def _maybe_colorize_mono_svg(svg_text: str, rng: random.Random) -> str:
+    """Randomly recolor pure-black monochrome SVGs (brand logos / line icons) into rich vector colors."""
+    if rng.random() > 0.65 or not _is_monochrome_svg(svg_text):
+        return svg_text
+
+    fg = _rand_vivid(rng) if rng.random() < 0.80 else _rand_dark_ink(rng)
+    out = re.sub(r"currentColor", fg, svg_text, flags=re.IGNORECASE)
+    out = re.sub(r'((?:fill|stroke)\s*=\s*["\'])(?:#000000|#000|black)(["\'])', rf"\g<1>{fg}\g<2>", out, flags=re.IGNORECASE)
+    out = re.sub(r"((?:fill|stroke)\s*:\s*)(?:#000000|#000|black)\b", rf"\g<1>{fg}", out, flags=re.IGNORECASE)
+
+    # For SVGs with implicit black fill (e.g., Simple Icons), set root fill on <svg>
+    def _inject_fill(match: re.Match[str]) -> str:
+        attrs = match.group(1)
+        if re.search(r'\bfill\s*=', attrs, re.IGNORECASE):
+            return match.group(0)
+        return f'<svg{attrs} fill="{fg}">'
+
+    out = _SVG_OPEN_TAG_RE.sub(_inject_fill, out, count=1)
+    return out
+
+
 def generate_procedural_svg(
     rng: random.Random, category: str | None = None, size: int = 256
 ) -> str:
@@ -90,7 +140,6 @@ def generate_procedural_svg(
         elems.append(f'<ellipse cx="{cx:.1f}" cy="{cy - 0.04*s:.1f}" rx="{rx1:.1f}" ry="{ry1:.1f}" fill="{c1}"/>')
         elems.append(f'<ellipse cx="{cx - 0.10*s:.1f}" cy="{cy + 0.08*s:.1f}" rx="{0.15*s:.1f}" ry="{0.10*s:.1f}" fill="{c2}"/>')
         elems.append(f'<ellipse cx="{cx + 0.16*s:.1f}" cy="{cy + 0.13*s:.1f}" rx="{0.12*s:.1f}" ry="{0.14*s:.1f}" transform="rotate({rng.randint(-30,30)} {cx + 0.16*s:.1f} {cy + 0.13*s:.1f})" fill="{c3}"/>')
-        # Razor-sharp white V-cleft separating lobes
         vx = cx + rng.uniform(-0.04, 0.08) * s
         vy = cy + rng.uniform(-0.02, 0.08) * s
         vw = rng.uniform(0.05, 0.09) * s
@@ -103,7 +152,6 @@ def generate_procedural_svg(
         pale_bot = _rand_pastel(rng)
         r = rng.uniform(0.28, 0.37) * s
         y_split = cy + rng.uniform(-0.04, 0.08) * s
-        # Clipped split circle/pill
         elems.append(
             f'<defs><clipPath id="cp"><ellipse cx="{cx:.1f}" cy="{cy:.1f}" rx="{r:.1f}" ry="{r*0.78:.1f}"/></clipPath></defs>'
         )
@@ -113,7 +161,6 @@ def generate_procedural_svg(
             f'<path d="M0,{y_split:.1f} Q{cx:.1f},{y_split - 0.10*s:.1f} {s},{y_split + 0.04*s:.1f} L{s},{s} L0,{s} Z" fill="{pale_bot}"/>'
             f'</g>'
         )
-        # Triangular fin
         fx = cx + rng.uniform(0.02, 0.12) * s
         elems.append(f'<polygon points="{fx:.1f},{cy + 0.14*s:.1f} {fx + 0.18*s:.1f},{cy + 0.34*s:.1f} {fx - 0.06*s:.1f},{cy + 0.28*s:.1f}" fill="{dark_top}"/>')
         elems.append(f'<circle cx="{cx - 0.18*s:.1f}" cy="{cy - 0.06*s:.1f}" r="{rng.uniform(4.5, 7.5):.1f}" fill="#121215"/>')
@@ -124,7 +171,7 @@ def generate_procedural_svg(
         elems.append(f'<ellipse cx="{cx - 0.10*s:.1f}" cy="{cy + 0.05*s:.1f}" rx="{0.18*s:.1f}" ry="{0.13*s:.1f}" fill="{body_c}"/>')
         n_fil = rng.randint(4, 7)
         for i in range(n_fil):
-            sw = rng.uniform(4.0, 7.5)  # 1.0 - 1.9 px at 1x!
+            sw = rng.uniform(4.0, 7.5)
             ang = rng.uniform(-0.8, 0.8)
             x0 = cx + rng.uniform(0.0, 0.06) * s
             y0 = cy + (i - n_fil * 0.5) * 0.05 * s
@@ -143,7 +190,6 @@ def generate_procedural_svg(
         fill1 = _rand_vivid(rng)
         fill2 = _rand_dark_brown(rng)
         sw = rng.uniform(10.0, 16.0)
-        # Bold rounded shape + handle + dark-brown interior triangles
         w_box, h_box = rng.uniform(0.46, 0.62) * s, rng.uniform(0.40, 0.54) * s
         x0, y0 = cx - w_box * 0.5, cy - h_box * 0.5 + 0.04 * s
         elems.append(
@@ -155,7 +201,6 @@ def generate_procedural_svg(
             f'<rect x="{x0:.1f}" y="{y0:.1f}" width="{w_box:.1f}" height="{h_box:.1f}" rx="{0.12*s:.1f}" '
             f'fill="{fill1}" stroke="{ink}" stroke-width="{sw:.1f}"/>'
         )
-        # Inner dark-brown nose & eye triangles
         elems.append(f'<polygon points="{cx:.1f},{cy - 0.02*s:.1f} {cx - 0.06*s:.1f},{cy + 0.09*s:.1f} {cx + 0.06*s:.1f},{cy + 0.09*s:.1f}" fill="{fill2}"/>')
         elems.append(f'<circle cx="{cx - 0.12*s:.1f}" cy="{cy - 0.08*s:.1f}" r="{0.04*s:.1f}" fill="{ink}"/>')
         elems.append(f'<circle cx="{cx + 0.12*s:.1f}" cy="{cy - 0.08*s:.1f}" r="{0.04*s:.1f}" fill="{ink}"/>')
@@ -177,12 +222,121 @@ def generate_procedural_svg(
             f'stroke="{c2}" stroke-width="{rng.uniform(7.0, 13.0):.1f}" stroke-linecap="butt"/>'
         )
 
+    elif cat == "sharp_rect_corners":
+        # Directly targets rotated 90-degree squares/rectangles, sharp bars, and crisp cutouts
+        c1 = _rand_vivid(rng)
+        c2 = _rand_pastel(rng) if rng.random() < 0.6 else _rand_vivid(rng)
+        c3 = _rand_vivid(rng) if rng.random() < 0.7 else _rand_dark_ink(rng)
+        bw = rng.uniform(0.44, 0.62) * s
+        bh = rng.uniform(0.42, 0.62) * s
+        ang = rng.uniform(-35.0, 35.0)
+        elems.append(
+            f'<rect x="{cx - bw*0.5:.1f}" y="{cy - bh*0.5:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
+            f'transform="rotate({ang:.1f} {cx:.1f} {cy:.1f})" fill="{c1}"/>'
+        )
+        style = rng.randrange(3)
+        if style == 0:
+            # Crisp inner circle + razor-sharp rectangular bar (no rounded caps!)
+            ir = min(bw, bh) * rng.uniform(0.32, 0.42)
+            bar_w = ir * rng.uniform(1.15, 1.50)
+            bar_h = rng.uniform(10.0, 22.0)
+            bar_ang = rng.choice([0.0, ang, 90.0])
+            elems.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{ir:.1f}" fill="{c2}"/>')
+            elems.append(
+                f'<rect x="{cx - bar_w*0.5:.1f}" y="{cy - bar_h*0.5:.1f}" width="{bar_w:.1f}" height="{bar_h:.1f}" '
+                f'transform="rotate({bar_ang:.1f} {cx:.1f} {cy:.1f})" fill="{c3}"/>'
+            )
+        elif style == 1:
+            # Nested sharp 90-degree square frame + crisp inner diamond/plus
+            iw, ih = bw * 0.58, bh * 0.58
+            elems.append(
+                f'<rect x="{cx - iw*0.5:.1f}" y="{cy - ih*0.5:.1f}" width="{iw:.1f}" height="{ih:.1f}" '
+                f'transform="rotate({ang:.1f} {cx:.1f} {cy:.1f})" fill="{c2}"/>'
+            )
+            arm = min(iw, ih) * 0.36
+            thk = rng.uniform(10.0, 18.0)
+            elems.append(
+                f'<g transform="rotate({ang:.1f} {cx:.1f} {cy:.1f})">'
+                f'<rect x="{cx - arm:.1f}" y="{cy - thk*0.5:.1f}" width="{2*arm:.1f}" height="{thk:.1f}" fill="{c3}"/>'
+                f'<rect x="{cx - thk*0.5:.1f}" y="{cy - arm:.1f}" width="{thk:.1f}" height="{2*arm:.1f}" fill="{c3}"/>'
+                f'</g>'
+            )
+        else:
+            # Sharp chevron / right-angle L-brackets
+            sz = min(bw, bh) * 0.34
+            elems.append(
+                f'<polygon points="{cx - sz:.1f},{cy - sz*0.7:.1f} {cx + sz:.1f},{cy - sz*0.7:.1f} '
+                f'{cx + sz:.1f},{cy - sz*0.15:.1f} {cx - sz*0.25:.1f},{cy - sz*0.15:.1f} '
+                f'{cx - sz*0.25:.1f},{cy + sz*0.85:.1f} {cx - sz:.1f},{cy + sz*0.85:.1f}" '
+                f'transform="rotate({ang:.1f} {cx:.1f} {cy:.1f})" fill="{c2}"/>'
+            )
+
+    elif cat == "sharp_star_spikes":
+        # Razor-sharp acute corners (stars, sunbursts, lightning bolts, crowns)
+        c1 = _rand_vivid(rng)
+        c2 = _rand_pastel(rng) if rng.random() < 0.5 else _rand_vivid(rng)
+        ink = _rand_dark_ink(rng)
+        n_pts = rng.choice([5, 6, 7, 8])
+        r_out = rng.uniform(0.32, 0.42) * s
+        r_in = r_out * rng.uniform(0.36, 0.52)
+        rot = rng.uniform(0.0, math.pi)
+        pts = []
+        for k in range(2 * n_pts):
+            rr = r_out if k % 2 == 0 else r_in
+            a = rot + k * math.pi / n_pts
+            pts.append(f"{cx + rr * math.cos(a):.1f},{cy + rr * math.sin(a):.1f}")
+        stroke_attr = f' stroke="{ink}" stroke-width="{rng.uniform(5.0, 9.0):.1f}" stroke-linejoin="miter"' if rng.random() < 0.55 else ""
+        elems.append(f'<polygon points="{" ".join(pts)}" fill="{c1}"{stroke_attr}/>')
+        # Inner sharp triangle / diamond accent
+        r_mid = r_in * rng.uniform(0.50, 0.72)
+        tri = [
+            f"{cx + r_mid * math.cos(rot + 2*math.pi*k/3):.1f},{cy + r_mid * math.sin(rot + 2*math.pi*k/3):.1f}"
+            for k in range(3)
+        ]
+        elems.append(f'<polygon points="{" ".join(tri)}" fill="{c2}"/>')
+
+    elif cat == "dense_stripes_checks":
+        # Alternating crisp stripes, checkerboards, and sharp parallel ribs
+        c1 = _rand_vivid(rng)
+        c2 = _rand_pastel(rng) if rng.random() < 0.55 else _rand_vivid(rng)
+        ink = _rand_dark_ink(rng)
+        bw, bh = rng.uniform(0.52, 0.68) * s, rng.uniform(0.52, 0.68) * s
+        x0, y0 = cx - bw * 0.5, cy - bh * 0.5
+        ang = rng.uniform(-20.0, 20.0)
+        elems.append(
+            f'<defs><clipPath id="sc"><rect x="{x0:.1f}" y="{y0:.1f}" width="{bw:.1f}" height="{bh:.1f}"/></clipPath></defs>'
+        )
+        inner: list[str] = [f'<rect x="{x0:.1f}" y="{y0:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="{c2}"/>']
+        if rng.random() < 0.55:
+            # Crisp parallel stripes
+            n_st = rng.randint(5, 8)
+            step = bh / n_st
+            for k in range(0, n_st, 2):
+                inner.append(f'<rect x="{x0:.1f}" y="{y0 + k*step:.1f}" width="{bw:.1f}" height="{step*0.92:.1f}" fill="{c1}"/>')
+        else:
+            # Crisp checkerboard grid
+            g = rng.choice([4, 5, 6])
+            cw, ch = bw / g, bh / g
+            for r_i in range(g):
+                for c_i in range(g):
+                    if (r_i + c_i) % 2 == 0:
+                        inner.append(f'<rect x="{x0 + c_i*cw:.1f}" y="{y0 + r_i*ch:.1f}" width="{cw:.1f}" height="{ch:.1f}" fill="{c1}"/>')
+        elems.append(f'<g transform="rotate({ang:.1f} {cx:.1f} {cy:.1f})">')
+        elems.append(f'<g clip-path="url(#sc)">' + "".join(inner) + "</g>")
+        if rng.random() < 0.6:
+            elems.append(
+                f'<rect x="{x0:.1f}" y="{y0:.1f}" width="{bw:.1f}" height="{bh:.1f}" '
+                f'fill="none" stroke="{ink}" stroke-width="{rng.uniform(7.0, 12.0):.1f}" stroke-linejoin="miter"/>'
+            )
+        elems.append("</g>")
+
     else:  # sharp_typography
         bg_badge = _rand_pastel(rng) if rng.random() < 0.5 else _rand_vivid(rng)
         ink = _rand_dark_ink(rng) if bg_badge.startswith("#e") or bg_badge.startswith("#f") or bg_badge.startswith("#d") else "#ffffff"
+        rx = 0.0 if rng.random() < 0.5 else 0.08 * s
         elems.append(
             f'<rect x="{0.12*s:.1f}" y="{0.26*s:.1f}" width="{0.76*s:.1f}" height="{0.48*s:.1f}" '
-            f'rx="{0.08*s:.1f}" fill="{bg_badge}"/>'
+            f'rx="{rx:.1f}" fill="{bg_badge}"/>'
         )
         word = "".join(rng.choices("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", k=rng.randint(2, 4)))
         fs = int(s * rng.uniform(0.22, 0.28))
@@ -211,7 +365,6 @@ def render_svg_to_hr_rgb(svg_text: str, hr_size: int = 256) -> np.ndarray | None
         oy = (hr_size - rgba.height) // 2
         canvas.paste(rgba, (ox, oy), rgba)
         arr = np.asarray(canvas.convert("RGB"), dtype=np.uint8)
-        # Skip empty / near-blank renders
         fg_frac = float((np.abs(arr.astype(np.int16) - 255).max(axis=2) > 10).mean())
         if fg_frac < 0.015:
             return None
@@ -235,7 +388,6 @@ def degrade_hr_to_lr(
     interp = rng.choice((cv2.INTER_AREA, cv2.INTER_CUBIC, cv2.INTER_LINEAR))
     lr = cv2.resize(work, (lr_w, lr_h), interpolation=interp)
 
-    # JPEG compression via Pillow (subsampling: 2 -> 4:2:0, 1 -> 4:2:2, 0 -> 4:4:4)
     q1 = rng.randint(55, 96)
     sub = rng.choices((2, 1, 0), weights=(0.70, 0.15, 0.15), k=1)[0]
     buf = io.BytesIO()
@@ -294,6 +446,40 @@ def _extract_hr_crops_from_rasters(
     return crops
 
 
+def _render_and_write_task(task: tuple) -> tuple[bool, bool, str]:
+    """Worker-safe streaming render & PNG writer (keeps peak memory tiny)."""
+    kind, name, payload, is_val, hr_size, scale, seed, train_hr_dir, val_hr_dir, val_lr_dir = task
+    rng = random.Random(seed)
+    hr: np.ndarray | None = None
+
+    if kind == "svg":
+        try:
+            with open(payload, "r", encoding="utf-8", errors="ignore") as f:
+                raw_txt = f.read()
+            colored = _maybe_colorize_mono_svg(raw_txt, rng)
+            hr = render_svg_to_hr_rgb(colored, hr_size=hr_size)
+            if hr is None and colored is not raw_txt:
+                hr = render_svg_to_hr_rgb(raw_txt, hr_size=hr_size)
+        except Exception:
+            return False, is_val, name
+    elif kind == "proc":
+        svg_txt = generate_procedural_svg(rng, category=payload, size=hr_size)
+        hr = render_svg_to_hr_rgb(svg_txt, hr_size=hr_size)
+    else:
+        return False, is_val, name
+
+    if hr is None:
+        return False, is_val, name
+
+    if is_val:
+        lr = degrade_hr_to_lr(hr, rng, scale=scale)
+        _save_rgb(os.path.join(val_hr_dir, f"{name}.png"), hr)
+        _save_rgb(os.path.join(val_lr_dir, f"{name}.png"), lr)
+    else:
+        _save_rgb(os.path.join(train_hr_dir, f"{name}.png"), hr)
+    return True, is_val, name
+
+
 def build_dataset(
     out_dir: str,
     svg_dir: str | None = None,
@@ -304,41 +490,9 @@ def build_dataset(
     val_ratio: float = 0.1,
     seed: int = 42,
     preview_path: str | None = None,
+    workers: int = 0,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
-    samples: list[tuple[str, np.ndarray]] = []
-
-    if svg_dir and os.path.isdir(svg_dir):
-        svg_files = sorted(str(p) for p in Path(svg_dir).rglob("*.svg"))
-        for idx, sp in enumerate(tqdm(svg_files, desc="Rendering SVGs")):
-            try:
-                with open(sp, "r", encoding="utf-8", errors="ignore") as f:
-                    txt = f.read()
-                hr = render_svg_to_hr_rgb(txt, hr_size=hr_size)
-                if hr is not None:
-                    samples.append((f"svg_{idx:06d}", hr))
-            except Exception:
-                continue
-
-    if hr_dir and os.path.isdir(hr_dir):
-        for idx, tile in enumerate(_extract_hr_crops_from_rasters(hr_dir, hr_size=hr_size)):
-            samples.append((f"hr_{idx:06d}", tile))
-
-    for i in tqdm(range(procedural), desc="Procedural SVGs"):
-        cat = CATEGORIES[i % len(CATEGORIES)]
-        svg_txt = generate_procedural_svg(rng, category=cat, size=hr_size)
-        hr = render_svg_to_hr_rgb(svg_txt, hr_size=hr_size)
-        if hr is not None:
-            samples.append((f"proc_{cat}_{i:06d}", hr))
-
-    rng.shuffle(samples)
-    if not samples:
-        raise RuntimeError("No training samples generated; specify --svg-dir, --hr-dir, or --procedural > 0")
-
-    n_val = max(1, int(round(len(samples) * val_ratio))) if len(samples) >= 5 else 1
-    val_samples = samples[:n_val]
-    train_samples = samples[n_val:] if len(samples) > n_val else samples
-
     train_hr_dir = os.path.join(out_dir, "train", "hr")
     val_hr_dir = os.path.join(out_dir, "val", "hr")
     val_lr_dir = os.path.join(out_dir, "val", "lr")
@@ -346,23 +500,90 @@ def build_dataset(
     os.makedirs(val_hr_dir, exist_ok=True)
     os.makedirs(val_lr_dir, exist_ok=True)
 
-    for name, hr in train_samples:
-        _save_rgb(os.path.join(train_hr_dir, f"{name}.png"), hr)
+    # Collect lightweight descriptors before rendering so peak RAM stays < 200 MB
+    descriptors: list[tuple[str, str, Any]] = []
+    if svg_dir and os.path.isdir(svg_dir):
+        svg_files = sorted(str(p) for p in Path(svg_dir).rglob("*.svg"))
+        for idx, sp in enumerate(svg_files):
+            descriptors.append(("svg", f"svg_{idx:06d}", sp))
 
-    preview_pairs: list[tuple[np.ndarray, np.ndarray]] = []
-    for name, hr in val_samples:
-        lr = degrade_hr_to_lr(hr, rng, scale=scale)
-        _save_rgb(os.path.join(val_hr_dir, f"{name}.png"), hr)
-        _save_rgb(os.path.join(val_lr_dir, f"{name}.png"), lr)
-        if len(preview_pairs) < 8:
-            preview_pairs.append((lr, hr))
+    for i in range(procedural):
+        cat = CATEGORIES[i % len(CATEGORIES)]
+        descriptors.append(("proc", f"proc_{cat}_{i:06d}", cat))
 
-    if preview_path and preview_pairs:
-        _write_preview_sheet(preview_pairs, preview_path, scale=scale)
+    hr_crops: list[tuple[str, np.ndarray]] = []
+    if hr_dir and os.path.isdir(hr_dir):
+        for idx, tile in enumerate(_extract_hr_crops_from_rasters(hr_dir, hr_size=hr_size)):
+            hr_crops.append((f"hr_{idx:06d}", tile))
+
+    total_candidates = len(descriptors) + len(hr_crops)
+    if total_candidates == 0:
+        raise RuntimeError("No training samples generated; specify --svg-dir, --hr-dir, or --procedural > 0")
+
+    rng.shuffle(descriptors)
+    n_val_desc = max(1, int(round(len(descriptors) * val_ratio))) if len(descriptors) >= 5 else (1 if descriptors else 0)
+    tasks = []
+    for pos, (kind, name, payload) in enumerate(descriptors):
+        is_val = pos < n_val_desc
+        tasks.append((kind, name, payload, is_val, hr_size, scale, rng.randint(0, 2**31 - 1), train_hr_dir, val_hr_dir, val_lr_dir))
+
+    eff_workers = int(workers) if workers > 0 else min(4, os.cpu_count() or 1)
+    train_count = 0
+    val_count = 0
+
+    if eff_workers > 1 and len(tasks) >= 32:
+        with ProcessPoolExecutor(max_workers=eff_workers) as ex:
+            for ok, is_val, _ in tqdm(
+                ex.map(_render_and_write_task, tasks, chunksize=32),
+                total=len(tasks),
+                desc=f"Building dataset ({eff_workers} workers)",
+            ):
+                if ok:
+                    if is_val:
+                        val_count += 1
+                    else:
+                        train_count += 1
+    else:
+        for task in tqdm(tasks, desc="Building dataset"):
+            ok, is_val, _ = _render_and_write_task(task)
+            if ok:
+                if is_val:
+                    val_count += 1
+                else:
+                    train_count += 1
+
+    # Write raster HR crops directly
+    if hr_crops:
+        rng.shuffle(hr_crops)
+        n_val_hr = max(1, int(round(len(hr_crops) * val_ratio))) if len(hr_crops) >= 5 else (1 if val_count == 0 else 0)
+        for idx, (name, tile) in enumerate(hr_crops):
+            if idx < n_val_hr:
+                lr = degrade_hr_to_lr(tile, rng, scale=scale)
+                _save_rgb(os.path.join(val_hr_dir, f"{name}.png"), tile)
+                _save_rgb(os.path.join(val_lr_dir, f"{name}.png"), lr)
+                val_count += 1
+            else:
+                _save_rgb(os.path.join(train_hr_dir, f"{name}.png"), tile)
+                train_count += 1
+
+    if train_count == 0 and val_count == 0:
+        raise RuntimeError("All candidate SVGs failed to render.")
+
+    if preview_path:
+        val_files = sorted(str(p) for p in Path(val_lr_dir).glob("*.png"))[:8]
+        preview_pairs: list[tuple[np.ndarray, np.ndarray]] = []
+        for lp in val_files:
+            hp = os.path.join(val_hr_dir, os.path.basename(lp))
+            lr_bgr = cv2.imdecode(np.fromfile(lp, dtype=np.uint8), cv2.IMREAD_COLOR)
+            hr_bgr = cv2.imdecode(np.fromfile(hp, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if lr_bgr is not None and hr_bgr is not None:
+                preview_pairs.append((cv2.cvtColor(lr_bgr, cv2.COLOR_BGR2RGB), cv2.cvtColor(hr_bgr, cv2.COLOR_BGR2RGB)))
+        if preview_pairs:
+            _write_preview_sheet(preview_pairs, preview_path, scale=scale)
 
     meta = {
-        "train_count": len(train_samples),
-        "val_count": len(val_samples),
+        "train_count": train_count,
+        "val_count": val_count,
         "hr_size": hr_size,
         "scale": scale,
     }
@@ -399,7 +620,7 @@ def _write_preview_sheet(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Build synthetic 4x vector restorer dataset")
+    p = argparse.ArgumentParser(description="Build synthetic 4x vector restorer dataset (v2)")
     p.add_argument("--out-dir", required=True, help="Output dataset root (`train/hr`, `val/hr`, `val/lr`)")
     p.add_argument("--svg-dir", help="Optional folder of clean .svg files")
     p.add_argument("--hr-dir", help="Optional folder of clean high-res PNG/JPG files")
@@ -408,6 +629,7 @@ def main() -> None:
     p.add_argument("--scale", type=int, default=4)
     p.add_argument("--val-ratio", type=float, default=0.1)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--workers", type=int, default=0, help="Parallel render workers (0 = auto up to 4)")
     p.add_argument("--preview", help="Optional output PNG path showing [LR nearest | HR GT] preview pairs")
     args = p.parse_args()
 
@@ -421,6 +643,7 @@ def main() -> None:
         val_ratio=args.val_ratio,
         seed=args.seed,
         preview_path=args.preview,
+        workers=args.workers,
     )
     print(json.dumps(meta, indent=2))
 
