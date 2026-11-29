@@ -15,17 +15,40 @@ from . import curve_solver as CS
 
 
 def clean_labels(L, min_area=14):
-    """Tiny connected components (single pixels, specks) are absorbed by the nearest larger region."""
-    small = np.zeros(L.shape, bool)
+    """Tiny connected components (single pixels, specks) are absorbed without tearing thin foreground filaments.
+    Foreground patches `< min_area` only merge into valid foreground neighbours (never `-1` background)."""
+    L = L.copy()
+    fg = L >= 0
+    if not fg.any():
+        return L
+    n_fg, cc_fg, st_fg, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=8)
+    for i in range(1, n_fg):
+        if st_fg[i, 4] < min_area:
+            L[cc_fg == i] = -1
+
+    small_fg = np.zeros(L.shape, bool)
+    small_bg = np.zeros(L.shape, bool)
     for l in np.unique(L):
         n, cc, st, _ = cv2.connectedComponentsWithStats((L == l).astype(np.uint8), connectivity=4)
         for i in range(1, n):
             if st[i, 4] < min_area:
-                small |= (cc == i)
-    if not small.any() or small.all():
-        return L
-    _, (iy, ix) = ndi.distance_transform_edt(small, return_indices=True)
-    return L[iy, ix]
+                if l < 0:
+                    small_bg |= (cc == i)
+                else:
+                    small_fg |= (cc == i)
+
+    if small_bg.any() and not small_bg.all():
+        valid_bg = (L >= 0) & ~small_fg
+        if not valid_bg.any():
+            valid_bg = ~small_bg
+        _, (iy, ix) = ndi.distance_transform_edt(~valid_bg, return_indices=True)
+        L = np.where(small_bg, L[iy, ix], L)
+
+    valid_fg = (L >= 0) & ~small_fg
+    if small_fg.any() and valid_fg.any():
+        _, (iy, ix) = ndi.distance_transform_edt(~valid_fg, return_indices=True)
+        L = np.where(small_fg, L[iy, ix], L)
+    return L
 
 
 def relabel_components(L):
@@ -62,7 +85,13 @@ def region_colors(Lc, parent, den, pal_bgr, r=3, snap_tol=0.0, thin_mean=False):
                 y_med = 0.114 * med[0] + 0.587 * med[1] + 0.299 * med[2]
                 if y_med < 60:
                     med = np.percentile(pix, 25, axis=0)
-                if np.linalg.norm(med - bgr) >= snap_tol:       # keep real shading, drop JPEG-noise level deviations
+                keep_pal = False
+                if deep2.sum() < 64:
+                    ch_pal = float(bgr.max() - bgr.min())
+                    ch_med = float(med.max() - med.min())
+                    if (ch_pal >= 35.0 and ch_med < 0.82 * ch_pal) or (y_med < 60.0 and y_pal >= 75.0):
+                        keep_pal = True
+                if not keep_pal and np.linalg.norm(med - bgr) >= snap_tol:       # keep real shading, drop JPEG-noise level deviations
                     bgr = med
             elif thin_mean and m.sum() >= 3:
                 bgr = den[sl][m > 0].reshape(-1, 3).mean(0)
@@ -137,27 +166,28 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
             if area4[b] <= 0 or b not in adj or not adj[b]:
                 continue
             nbrs = sorted(adj[b].items(), key=lambda kv: -kv[1])
+            fg_border = float(sum(cnt for _, cnt in nbrs))
 
             # (1) Residual AA blend sliver strictly between TWO DIFFERENT neighbours (a != c):
-            # A genuine 2-sided AA ribbon has BOTH neighbours covering a full flank (>=28% each, >=78% combined)
-            # and thin cross-section (< 0.85 1x-px) -> never eats real embossed lines/frames (e.g. chocolate squares)
-            # that merely touch an outline along one short end (<18%)!
-            if thick1[b] < min(blend_thick, 0.85) and len(nbrs) >= 2:
+            # A genuine 2-sided AA ribbon has BOTH neighbours covering a full flank (>=22% of fg_border each,
+            # >=74% combined) and thin cross-section (< 0.85, or small corner wedge < 1.15 & area1 < 18).
+            if ((thick1[b] < min(blend_thick, 0.85)) or (thick1[b] < 1.15 and area1[b] < 18.0)) and len(nbrs) >= 2 and fg_border > 0:
                 best = None
                 top_n = [n for n, cnt in nbrs[:4] if n in col and area4[n] > area4[b] * 0.7]
                 for i1 in range(len(top_n)):
                     for i2 in range(i1 + 1, len(top_n)):
                         a, c = top_n[i1], top_n[i2]
-                        if adj[b][a] < 0.28 * perim4[b] or adj[b][c] < 0.28 * perim4[b]:
+                        if adj[b][a] < 0.22 * fg_border or adj[b][c] < 0.22 * fg_border:
                             continue
-                        if adj[b][a] + adj[b][c] < 0.78 * perim4[b]:
+                        if adj[b][a] + adj[b][c] < 0.74 * fg_border:
                             continue
                         if float(np.linalg.norm(col[a] - col[c])) < 45.0:
                             continue
                         va = col[a] - col[c]; vv = float((va * va).sum()) + 1e-6
                         al = float(np.clip(((col[b] - col[c]) @ va) / vv, 0.0, 1.0))
                         dist = float(np.linalg.norm(col[b] - (col[c] + al * va)))
-                        if 0.12 < al < 0.88 and dist < blend_tol and (best is None or dist < best[0]):
+                        max_d = 32.0 if (area1[b] < 10.0 and min(lum_map[a], lum_map[c]) < 28.0 and max(lum_map[a], lum_map[c]) > 175.0) else max(blend_tol, 26.0)
+                        if 0.12 < al < 0.88 and dist < max_d and (best is None or dist < best[0]):
                             best = (dist, a, c)
                 if best is not None:
                     _, a, c = best
@@ -198,12 +228,10 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                         continue
 
             # (2) Exterior-rim crust: ultra-thin small sliver touching transparent background (-1) whose foreground
-            # border is dominated (>=75%) by a single neighbour `a` of similar hue (e.g. dark-green AI sharpening
-            # scraps on curly pumpkin vine, even if one tip touches the black stem). Never absorbs jet-black outlines.
-            fg_border = sum(cnt for _, cnt in nbrs)
-            if (thick1[b] < 0.95 and area1[b] < 24.0 and lum_map[b] >= 25.0
+            # border is dominated (>=72%) by a single neighbour `a` of similar hue or linear white AA. Never absorbs jet-black outlines.
+            if (thick1[b] < 1.15 and area1[b] < 24.0 and lum_map[b] >= 25.0
                     and bg_border4[b] > 0.25 * perim4[b] and fg_border > 0
-                    and nbrs[0][1] >= 0.75 * fg_border):
+                    and nbrs[0][1] >= 0.72 * fg_border):
                 a = nbrs[0][0]
                 if a in col and area4[a] > area4[b] * 1.4:
                     hb, sb, vb = hsv_map[b]
@@ -211,7 +239,15 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                     dh = min(abs(hb - ha), 180.0 - abs(hb - ha)) * 2.0  # degrees [0..180]
                     same_hue = (sb > 35.0 and sa > 35.0 and dh < 38.0)
                     close_col = float(np.linalg.norm(col[a] - col[b])) < 65.0
-                    if same_hue or close_col:
+                    white_aa = False
+                    if lum_map[b] > lum_map[a] + 8.0:
+                        vw = np.array([255.0, 255.0, 255.0]) - col[a]
+                        vww = float((vw * vw).sum())
+                        if vww >= 20.0 * 20.0:
+                            al_w = float(np.clip(((col[b] - col[a]) @ vw) / vww, 0.0, 1.0))
+                            if al_w > 0.12 and float(np.linalg.norm(col[b] - (col[a] + al_w * vw))) < 24.0:
+                                white_aa = True
+                    if same_hue or close_col or white_aa:
                         L[L == b] = a
                         area4[a] += area4[b]; area4[b] = 0; changed = True
                         continue
@@ -302,6 +338,148 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
     return L2, {remap[u]: cols[u] for u in uniq}
 
 
+def unify_thin_appendages(L, cols, S=4):
+    """Unify patchy JPEG-desaturated exterior thin appendages (antennae, feelers, thin legs) into one crisp color.
+
+    Preserves dark-outlined strokes (`>= 20%` dark Y<26 AND `>= 20%` bright Y>80) and distinct multi-hue
+    tentacles while absorbing muddy same-hue JPEG 4:2:0 brown/grey patches into the appendage's true chromatic shade.
+    """
+    if len(cols) < 2:
+        return L, cols
+    fg = L >= 0
+    if not fg.any():
+        return L, cols
+
+    el_body = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * S + 3, 2 * S + 3))
+    body_core = cv2.morphologyEx(fg.astype(np.uint8), cv2.MORPH_OPEN, el_body) > 0
+    if not body_core.any():
+        return L, cols
+    body_zone = cv2.dilate(body_core.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+    thin_ext = fg & ~body_zone
+    n_t, cc_t, st_t, _ = cv2.connectedComponentsWithStats(thin_ext.astype(np.uint8), connectivity=8)
+    if n_t <= 1:
+        return L, cols
+
+    col_ids = sorted(int(k) for k in cols if k >= 0)
+    if not col_ids:
+        return L, cols
+    N_max = max(col_ids) + 1
+    reg_area = np.bincount(L[fg].ravel(), minlength=N_max)
+    rgb_u8 = np.array([np.clip(np.round(cols[k]), 0, 255) for k in col_ids], dtype=np.uint8)
+    lab_arr = cv2.cvtColor(rgb_u8.reshape(-1, 1, 3), cv2.COLOR_RGB2LAB).reshape(-1, 3).astype(np.float64)
+    info = {}
+    for idx_k, k in enumerate(col_ids):
+        r, g, b_ = cols[k]
+        Y = 0.299 * r + 0.587 * g + 0.114 * b_
+        a_s = lab_arr[idx_k, 1] - 128.0
+        b_s = lab_arr[idx_k, 2] - 128.0
+        ch = float(np.hypot(a_s, b_s))
+        hue = float(np.degrees(np.arctan2(b_s, a_s)))
+        info[k] = (Y, ch, hue)
+
+    H, W = L.shape
+    L_out = L.copy()
+    k7 = np.ones((7, 7), np.uint8)
+    k5 = np.ones((5, 5), np.uint8)
+    min_a4 = 3 * S * S
+    max_rad = 1.6 * S
+
+    solved_apps = []
+    for j in range(1, n_t):
+        a4 = int(st_t[j, 4])
+        if a4 < min_a4:
+            continue
+        x0, y0, bw, bh = int(st_t[j, 0]), int(st_t[j, 1]), int(st_t[j, 2]), int(st_t[j, 3])
+        bx0, by0 = max(0, x0 - 4), max(0, y0 - 4)
+        bx1, by1 = min(W, x0 + bw + 4), min(H, y0 + bh + 4)
+
+        sub_c = np.pad(cc_t[by0:by1, bx0:bx1] == j, 1, mode='constant', constant_values=False)
+        max_dt = float(ndi.distance_transform_edt(sub_c).max())
+        if max_dt > max_rad or (a4 / max(max_dt * max_dt, 1.0)) < 6.5:
+            continue
+
+        comp_sub = cc_t[by0:by1, bx0:bx1] == j
+        comp_full_sub = comp_sub | ((cv2.dilate(comp_sub.astype(np.uint8), k7) > 0) & fg[by0:by1, bx0:bx1] & ~body_core[by0:by1, bx0:bx1])
+        area_full = int(comp_full_sub.sum())
+        if area_full <= 0:
+            continue
+
+        u_ids, u_cnts = np.unique(L_out[by0:by1, bx0:bx1][comp_full_sub], return_counts=True)
+        cnt_map = {int(r): int(c) for r, c in zip(u_ids, u_cnts) if r >= 0 and int(r) in info}
+        if not cnt_map:
+            continue
+
+        # Preserve two-tone outlined appendages (dark outline + bright fill)
+        dark_px = sum(c for r, c in cnt_map.items() if info[r][0] < 26.0)
+        bright_px = sum(c for r, c in cnt_map.items() if info[r][0] > 80.0)
+        if dark_px >= 0.20 * area_full and bright_px >= 0.20 * area_full:
+            continue
+
+        Y_comp = sum(info[r][0] * c for r, c in cnt_map.items()) / max(sum(cnt_map.values()), 1)
+
+        adj_ring = (cv2.dilate(comp_full_sub.astype(np.uint8), k5) > 0) & fg[by0:by1, bx0:bx1] & ~comp_full_sub
+        root_ids = set()
+        if adj_ring.any():
+            for r_val in np.unique(L_out[by0:by1, bx0:bx1][adj_ring]):
+                rv = int(r_val)
+                if rv >= 0 and rv in info and int(reg_area[rv]) >= 36:
+                    root_ids.add(rv)
+
+        min_cnt = max(10, int(0.02 * area_full))
+        comp_cands = [r for r, c in cnt_map.items() if c >= min_cnt] or list(cnt_map.keys())
+        r_chr = max(comp_cands, key=lambda r: info[r][1])
+        ch_chr = info[r_chr][1]
+
+        if ch_chr >= 11.0:
+            hue_ref = info[r_chr][2]
+            pool = []
+            for r in set(comp_cands) | root_ids:
+                Yr, chr_, huer = info[r]
+                dh = abs((huer - hue_ref + 180.0) % 360.0 - 180.0)
+                if dh <= 24.0 and Yr >= 24.0 and (Y_comp - 48.0) <= Yr <= (Y_comp + 18.0):
+                    pool.append(r)
+            if pool:
+                max_ch = max(info[r][1] for r in pool)
+                clean_pool = [r for r in pool if info[r][1] >= 0.82 * max_ch]
+                best_r = max(clean_pool, key=lambda r: (cnt_map.get(r, 0), int(reg_area[r])))
+            else:
+                best_r = max(cnt_map, key=lambda r: cnt_map[r])
+        else:
+            best_r = max(cnt_map, key=lambda r: cnt_map[r])
+
+        orig_single = next(iter(cnt_map)) if len(cnt_map) == 1 else None
+        solved_apps.append([by0, by1, bx0, bx1, comp_full_sub, Y_comp, best_r, orig_single])
+
+    # Pass 2: sibling thin-appendage consistency across the same icon
+    if len(solved_apps) >= 2:
+        sib_ids = {item[6] for item in solved_apps}
+        for item in solved_apps:
+            Y_comp, best_r = item[5], item[6]
+            Y_s, ch_s, hue_s = info[best_r]
+            if 10.5 <= ch_s < 38.0:
+                matches = []
+                for r_sib in sib_ids:
+                    Y_sib, ch_sib, hue_sib = info[r_sib]
+                    dh = abs((hue_sib - hue_s + 180.0) % 360.0 - 180.0)
+                    if (
+                        ch_sib >= max(28.0, 1.40 * ch_s)
+                        and dh <= 18.0
+                        and (Y_comp - 48.0) <= Y_sib <= (Y_comp + 14.0)
+                        and Y_sib >= 24.0
+                    ):
+                        matches.append(r_sib)
+                if matches:
+                    item[6] = max(matches, key=lambda r: info[r][1])
+
+    for by0, by1, bx0, bx1, comp_full_sub, _Y_comp, best_r, orig_single in solved_apps:
+        if orig_single == best_r:
+            continue
+        sub_L = L_out[by0:by1, bx0:bx1]
+        sub_L[comp_full_sub] = best_r
+
+    return L_out, cols
+
+
 def merge_similar(L, cols, tol):
     """Region-adjacency merge: neighbouring regions whose colours differ by < tol (RGB distance) become one region.
     Colour of a merged group = area-weighted mean. Removes the chain between them (fewer nodes, flatter colour)."""
@@ -354,6 +532,7 @@ def simplify_regions(L, cols, lam, S=4, a_small=0.0, max_dc=75.0, min_protect_ar
     N = max(cols) + 1
     area = np.bincount(L[L >= 0].ravel(), minlength=N).astype(float) / (S * S)
     adj = defaultdict(lambda: defaultdict(int))
+    touches_bg = np.zeros(N, dtype=bool)
     for a, b in ((L[:, :-1], L[:, 1:]), (L[:-1, :], L[1:, :])):
         m = (a != b) & (a >= 0) & (b >= 0)
         if m.any():
@@ -361,6 +540,12 @@ def simplify_regions(L, cols, lam, S=4, a_small=0.0, max_dc=75.0, min_protect_ar
             for cd, c in zip(codes.tolist(), cnt.tolist()):
                 x, y = cd // N, cd % N
                 adj[x][y] += c; adj[y][x] += c
+        m_abg = (a >= 0) & (b < 0)
+        if m_abg.any():
+            touches_bg[np.unique(a[m_abg])] = True
+        m_bbg = (b >= 0) & (a < 0)
+        if m_bbg.any():
+            touches_bg[np.unique(b[m_bbg])] = True
     col = {i: np.asarray(cols[i], float) for i in cols}
     alive = {i: True for i in cols}; ver = defaultdict(int); parent = {i: i for i in cols}; deleted = set()
     cost = lambda a, b: area[a] * area[b] / (area[a] + area[b] + 1e-9) * float(((col[a] - col[b]) ** 2).sum())
@@ -376,9 +561,12 @@ def simplify_regions(L, cols, lam, S=4, a_small=0.0, max_dc=75.0, min_protect_ar
         if area[b] > area[a]: a, b = b, a
         if max_dc > 0 and area[b] >= min_protect_area:
             dc = float(np.linalg.norm(col[a] - col[b]))
+            if area[b] >= 22.0 and dc >= 22.0:
+                continue
             # True enclosed islands (button holes, eye highlights, Beluga dorsal shine, pearl highlight) are NEVER
-            # AA slivers -> protect them down to gentle contrast (34 RGB); multi-neighbour slivers need 2x max_dc.
-            thr = min(max_dc, 34.0) if len(adj[b]) == 1 else max_dc * 2.0
+            # AA slivers -> protect them down to gentle contrast (34 RGB); exterior border scraps get normal max_dc.
+            is_enclosed_island = (len(adj[b]) == 1) and (not touches_bg[b])
+            thr = min(max_dc, 34.0) if is_enclosed_island else (max_dc if len(adj[b]) == 1 else max_dc * 2.0)
             if dc > thr:
                 continue
         if area[b] < a_small:
@@ -394,6 +582,8 @@ def simplify_regions(L, cols, lam, S=4, a_small=0.0, max_dc=75.0, min_protect_ar
         if area[b] >= 0.25 * area[a]:
             col[a] = (col[a] * area[a] + col[b] * area[b]) / (area[a] + area[b])
         area[a] += area[b]
+        if touches_bg[b]:
+            touches_bg[a] = True
         alive[b] = False; parent[b] = a; ver[a] += 1
         for n, cnt in list(adj[b].items()):
             if n == a: continue
@@ -527,8 +717,8 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=58.0, win=3, max_dev
         return [np.array([P[0], P[0] + d / 3, P[0] + 2 * d / 3, P[-1]])]
     n = len(R)
     smooth = int(min(smooth, (n / 6.0) ** 2))
-    if fair and smooth > 0 and n >= 14:
-        R = BF.de_notch(R, closed=False, iters=2)
+    if smooth > 0 and n >= 12:
+        R = BF.de_notch(R, closed=False, iters=2 if fair else 1)
     Rs = BF.taubin(R, 3, False, max_dev=max_dev)
     ang = np.zeros(n)
     ang_m = np.zeros(n)
@@ -563,17 +753,20 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=58.0, win=3, max_dev
             if np.abs((Q - Q[0]) @ nn).max() < lt:
                 segs.append(np.array([Q[0], Q[0] + ch / 3, Q[0] + 2 * ch / 3, Q[-1]])); continue
         m_q = len(Q)
-        use_f = fair and m_q >= 22 and smooth > 0
-        sm_q = max(smooth, min(72, int(m_q * 1.4))) if use_f else smooth
-        md_q = max(max_dev, 2.1) if (use_f and max_dev is not None) else max_dev
-        err_q = max(err, 1.35) if use_f else err
+        use_f = smooth > 0 and m_q >= 12
+        if use_f:
+            sm_q = max(smooth, min(88 if fair else 60, int(m_q * (1.8 if fair else 1.25))))
+            md_q = max(max_dev, 2.25 if fair else 1.85) if (m_q >= 16 and max_dev is not None) else max_dev
+            err_q = max(err, 1.55 if fair else 1.28) if m_q >= 14 else err
+        else:
+            sm_q, md_q, err_q = smooth, max_dev, err
         Q = BF.taubin(Q, sm_q, False, max_dev=md_q)
         k_tan = min(4, len(Q) - 1)
         ta = BF._unit(Q[k_tan] - Q[0]); tb = BF._unit(Q[-1 - k_tan] - Q[-1])
         if mdl_solver and len(Q) >= 8:
-            fw = 0.16 if use_f else 0.06
-            mns = 0.38 if use_f else 0.26
-            segs += CS.solve_smooth_span(Q, ta, tb, err=err_q, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.14), arc_tol=max(ARC_TOL, 0.16), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+            fw = (0.24 if fair else 0.14) if m_q >= 14 else 0.08
+            mns = (0.48 if fair else 0.36) if m_q >= 14 else 0.26
+            segs += CS.solve_smooth_span(Q, ta, tb, err=err_q, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.16), arc_tol=max(ARC_TOL, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
         else:
             segs += BF.fit_hybrid(Q, ta, tb, err_q, S=S) if len(Q) >= 16 else BF.fit_cubic(Q, ta, tb, err_q)
     return segs
@@ -590,9 +783,9 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False):
     if mdl_solver:
         P = BF.resample_closed(np.asarray(pts[:-1], float), step)
         if P is not None and len(P) >= 10:
-            use_fair = fair and not small
+            use_fair = not small
             if use_fair and sm_eff > 0:
-                P = BF.de_notch(P, closed=True, iters=2)
+                P = BF.de_notch(P, closed=True, iters=2 if fair else 1)
             n = len(P)
             Ps = BF.taubin(P, 3, True, max_dev=max_dev)
             ang = BF.turning_angles(Ps, 3)
@@ -608,33 +801,39 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False):
             out = []
             if len(corners) == 0:
                 s = int(np.argmax(ang))
-                use_f = use_fair and n >= 28 and sm_eff > 0
-                sm_c = max(sm_eff, min(72, int(n * 1.2))) if use_f else sm_eff
-                md_c = max(max_dev, 2.1) if (use_f and max_dev is not None) else max_dev
-                err_c = max(err, 1.35) if use_f else err
+                use_f = use_fair and n >= 12 and sm_eff > 0
+                if use_f:
+                    sm_c = max(sm_eff, min(84 if fair else 56, int(n * (1.5 if fair else 1.15))))
+                    md_c = max(max_dev, 2.25 if fair else 1.85) if (n >= 16 and max_dev is not None) else max_dev
+                    err_c = max(err, 1.55 if fair else 1.28) if n >= 14 else err
+                else:
+                    sm_c, md_c, err_c = sm_eff, max_dev, err
                 Pr = BF.taubin(np.roll(P, -s, axis=0), sm_c, True, max_dev=md_c)
                 Q = np.vstack([Pr, Pr[:1]])
                 t = BF._unit(Pr[2 % len(Pr)] - Pr[-2])
-                fw = 0.16 if use_f else 0.06
-                mns = 0.38 if use_f else 0.26
-                out = CS.solve_smooth_span(Q, t, -t, err=err_c, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.14), arc_tol=max(ARC_TOL, 0.16), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+                fw = (0.24 if fair else 0.14) if use_f else 0.06
+                mns = (0.48 if fair else 0.36) if use_f else 0.26
+                out = CS.solve_smooth_span(Q, t, -t, err=err_c, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.16), arc_tol=max(ARC_TOL, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
             else:
                 for a, b in zip(corners, corners[1:] + [corners[0]]):
                     idx = [(a + k) % n for k in range(((b - a) % n or n) + 1)]
                     m = len(idx)
-                    use_f = use_fair and m >= 22 and sm_eff > 0
-                    sm_c = max(sm_eff, min(72, int(m * 1.4))) if use_f else sm_eff
-                    md_c = max(max_dev, 2.1) if (use_f and max_dev is not None) else max_dev
-                    err_c = max(err, 1.35) if use_f else err
+                    use_f = use_fair and m >= 12 and sm_eff > 0
+                    if use_f:
+                        sm_c = max(sm_eff, min(84 if fair else 56, int(m * (1.5 if fair else 1.15))))
+                        md_c = max(max_dev, 2.25 if fair else 1.85) if (m >= 16 and max_dev is not None) else max_dev
+                        err_c = max(err, 1.55 if fair else 1.28) if m >= 14 else err
+                    else:
+                        sm_c, md_c, err_c = sm_eff, max_dev, err
                     Q = BF.taubin(P[idx], sm_c, False, max_dev=md_c)
                     if len(Q) < 3:
                         continue
                     k_t = min(3, len(Q) - 1)
                     ta = BF._unit(Q[k_t] - Q[0]); tb = BF._unit(Q[-1 - k_t] - Q[-1])
                     if len(Q) >= 8:
-                        fw = 0.16 if use_f else 0.06
-                        mns = 0.38 if use_f else 0.26
-                        out += CS.solve_smooth_span(Q, ta, tb, err=err_c, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.14), arc_tol=max(ARC_TOL, 0.16), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+                        fw = (0.24 if fair else 0.14) if use_f else 0.06
+                        mns = (0.48 if fair else 0.36) if use_f else 0.26
+                        out += CS.solve_smooth_span(Q, ta, tb, err=err_c, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.16), arc_tol=max(ARC_TOL, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
                     else:
                         out += BF.fit_cubic(Q, ta, tb, err_c)
             if out:
@@ -921,6 +1120,7 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
         if halo_clean:
             L, cols = absorb_halos(L, cols, den, S=S)
             L = clean_labels(L, min_area)
+            L, cols = unify_thin_appendages(L, cols, S=S)
             cols = {k: v for k, v in cols.items() if (L == k).any()}
             uniq = sorted(cols); remap = {u: i for i, u in enumerate(uniq)}
             lut = np.full(max(uniq) + 1 if uniq else 1, -1, np.int32)

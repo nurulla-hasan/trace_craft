@@ -125,6 +125,66 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
                 den[fil_zone] = rescued_px
                 up[fil_zone] = rescued_px
             diff = np.abs(den.astype(int) - 255).max(axis=2)
+        med = np.median(diff[diff > 14]) if (diff > 14).any() else 0
+
+        # AI Pastel-Bleach Rescue: normalized vector-coverage rescue for faint pastel bridges bleached white
+        # by the anime upscaler, using d_jump guard so light body fills never leak into darker tips.
+        if med < 65:
+            valid_p = (diff >= 22) & (diff <= 95)
+            if valid_p.any():
+                _, (iy_b, ix_b) = ndi.distance_transform_edt(~valid_p, return_indices=True)
+                cref_p = den[iy_b, ix_b].astype(np.float32)
+                u_p = 255.0 - cref_p
+                uu_p = (u_p * u_p).sum(2)
+                v_r = 255.0 - raw_cub
+                alpha_raw_p = np.clip((v_r * u_p).sum(2) / (uu_p + 1e-6), 0.0, 1.0)
+                alpha_raw_p[uu_p < 400.0] = 0.0
+                raw_p_core = cv2.erode((alpha_raw_p >= 0.48).astype(np.uint8), _el(1)) > 0
+                bleach_cand = raw_p_core & (
+                    ((alpha_raw_p >= 0.52) & (diff < 12))
+                    | ((alpha_raw_p >= 0.56) & (diff < 28) & ((raw_diff_c - diff) >= 14.0))
+                )
+                n_bl, cc_bl, st_bl, _ = cv2.connectedComponentsWithStats(bleach_cand.astype(np.uint8), connectivity=8)
+                fg_near = cv2.dilate((diff >= 16).astype(np.uint8), _el(2)) > 0
+                keep_bl = [j for j in range(1, n_bl) if st_bl[j, 4] >= 16 and fg_near[cc_bl == j].any()]
+                if keep_bl:
+                    bleach = np.isin(cc_bl, keep_bl)
+                    rep_near = cref_p[bleach]
+                    raw_at_b = np.clip(raw_cub[bleach], 0.0, 255.0)
+                    d_jump_b = np.linalg.norm(rep_near - raw_at_b, axis=1)
+                    rep_blend = 0.65 * rep_near + 0.35 * raw_at_b
+                    rep = np.clip(np.round(np.where((d_jump_b > 18.0)[:, None], raw_at_b, rep_blend)), 0, 255).astype(np.uint8)
+                    den[bleach] = rep
+                    up[bleach] = rep
+                    diff = np.abs(den.astype(int) - 255).max(axis=2)
+                    med = np.median(diff[diff > 14]) if (diff > 14).any() else 0
+        else:
+            # Two-tone icon pastel-fill bleach rescue (e.g. Shark #06 light-blue belly on dark-teal back)
+            valid_p = (diff >= 28) & (diff <= 105)
+            if valid_p.any():
+                _, (iy_b, ix_b) = ndi.distance_transform_edt(~valid_p, return_indices=True)
+                cref_p = den[iy_b, ix_b].astype(np.float32)
+                u_p = 255.0 - cref_p
+                uu_p = (u_p * u_p).sum(2)
+                v_r = 255.0 - raw_cub
+                alpha_raw_p = np.clip((v_r * u_p).sum(2) / (uu_p + 1e-6), 0.0, 1.0)
+                alpha_raw_p[uu_p < 900.0] = 0.0
+                Y_raw_c = 0.114 * raw_cub[:, :, 0] + 0.587 * raw_cub[:, :, 1] + 0.299 * raw_cub[:, :, 2]
+                raw_p_core = cv2.erode(((raw_diff_c >= 34.0) & ((255.0 - Y_raw_c) >= 18.0)).astype(np.uint8), _el(1)) > 0
+                bleach_cand = raw_p_core & (raw_diff_c >= 38.0) & ((255.0 - Y_raw_c) >= 20.0) & (diff < 16) & (alpha_raw_p >= 0.62)
+                n_bl, cc_bl, st_bl, _ = cv2.connectedComponentsWithStats(bleach_cand.astype(np.uint8), connectivity=8)
+                fg_near = cv2.dilate((diff >= 24).astype(np.uint8), _el(2)) > 0
+                keep_bl = [j for j in range(1, n_bl) if st_bl[j, 4] >= 24 and fg_near[cc_bl == j].any()]
+                if keep_bl:
+                    bleach = np.isin(cc_bl, keep_bl)
+                    rep_near = cref_p[bleach]
+                    raw_at_b = np.clip(raw_cub[bleach], 0.0, 255.0)
+                    d_jump_b = np.linalg.norm(rep_near - raw_at_b, axis=1)
+                    rep_blend = 0.65 * rep_near + 0.35 * raw_at_b
+                    rep = np.clip(np.round(np.where((d_jump_b > 22.0)[:, None], raw_at_b, rep_blend)), 0, 255).astype(np.uint8)
+                    den[bleach] = rep
+                    up[bleach] = rep
+                    diff = np.abs(den.astype(int) - 255).max(axis=2)
 
     bg_thr = 10 if med < 60 else 14
     _, lab_cc = cv2.connectedComponents((diff < bg_thr).astype(np.uint8))
@@ -135,6 +195,14 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
         b2 = set(np.unique(np.concatenate([lab2[0], lab2[-1], lab2[:, 0], lab2[:, -1]]))) - {0}
         wide = np.isin(lab2, list(b2))
         bg = bg | (wide & (ndi.distance_transform_edt(~bg) <= glow_px))
+    if med >= 65:
+        Y_bg0 = 0.114 * den[:, :, 0].astype(np.float32) + 0.587 * den[:, :, 1].astype(np.float32) + 0.299 * den[:, :, 2].astype(np.float32)
+        bay_cand = (bg | (((255.0 - Y_bg0) < 23.0) & (den.max(axis=2) >= 246) & (diff < 40))).astype(np.uint8)
+        wide_bay = cv2.morphologyEx((bay_cand > 0).astype(np.uint8) & (~bg).astype(np.uint8), cv2.MORPH_OPEN, _el(7)) > 0
+        bay_narrow = (bay_cand > 0) & (~wide_bay | bg)
+        _, lab_bay = cv2.connectedComponents(bay_narrow.astype(np.uint8), connectivity=8)
+        b_bay = set(np.unique(np.concatenate([lab_bay[0], lab_bay[-1], lab_bay[:, 0], lab_bay[:, -1]]))) - {0}
+        bg = bg | (np.isin(lab_bay, list(b_bay)) & (ndi.distance_transform_edt(~bg) <= 28))
 
     # Enclosed pure-white background holes (e.g. inside pumpkin vine loop, basket handle, between legs):
     # Pure white at deepest core (min_diff < 14, low chroma < 6), separated from exterior bg by a thin stroke/limb
@@ -201,7 +269,12 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
         bhat = cv2.morphologyEx(Y_raw4, cv2.MORPH_BLACKHAT, _el(8))
         bhat_max = cv2.dilate(bhat, _el(3))
         if icon_unoutlined:
-            hall_int_core = (~bg) & (Y_ai < 68.0) & (min_Y_raw3 > 70.0) & ((Y_raw4 - Y_ai) > 34.0)
+            pastel_y_hi = 182.0 if med < 65 else 168.0
+            pastel_drop = 25.0 if med < 65 else 38.0
+            hall_int_core = (~bg) & (
+                ((Y_ai < 68.0) & (min_Y_raw3 > 70.0) & ((Y_raw4 - Y_ai) > 34.0))
+                | ((Y_ai < pastel_y_hi) & (min_Y_raw3 > 175.0) & ((Y_raw4 - Y_ai) > pastel_drop))
+            )
         else:
             hall_int_core = (~bg) & (Y_ai < 62.0) & (min_Y_raw3 > 86.0) & ((Y_raw4 - Y_ai) > 55.0) & (bhat_max < 15.0)
 
@@ -212,14 +285,24 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
             hall_seed = np.isin(cc_hc, keep_hc)
             min_Y_raw1 = cv2.erode(Y_raw4, _el(1))
             if icon_unoutlined:
-                hall_cand = hall_seed | ((~bg) & (Y_ai < 88.0) & (min_Y_raw1 > 65.0) & ((Y_raw4 - Y_ai) > 28.0))
+                pastel_y_grow = 188.0 if med < 65 else 178.0
+                pastel_grow = 18.0 if med < 65 else 26.0
+                hall_cand = (
+                    hall_seed
+                    | ((~bg) & (Y_ai < 88.0) & (min_Y_raw1 > 65.0) & ((Y_raw4 - Y_ai) > 28.0))
+                    | ((~bg) & (Y_ai < pastel_y_grow) & (min_Y_raw1 > 172.0) & ((Y_raw4 - Y_ai) > pastel_grow))
+                )
             else:
                 hall_cand = hall_seed | (near_bg_ai & (Y_ai < 92.0) & (min_Y_raw1 > 88.0)) | ((~bg) & (Y_ai < 82.0) & (min_Y_raw1 > 86.0) & (bhat_max < 18.0))
             _, cc_cand = cv2.connectedComponents(hall_cand.astype(np.uint8), connectivity=8)
             touch_ids = np.unique(cc_cand[hall_seed])
             touch_ids = touch_ids[touch_ids > 0]
             hall = np.isin(cc_cand, touch_ids)
-            hall |= (cv2.dilate(hall.astype(np.uint8), _el(2)) > 0) & (~bg) & (Y_ai < 92.0) & (Y_raw4 > (72.0 if icon_unoutlined else 96.0)) & ((Y_raw4 - Y_ai) > 25.0)
+            hall_grow_ok = (
+                ((Y_ai < 92.0) & (Y_raw4 > 72.0) & ((Y_raw4 - Y_ai) > 25.0))
+                | ((Y_ai < (188.0 if med < 65 else 178.0)) & (Y_raw4 > 172.0) & ((Y_raw4 - Y_ai) > (18.0 if med < 65 else 25.0)))
+            ) if icon_unoutlined else ((Y_ai < 92.0) & (Y_raw4 > 96.0) & ((Y_raw4 - Y_ai) > 25.0))
+            hall |= (cv2.dilate(hall.astype(np.uint8), _el(2)) > 0) & (~bg) & hall_grow_ok
             raw_diff = np.abs(raw_lin.astype(int) - 255).max(axis=2)
             hall_bg = hall & near_bg_ai & (raw_diff < 55)
             hall_fg = hall & ~hall_bg
@@ -228,6 +311,8 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
                 up[hall_bg] = 255
                 bg[hall_bg] = True
             valid_fg = (~bg) & (~hall) & (Y_ai >= (68.0 if icon_unoutlined else 75.0))
+            if icon_unoutlined:
+                valid_fg &= ((Y_raw4 - Y_ai) <= (16.0 if med < 65 else 22.0))
             if hall_fg.any() and valid_fg.any():
                 # For interior step-edge hallucinations, replace each pixel from the valid neighbor on the matching side
                 # (closest in raw 1x color) or nearest valid_fg pixel so the crisp flat-color step stays exact!
@@ -238,7 +323,7 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
                     raw_at = np.clip(raw_cub[hall_fg], 0.0, 255.0)
                     # Blend 50/50 if nearest valid_fg jumped across the color boundary, else use clean flat rep_den
                     d_jump = np.linalg.norm(rep_den - raw_at, axis=1)
-                    use_raw = d_jump > 45.0
+                    use_raw = d_jump > (18.0 if med < 65 else 45.0)
                     final_px = np.where(use_raw[:, None], raw_at, rep_den)
                     final_u8 = np.clip(np.round(final_px), 0, 255).astype(np.uint8)
                     den[hall_fg] = final_u8
@@ -247,30 +332,78 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
                     _, (iy_h, ix_h) = ndi.distance_transform_edt(~valid_fg, return_indices=True)
                     den[hall_fg] = den[iy_h[hall_fg], ix_h[hall_fg]]
                     up[hall_fg] = up[iy_h[hall_fg], ix_h[hall_fg]]
+                diff = np.abs(den.astype(int) - 255).max(axis=2)
+                Y_ai = 0.114 * den[:, :, 0].astype(np.float32) + 0.587 * den[:, :, 1].astype(np.float32) + 0.299 * den[:, :, 2].astype(np.float32)
+
+        # Interior AI bright-bubble guard: catches Real-ESRGAN white/cream overshoot holes inside saturated strokes
+        max_Y_raw1 = cv2.dilate(Y_raw4, _el(1))
+        bhall_core = (~bg) & (Y_ai > 205.0) & (max_Y_raw1 < 202.0) & ((Y_ai - Y_raw4) > 32.0)
+        n_bh, cc_bh, st_bh, _ = cv2.connectedComponentsWithStats(bhall_core.astype(np.uint8), connectivity=8)
+        keep_bh = [j for j in range(1, n_bh) if 8 <= st_bh[j, 4] <= 400]
+        if keep_bh and raw_cub is not None:
+            bhall = cv2.dilate(np.isin(cc_bh, keep_bh).astype(np.uint8), _el(1)) > 0
+            bhall &= (~bg) & ((Y_ai - Y_raw4) > 18.0) & (max_Y_raw1 < 210.0)
+            rep_b = np.clip(np.round(raw_cub[bhall]), 0, 255).astype(np.uint8)
+            den[bhall] = rep_b
+            up[bhall] = rep_b
+            diff = np.abs(den.astype(int) - 255).max(axis=2)
+
+        # Interior AI dark-chroma hallucination guard (e.g. maroon spot invented inside tiny dark-brown nose)
+        if raw_cub is not None:
+            raw_c_clip = np.clip(raw_cub, 0.0, 255.0)
+            d_rgb_ai = np.linalg.norm(den.astype(np.float32) - raw_c_clip, axis=2)
+            ch_ai_rgb = den.max(axis=2).astype(np.float32) - den.min(axis=2).astype(np.float32)
+            ch_raw_rgb = raw_c_clip.max(axis=2) - raw_c_clip.min(axis=2)
+            chall_core = (~bg) & (Y_raw4 < 85.0) & (max_Y_raw1 < 105.0) & (d_rgb_ai > 34.0) & ((ch_ai_rgb - ch_raw_rgb) > 22.0)
+            n_ch, cc_ch, st_ch, _ = cv2.connectedComponentsWithStats(chall_core.astype(np.uint8), connectivity=8)
+            keep_ch = [j for j in range(1, n_ch) if 8 <= st_ch[j, 4] <= 350]
+            if keep_ch:
+                chall = cv2.dilate(np.isin(cc_ch, keep_ch).astype(np.uint8), _el(1)) > 0
+                chall &= (~bg) & (Y_raw4 < 90.0) & (d_rgb_ai > 22.0)
+                rep_c = np.clip(np.round(raw_c_clip[chall]), 0, 255).astype(np.uint8)
+                den[chall] = rep_c
+                up[chall] = rep_c
 
     if up_4x is not None:
         # Speck-only cleanup instead of MORPH_OPEN(3x3) so ultra-thin 2px whisker/antenna bridges NEVER snap into dots!
         fg_raw = (~bg).astype(np.uint8)
         n_f, cc_f, st_f, _ = cv2.connectedComponentsWithStats(fg_raw, connectivity=8)
         fg0 = fg_raw.copy()
-        for j in range(1, n_f):
-            if st_f[j, 4] < 8:
-                fg0[cc_f == j] = 0
+        if n_f > 1:
+            areas_f = st_f[1:, 4]
+            main_idx = int(np.argmax(areas_f)) + 1
+            max_fg_a = int(areas_f[main_idx - 1])
+            d_main = None
+            if max_fg_a >= 2000 and any(10 <= int(st_f[j, 4]) < 40 for j in range(1, n_f)):
+                d_main = ndi.distance_transform_edt(cc_f != main_idx)
+            for j in range(1, n_f):
+                aj = int(st_f[j, 4])
+                if aj < 10:
+                    fg0[cc_f == j] = 0
+                elif max_fg_a >= 2000 and aj < 40 and d_main is not None:
+                    if float(d_main[cc_f == j].min()) >= 2.0:
+                        fg0[cc_f == j] = 0
     else:
         fg0 = cv2.morphologyEx((~bg).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    # Glow removal only if pale washed-out fringe (D < 68) attached to real background (protects medium/dark whiskers!)
-    D = np.abs(den.astype(int) - 255).max(axis=2).astype(np.uint8)
-    Dm = cv2.dilate(np.where(fg0 > 0, D, 0).astype(np.uint8), _el(10))
-    pale = ((fg0 > 0) & (D < pale_ratio * Dm) & (D < 68)).astype(np.uint8)
-    wide = cv2.morphologyEx(pale, cv2.MORPH_OPEN, _el(8)) > 0
-    tp = ((pale > 0) & ~wide).astype(np.uint8)
-    _, cc_tp = cv2.connectedComponents(tp, connectivity=8)
-    bgd = cv2.dilate(bg.astype(np.uint8), _el(2)) > 0
-    touch = np.unique(cc_tp[bgd & (tp > 0)])
-    touch = touch[touch > 0]
-    tp = np.isin(cc_tp, touch).astype(np.uint8)
-    near_bg = ndi.distance_transform_edt(fg0 > 0) <= 16
-    glow = (tp > 0) & near_bg
+    # Glow removal on non-pastel subjects (med >= 65); protects pale-pastel icons (e.g. Beluga #05 med=39)!
+    if med >= 65:
+        D = np.abs(den.astype(int) - 255).max(axis=2).astype(np.uint8)
+        Dm = cv2.dilate(np.where(fg0 > 0, D, 0).astype(np.uint8), _el(10))
+        if up_4x is not None:
+            pale = ((fg0 > 0) & (D < pale_ratio * Dm) & (D < 46) & (raw_diff_c < 36.0)).astype(np.uint8)
+        else:
+            pale = ((fg0 > 0) & (D < pale_ratio * Dm) & (D < 68)).astype(np.uint8)
+        wide = cv2.morphologyEx(pale, cv2.MORPH_OPEN, _el(8)) > 0
+        tp = ((pale > 0) & ~wide).astype(np.uint8)
+        _, cc_tp = cv2.connectedComponents(tp, connectivity=8)
+        bgd = cv2.dilate(bg.astype(np.uint8), _el(2)) > 0
+        touch = np.unique(cc_tp[bgd & (tp > 0)])
+        touch = touch[touch > 0]
+        tp = np.isin(cc_tp, touch).astype(np.uint8)
+        near_bg = ndi.distance_transform_edt(fg0 > 0) <= 16
+        glow = (tp > 0) & near_bg
+    else:
+        glow = np.zeros_like(fg0, dtype=bool)
     if up_4x is not None:
         fg0 = ((fg0 > 0) & ~glow).astype(np.uint8)
     else:
@@ -301,6 +434,19 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
         disagree = np.abs(alpha - alpha_raw) > 0.42
         if disagree.any():
             alpha = np.where(disagree, 0.40 * alpha + 0.60 * alpha_raw, alpha)
+        # Luminance-consistent clamp on 1-channel chroma-bled white clefts (e.g. Parrotfish mouth slit)
+        Y_den = 0.114 * den[:, :, 0].astype(np.float32) + 0.587 * den[:, :, 1].astype(np.float32) + 0.299 * den[:, :, 2].astype(np.float32)
+        Y_cref = 0.114 * cref[:, :, 0] + 0.587 * cref[:, :, 1] + 0.299 * cref[:, :, 2]
+        Y_raw = 0.114 * raw_cub[:, :, 0] + 0.587 * raw_cub[:, :, 1] + 0.299 * raw_cub[:, :, 2]
+        mid_raw = np.sort(raw_cub, axis=2)[:, :, 1]
+        cleft_bleed = ((255.0 - Y_cref) > 75.0) & (mid_raw >= 238.0) & (Y_raw >= 208.0) & (~core_fg)
+        if cleft_bleed.any():
+            lum_alpha = np.clip((255.0 - 0.4 * Y_den - 0.6 * Y_raw) / (255.0 - Y_cref + 1e-6), 0.0, 1.0)
+            alpha = np.where(cleft_bleed, np.minimum(alpha, lum_alpha), alpha)
+        if med < 65:
+            pastel_rim = (fg0 > 0) & (alpha_raw >= 0.54)
+            if pastel_rim.any():
+                alpha = np.where(pastel_rim, np.maximum(alpha, alpha_raw), alpha)
     mask = cv2.GaussianBlur(alpha, (0, 0), mask_sigma) > 0.50
     mask &= cv2.dilate(fg0, _el(2)) > 0
     if up_4x is not None:
@@ -436,7 +582,7 @@ def detect_flat_and_ridges(den, lab, mask, flat_grad=2.6, flat_span=10.0, ridge_
     return flat_core, ridge
 
 
-def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.0, comp_de=10.5, comp_min=20, is_ai=False):
+def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.0, comp_de=10.5, comp_min=20, is_ai=False, mask=None):
     """Discover the icon's true adaptive palette strictly from pure interior & ridge pixels (no forced k=16)."""
     pure_seeds = flat_core | ridge
     if pure_seeds.sum() < 100:
@@ -500,18 +646,17 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
             if best is None:
                 break
             _, a, b, is_dark = best
-            if is_dark:
+            if is_dark and not is_ai:
                 # Keep the darker, less chroma-polluted ink shade so outlines stay crisp jet-black!
                 ca = float(np.hypot(C[a][1], C[a][2])); cb = float(np.hypot(C[b][1], C[b][2]))
                 score_a = C[a][0] + 0.35 * ca; score_b = C[b][0] + 0.35 * cb
                 C[a] = C[a] if score_a <= score_b else C[b]
                 W[a] += W[b]
+            elif is_dark or W[b] >= 0.25 * W[a]:
+                C[a] = (C[a] * W[a] + C[b] * W[b]) / (W[a] + W[b])
+                W[a] += W[b]
             else:
-                if W[b] < 0.25 * W[a]:
-                    W[a] += W[b]
-                else:
-                    C[a] = (C[a] * W[a] + C[b] * W[b]) / (W[a] + W[b])
-                    W[a] += W[b]
+                W[a] += W[b]
             C.pop(b); W.pop(b)
         return C, W
 
@@ -519,6 +664,9 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
 
     # Stage B: Residual coherent-blob & ridge completion from pure_seeds (using CIE94!)
     C_arr = np.array(C, np.float32)
+    from_flat = [flat_core.sum() >= 200] * len(C_arr)
+    body_open = cv2.dilate(cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, _el(5)), _el(2)) > 0 if mask is not None else None
+    ext_bg_near = cv2.dilate((~mask).astype(np.uint8), _el(3)) > 0 if mask is not None else None
     ys, xs = np.where(pure_seeds)
     has_dark_ink = any(_is_dark_ink(c) for c in C_arr)
     for _round in range(3):
@@ -548,8 +696,8 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
             if has_dark_ink and (_is_dark_ink(med_p) or (flat_ratio < 0.25 and med_p[0] < (16.0 if is_ai else 40.0) and ch_p < 18.0)):
                 continue
             # Never spawn a thin non-flat Stage-B blob whose BGR colour is a linear AA blend of two SPATIALLY ADJACENT
-            # existing clusters (e.g. dark-maroon AA transition where a pumpkin rib meets a black outline).
-            if flat_ratio < 0.35 and len(C_arr) >= 2:
+            # existing clusters OR between an adjacent cluster and pure white background (e.g. #bad0b6 mouth wedge).
+            if flat_ratio < 0.35 and len(C_arr) >= 1:
                 med_bgr = np.median(den[m_blob].astype(np.float32), axis=0)
                 c_bgr = np.clip(cv2.cvtColor(C_arr.reshape(1, -1, 3).astype(np.float32), cv2.COLOR_Lab2BGR)[0] * 255.0, 0.0, 255.0)
                 # Find which existing clusters actually border this blob within 4px
@@ -583,8 +731,39 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                                 break
                     if is_aa_blob:
                         break
+                if (not is_aa_blob) and ext_bg_near is not None and area < 260 and flat_ratio < 0.20 and (m_blob & ext_bg_near).any():
+                    white_bgr = np.array([255.0, 255.0, 255.0], dtype=np.float32)
+                    for ia in adj_c:
+                        ab = white_bgr - c_bgr[ia]
+                        ab2 = float((ab * ab).sum())
+                        if ab2 < 45.0 * 45.0:
+                            continue
+                        al = float(np.clip(((med_bgr - c_bgr[ia]) @ ab) / ab2, 0.0, 1.0))
+                        if 0.08 < al < 0.92:
+                            proj = c_bgr[ia] + al * ab
+                            if float(np.linalg.norm(med_bgr - proj)) < 25.0:
+                                is_aa_blob = True
+                                break
                 if is_aa_blob:
                     continue
+            # Reject desaturated JPEG-4:2:0 exterior filament ghosts of an existing flat-core chromatic cluster
+            if body_open is not None and flat_ratio < 0.15 and med_p[0] >= 18.0:
+                ext_frac = float((m_blob & ~body_open).sum()) / max(area, 1)
+                if ext_frac >= 0.50:
+                    hue_p = float(np.degrees(np.arctan2(med_p[2], med_p[1])))
+                    ghost = False
+                    for ci_ex, c_ex in enumerate(C_arr):
+                        if not from_flat[ci_ex]:
+                            continue
+                        ch_ex = float(np.hypot(c_ex[1], c_ex[2]))
+                        if ch_ex >= 18.0 and ch_ex >= ch_p * 1.02:
+                            hue_ex = float(np.degrees(np.arctan2(c_ex[2], c_ex[1])))
+                            dh = abs((hue_p - hue_ex + 180.0) % 360.0 - 180.0)
+                            if dh <= 28.0:
+                                ghost = True
+                                break
+                    if ghost:
+                        continue
             if area < 90 and med_p[0] > 70.0:
                 col = np.percentile(pix, 85, axis=0).astype(np.float32)
             elif area < 90 and med_p[0] < 35.0:
@@ -593,6 +772,7 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                 col = med_p.astype(np.float32)
             if float(delta_e94(C_arr, col[None, :]).min()) > merge_de * 0.9:
                 C_arr = np.vstack([C_arr, col[None]])
+                from_flat.append(flat_ratio >= 0.25)
                 if _is_dark_ink(col):
                     has_dark_ink = True
                 added = True
@@ -629,9 +809,12 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
         med_lab = np.median(pix_lab, axis=0)
         ch = float(np.hypot(med_lab[1], med_lab[2]))
         if _is_dark_ink(med_lab):
-            # Dark ink outline: on AI 4x use 25th percentile so warm dark-chocolate outlines (#210c09) stay true
-            # instead of crushing to #000000, while jet-black outlines (#050406) stay jet-black.
-            pal_bgr[l] = np.percentile(den[m_l].astype(np.float32), 25 if is_ai else 10, axis=0)
+            # Dark ink outline: on AI 4x use 35th percentile of eroded interior so jet-black outlines stay crisp
+            # while warm dark-chocolate outlines center cleanly without mislabeling adjacent dark-brown fills.
+            if is_ai:
+                pal_bgr[l] = np.percentile(den[m_use].astype(np.float32), 35, axis=0)
+            else:
+                pal_bgr[l] = np.percentile(den[m_l].astype(np.float32), 10, axis=0)
         elif med_lab[0] > 94.0 and ch < 5.0 and float(np.percentile(np.abs(pix_bgr - 255.0).max(axis=1), 25)) < 12.0:
             pal_bgr[l] = np.array([255.0, 255.0, 255.0], np.float32)
         else:
@@ -659,6 +842,23 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
     if len(used) < K:
         seed_lbl = np.where(seed_lbl >= 0, final_remap[np.clip(seed_lbl, 0, None)], -1)
         pal_bgr = pal_bgr[used]
+
+    if len(pal_bgr) >= 2:
+        diff_den = np.abs(den.astype(np.int32) - 255).max(axis=2)
+        for w in range(len(pal_bgr)):
+            if float(pal_bgr[w].min()) >= 252.0:
+                m_w = (seed_lbl == w) & (diff_den >= 15)
+                if m_w.any():
+                    px_w = den[m_w].astype(np.float32)
+                    d2 = ((px_w[:, None, :] - pal_bgr[None, :, :]) ** 2).sum(axis=2)
+                    d2_w = d2[:, w].copy()
+                    d2[:, w] = 1e12
+                    best_other = d2.argmin(axis=1)
+                    d2_o = d2[np.arange(len(px_w)), best_other]
+                    re_mask = d2_o <= 1.5625 * d2_w
+                    if re_mask.any():
+                        ys_w, xs_w = np.where(m_w)
+                        seed_lbl[ys_w[re_mask], xs_w[re_mask]] = best_other[re_mask]
 
     return seed_lbl, np.clip(np.round(pal_bgr), 0, 255).astype(np.uint8)
 
@@ -778,10 +978,13 @@ def segment_sticker(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), flat_grad=2.6, fla
     smooth_sigma = 0.50 if is_ai else smooth_sigma
     eff_dark_de = 10.0 if is_ai else dark_de
     _, den, mask, (w, h) = upscale_and_mask(crop_bgr, S=S, pad=pad, bil=bil, mask_sigma=mask_sigma, up_4x=up_4x)
+    is_pastel = bool(mask.any() and float(np.median(np.abs(den[mask].astype(np.int32) - 255).max(axis=1))) < 65.0)
+    eff_merge_de = min(merge_de, 5.2) if is_pastel else merge_de
+    eff_comp_de = min(comp_de, 7.2) if is_pastel else comp_de
     lab = bgr_to_lab_f32(den)
     flat_core, ridge = detect_flat_and_ridges(den, lab, mask, flat_grad=flat_grad, flat_span=flat_span, ridge_rgb=ridge_rgb, is_ai=is_ai)
     seed_lbl, pal_bgr = build_adaptive_palette(
-        den, lab, flat_core, ridge, merge_de=merge_de, dark_de=eff_dark_de, comp_de=comp_de, comp_min=comp_min, is_ai=is_ai
+        den, lab, flat_core, ridge, merge_de=eff_merge_de, dark_de=eff_dark_de, comp_de=eff_comp_de, comp_min=comp_min, is_ai=is_ai, mask=mask
     )
     L = unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=smooth_sigma)
     return L, pal_bgr, den, (w, h)

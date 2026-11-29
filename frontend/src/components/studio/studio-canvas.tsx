@@ -139,6 +139,25 @@ export function StudioCanvas({
     };
   }, []);
 
+  const syncLoupeDom = useCallback((clientX: number, clientY: number) => {
+    const container = containerRef.current;
+    const stage = stageRef.current;
+    const outer = loupeOuterRef.current;
+    const inner = loupeInnerRef.current;
+    if (!container || !stage || !outer || !inner) return;
+
+    const cRect = container.getBoundingClientRect();
+    const sRect = stage.getBoundingClientRect();
+    const lx = clientX - cRect.left;
+    const ly = clientY - cRect.top;
+
+    outer.style.opacity = "1";
+    outer.style.transform = `translate3d(${lx - LENS_RADIUS}px, ${ly - LENS_RADIUS}px, 0)`;
+    inner.style.width = `${sRect.width}px`;
+    inner.style.height = `${sRect.height}px`;
+    inner.style.transform = `translate(${sRect.left - cRect.left - (lx - LENS_RADIUS) - outer.clientLeft}px, ${sRect.top - cRect.top - (ly - LENS_RADIUS) - outer.clientTop}px)`;
+  }, []);
+
   // Keep native zoomed stage transform in sync when zoom/pan settle
   useEffect(() => {
     settledZoomRef.current = zoom;
@@ -147,7 +166,14 @@ export function StudioCanvas({
     if (stageRef.current) {
       stageRef.current.style.transform = `translate(${pan.x}px, ${pan.y}px)`;
     }
-  }, [zoom, pan]);
+    if (loupeActive && lastPointerRef.current) {
+      const pos = lastPointerRef.current;
+      const raf = window.requestAnimationFrame(() => {
+        syncLoupeDom(pos.clientX, pos.clientY);
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [zoom, pan, loupeActive, syncLoupeDom]);
 
   // Reset loupe dismissal once user drops below auto-loupe threshold
   const prevZoomRef = useRef(zoom);
@@ -184,25 +210,6 @@ export function StudioCanvas({
     const height = width / artworkRatio;
     return { width: Math.round(width), height: Math.round(height) };
   }, [containerBox, artworkRatio]);
-
-  const syncLoupeDom = useCallback((clientX: number, clientY: number) => {
-    const container = containerRef.current;
-    const stage = stageRef.current;
-    const outer = loupeOuterRef.current;
-    const inner = loupeInnerRef.current;
-    if (!container || !stage || !outer || !inner) return;
-
-    const cRect = container.getBoundingClientRect();
-    const sRect = stage.getBoundingClientRect();
-    const lx = clientX - cRect.left;
-    const ly = clientY - cRect.top;
-
-    outer.style.opacity = "1";
-    outer.style.transform = `translate3d(${lx - LENS_RADIUS}px, ${ly - LENS_RADIUS}px, 0)`;
-    inner.style.width = `${sRect.width}px`;
-    inner.style.height = `${sRect.height}px`;
-    inner.style.transform = `translate(${sRect.left - cRect.left - (lx - LENS_RADIUS)}px, ${sRect.top - cRect.top - (ly - LENS_RADIUS)}px)`;
-  }, []);
 
   const hideLoupeDom = useCallback(() => {
     if (loupeOuterRef.current) {
