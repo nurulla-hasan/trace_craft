@@ -375,7 +375,7 @@ def vectorize_array(img, segmenter='v2', ai_upscale=True, ai_model='realesrgan-x
         and 'uvicorn' not in main_file.lower()
         and not os.environ.get('RUN_MAIN')
     )
-    eff_workers = workers if workers > 0 else (min(8, max(1, (os.cpu_count() or 2) - 2)) if len(tasks) >= 4 else 1)
+    eff_workers = workers if workers > 0 else (min(8, max(1, (os.cpu_count() or 2) - 1)) if len(tasks) >= 4 else 1)
     if eff_workers > 1 and can_mp:
         with ProcessPoolExecutor(max_workers=eff_workers) as ex:
             results = list(ex.map(_solve_component_v2, tasks))

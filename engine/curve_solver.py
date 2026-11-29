@@ -8,6 +8,7 @@ are bit-identical in both traversal directions.
 import numpy as np
 from scipy.optimize import least_squares
 from . import bezier_fit as BF
+from . import _jit_kernels as JK
 
 
 def _unit(v):
@@ -81,26 +82,30 @@ def sharpen_subpixel_corners(P, closed=True, S=1.0, line_tol=0.11, min_run_len=3
         Pw_ext = P
 
     m = len(Pw_ext)
-    runs = []  # list of (i0, i1, centroid, unit_dir)
-    i = 0
-    while i < m - 2:
-        best = None
-        # Expand j while TLS line error stays within lt
-        j = i + 2
-        while j < m:
-            sub = Pw_ext[i:j + 1]
-            c, u, err = _fit_line_tls(sub)
-            if err <= lt:
-                if _arclen(sub) >= min_len:
-                    best = (i, j, c, u)
-                j += 1
+    if JK.HAS_NUMBA:
+        i0_arr, i1_arr, c_arr, u_arr = JK.jit_scan_straight_runs(Pw_ext, lt, min_len)
+        runs = [(int(i0_arr[r]), int(i1_arr[r]), c_arr[r], u_arr[r]) for r in range(len(i0_arr))]
+    else:
+        runs = []  # list of (i0, i1, centroid, unit_dir)
+        i = 0
+        while i < m - 2:
+            best = None
+            # Expand j while TLS line error stays within lt
+            j = i + 2
+            while j < m:
+                sub = Pw_ext[i:j + 1]
+                c, u, err = _fit_line_tls(sub)
+                if err <= lt:
+                    if _arclen(sub) >= min_len:
+                        best = (i, j, c, u)
+                    j += 1
+                else:
+                    break
+            if best is not None:
+                runs.append(best)
+                i = best[1]
             else:
-                break
-        if best is not None:
-            runs.append(best)
-            i = best[1]
-        else:
-            i += 1
+                i += 1
 
     if len(runs) < 2:
         return P, set()
@@ -374,6 +379,33 @@ def fit_mdl_dp(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.13, arc_t
         nodes = sorted(cand)
 
     K = len(nodes)
+    if JK.HAS_NUMBA:
+        nodes_arr = np.asarray(nodes, dtype=np.int32)
+        dp, prev_a, prev_kind, prev_ctrl = JK.jit_fit_mdl_dp(
+            Q, T, nodes_arr, float(err), float(S), bool(allow_arcs), float(line_tol), float(arc_tol)
+        )
+        out = []
+        cur = K - 1
+        while cur > 0 and prev_kind[cur] != 0:
+            a = int(prev_a[cur])
+            kind_code = int(prev_kind[cur])
+            if kind_code == 4:
+                ia = int(nodes_arr[a])
+                ib = int(nodes_arr[cur])
+                fb = BF.fit_cubic(Q[ia:ib + 1], T[ia], -T[ib], err)
+                for seg in reversed(fb):
+                    out.append(('C', seg))
+            else:
+                kind = 'L' if kind_code == 1 else ('A' if kind_code == 2 else 'C')
+                out.append((kind, prev_ctrl[cur].copy()))
+            cur = a
+        out.reverse()
+        if not out:
+            fb = BF.fit_cubic(Q, ta, tb, err)
+            return [('C', s) for s in fb]
+        return out
+
+    # Pure-Python fallback when Numba is unavailable
     # Scale-aware MDL complexity weights:
     # - Crisp 1x sub-pixel monochrome (S <= 1.5): tight fidelity (sigma = 0.40*err, BIC = 2.6/3.1/4.2)
     # - 4x upscaled colored raster (S >= 2.0): stronger parsimony (sigma = 0.52*err, BIC = 4.5/5.5/8.5)
@@ -620,26 +652,46 @@ def polish_g2_cubics(segs, Q, S=1.0, max_node_shift=0.28, lam_g2=0.32, lam_fair=
     w_fair = np.sqrt(lam_fair) * (S * 1.5)
     ts_f = np.array([0.1, 0.3, 0.5, 0.7, 0.9], dtype=np.float64)
 
-    def _residuals(x):
-        ctrls = _unpack(x)
-        res = []
-        curvs = []
+    if JK.HAS_NUMBA:
+        node0 = np.ascontiguousarray(nodes[0], dtype=np.float64)
+        node_last = np.ascontiguousarray(nodes[-1], dtype=np.float64)
+        base_pts_arr = np.ascontiguousarray(base_pts, dtype=np.float64)
+        base_th_arr = np.ascontiguousarray(base_th, dtype=np.float64)
+        base_n_arr = np.ascontiguousarray(base_n, dtype=np.float64)
+        flat_subs = np.ascontiguousarray(np.vstack(sub_list), dtype=np.float64)
+        flat_us = np.ascontiguousarray(np.concatenate(u_list), dtype=np.float64)
+        sub_offsets = np.zeros(M + 1, dtype=np.int32)
         for k in range(M):
-            c = ctrls[k]
-            diff = (BF._bez(c, u_list[k]) - sub_list[k]) / S
-            res.append(diff.ravel())
-            curvs.append(_end_curvatures(c))
-            # Fairness: smooth curvature derivative inside each cubic
-            d1 = BF._bez_d1(c, ts_f)
-            d2 = BF._bez_d2(c, ts_f)
-            sp2 = (d1 * d1).sum(axis=1)
-            sp = np.sqrt(np.maximum(sp2, 1e-9))
-            kap = (d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]) / np.maximum(sp * sp2, 1e-9)
-            res.append(w_fair * np.diff(kap))
-        # G2 curvature continuity across every interior smooth join
-        g2_r = np.array([w_g2 * (curvs[k - 1][1] - curvs[k][0]) for k in range(1, M)], dtype=np.float64)
-        res.append(g2_r)
-        return np.concatenate(res)
+            sub_offsets[k + 1] = sub_offsets[k] + len(sub_list[k])
+
+        def _residuals(x):
+            return JK.jit_g2_residuals(
+                x, M, node0, node_last, t_start, t_end,
+                base_pts_arr, base_th_arr, base_n_arr,
+                flat_subs, flat_us, sub_offsets,
+                float(S), float(w_g2), float(w_fair),
+            )
+    else:
+        def _residuals(x):
+            ctrls = _unpack(x)
+            res = []
+            curvs = []
+            for k in range(M):
+                c = ctrls[k]
+                diff = (BF._bez(c, u_list[k]) - sub_list[k]) / S
+                res.append(diff.ravel())
+                curvs.append(_end_curvatures(c))
+                # Fairness: smooth curvature derivative inside each cubic
+                d1 = BF._bez_d1(c, ts_f)
+                d2 = BF._bez_d2(c, ts_f)
+                sp2 = (d1 * d1).sum(axis=1)
+                sp = np.sqrt(np.maximum(sp2, 1e-9))
+                kap = (d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]) / np.maximum(sp * sp2, 1e-9)
+                res.append(w_fair * np.diff(kap))
+            # G2 curvature continuity across every interior smooth join
+            g2_r = np.array([w_g2 * (curvs[k - 1][1] - curvs[k][0]) for k in range(1, M)], dtype=np.float64)
+            res.append(g2_r)
+            return np.concatenate(res)
 
     # Measure baseline data error
     def _max_data_err(ctrls):

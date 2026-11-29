@@ -15,6 +15,7 @@ import cv2
 from . import segment as SEG
 from . import bezier_fit as BF
 from . import curve_solver as CS
+from . import _jit_kernels as JK
 from . import planar
 
 
@@ -229,31 +230,34 @@ def fit_subpixel_loop(pts, err=0.24, corner_deg=44.0, sharp_tip_deg=65.0, prim_t
     seg_lens = np.hypot(*np.diff(np.vstack([Ps, Ps[:1]]), axis=0).T)
     cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
 
-    def _pt_at_arc(s_val):
-        s_mod = s_val % per
-        idx = int(np.searchsorted(cum, s_mod, side='right')) - 1
-        idx = max(0, min(n - 1, idx))
-        L_e = seg_lens[idx]
-        if L_e < 1e-9:
-            return Ps[idx]
-        f = (s_mod - cum[idx]) / L_e
-        return Ps[idx] + f * (Ps[(idx + 1) % n] - Ps[idx])
-
-    ang_fine = np.zeros(n, dtype=np.float64)
-    ang_macro = np.zeros(n, dtype=np.float64)
     d_fine = min(1.3, per * 0.14)
     d_macro = min(2.8, per * 0.24)
-    for i in range(n):
-        si = cum[i]
-        p_in_f = _pt_at_arc(si - d_fine)
-        p_out_f = _pt_at_arc(si + d_fine)
-        v1 = Ps[i] - p_in_f; v2 = p_out_f - Ps[i]
-        ang_fine[i] = abs(float(np.degrees(np.arctan2(v1[0] * v2[1] - v1[1] * v2[0], float(v1 @ v2)))))
+    if JK.HAS_NUMBA:
+        ang_fine, ang_macro = JK.jit_arc_turning_angles(Ps, cum, seg_lens, per, d_fine, d_macro)
+    else:
+        def _pt_at_arc(s_val):
+            s_mod = s_val % per
+            idx = int(np.searchsorted(cum, s_mod, side='right')) - 1
+            idx = max(0, min(n - 1, idx))
+            L_e = seg_lens[idx]
+            if L_e < 1e-9:
+                return Ps[idx]
+            f = (s_mod - cum[idx]) / L_e
+            return Ps[idx] + f * (Ps[(idx + 1) % n] - Ps[idx])
 
-        p_in_m = _pt_at_arc(si - d_macro)
-        p_out_m = _pt_at_arc(si + d_macro)
-        vm1 = Ps[i] - p_in_m; vm2 = p_out_m - Ps[i]
-        ang_macro[i] = abs(float(np.degrees(np.arctan2(vm1[0] * vm2[1] - vm1[1] * vm2[0], float(vm1 @ vm2)))))
+        ang_fine = np.zeros(n, dtype=np.float64)
+        ang_macro = np.zeros(n, dtype=np.float64)
+        for i in range(n):
+            si = cum[i]
+            p_in_f = _pt_at_arc(si - d_fine)
+            p_out_f = _pt_at_arc(si + d_fine)
+            v1 = Ps[i] - p_in_f; v2 = p_out_f - Ps[i]
+            ang_fine[i] = abs(float(np.degrees(np.arctan2(v1[0] * v2[1] - v1[1] * v2[0], float(v1 @ v2)))))
+
+            p_in_m = _pt_at_arc(si - d_macro)
+            p_out_m = _pt_at_arc(si + d_macro)
+            vm1 = Ps[i] - p_in_m; vm2 = p_out_m - Ps[i]
+            ang_macro[i] = abs(float(np.degrees(np.arctan2(vm1[0] * vm2[1] - vm1[1] * vm2[0], float(vm1 @ vm2)))))
 
     # Start with locked exact sharp-corner vertices
     corners = sorted(locked)
@@ -359,8 +363,14 @@ def vectorize_monochrome(img_bgr, ink_bgr=None, ink_hex=None, iso=0.50, err=0.24
         and 'uvicorn' not in main_file.lower()
         and not os.environ.get('RUN_MAIN')
     )
-    eff_workers = workers if workers > 0 else (min(8, max(1, (os.cpu_count() or 2) - 2)) if len(loops) >= 40 else 1)
-    if eff_workers > 1 and can_mp:
+    eff_workers = workers if workers > 0 else (min(8, max(1, (os.cpu_count() or 2) - 1)) if len(loops) >= 40 else 1)
+    if eff_workers > 1 and JK.HAS_NUMBA:
+        # Warm up Numba JIT kernels once on main thread before parallel nogil execution
+        first_res = fit_subpixel_loop(loops[0], err=err, prim_tol=prim_tol, polish_g2=polish_g2)
+        tasks = [(P, err, prim_tol, polish_g2) for P in loops[1:]]
+        with ThreadPoolExecutor(max_workers=eff_workers) as ex:
+            results = [first_res] + list(ex.map(_fit_loop_worker, tasks))
+    elif eff_workers > 1 and can_mp:
         tasks = [(P, err, prim_tol, polish_g2) for P in loops]
         with ProcessPoolExecutor(max_workers=eff_workers) as ex:
             results = list(ex.map(_fit_loop_worker, tasks, chunksize=8))

@@ -1,4 +1,5 @@
 numpy
+numba>=0.60.0
 scipy
 opencv-python-headless
 Pillow
