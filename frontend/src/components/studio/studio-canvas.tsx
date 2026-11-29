@@ -6,7 +6,6 @@ import { cn } from "@/lib/utils";
 import { CanvasEmptyState } from "./canvas-empty-state";
 import { CanvasLoadingOverlay } from "./canvas-loading-overlay";
 import { CanvasLoupe } from "./canvas-loupe";
-import { CanvasSplitHandle } from "./canvas-split-handle";
 import { CanvasSvgLayer } from "./canvas-svg-layer";
 import { CanvasViewBar } from "./canvas-view-bar";
 import {
@@ -72,7 +71,6 @@ export function StudioCanvas({
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
   const [viewMode, setViewMode] = useState<CanvasViewMode>("vector");
-  const [splitPercent, setSplitPercent] = useState<number>(50);
   const [loupePinned, setLoupePinned] = useState<boolean>(false);
   const [loupeDismissedAtAuto, setLoupeDismissedAtAuto] = useState<boolean>(false);
   const [containerBox, setContainerBox] = useState<{ width: number; height: number } | null>(
@@ -84,6 +82,7 @@ export function StudioCanvas({
     height: number;
   } | null>(null);
 
+  const settledZoomRef = useRef(zoom);
   const zoomRef = useRef(zoom);
   const panRef = useRef(pan);
   const lastPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
@@ -113,7 +112,7 @@ export function StudioCanvas({
     [naturalSize, originalUrl],
   );
 
-  // Measure canvas container for pixel-perfect stage sizing across all 4 view modes
+  // Measure canvas container for pixel-perfect stage sizing
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -140,12 +139,13 @@ export function StudioCanvas({
     };
   }, []);
 
-  // Keep stage DOM transform in sync with external zoom/pan updates
+  // Keep native zoomed stage transform in sync when zoom/pan settle
   useEffect(() => {
+    settledZoomRef.current = zoom;
     zoomRef.current = zoom;
     panRef.current = pan;
     if (stageRef.current) {
-      stageRef.current.style.transform = `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`;
+      stageRef.current.style.transform = `translate(${pan.x}px, ${pan.y}px)`;
     }
   }, [zoom, pan]);
 
@@ -201,7 +201,7 @@ export function StudioCanvas({
     outer.style.transform = `translate3d(${lx - LENS_RADIUS}px, ${ly - LENS_RADIUS}px, 0)`;
     inner.style.width = `${sRect.width}px`;
     inner.style.height = `${sRect.height}px`;
-    inner.style.transform = `translate3d(${sRect.left - cRect.left - (lx - LENS_RADIUS)}px, ${sRect.top - cRect.top - (ly - LENS_RADIUS)}px, 0)`;
+    inner.style.transform = `translate(${sRect.left - cRect.left - (lx - LENS_RADIUS)}px, ${sRect.top - cRect.top - (ly - LENS_RADIUS)}px)`;
   }, []);
 
   const hideLoupeDom = useCallback(() => {
@@ -244,7 +244,7 @@ export function StudioCanvas({
     return () => window.removeEventListener("paste", handlePaste);
   }, [loading, onFileDrop]);
 
-  // Canvas keyboard shortcuts: 1-4 views, L loupe, +/- zoom, 0 reset
+  // Canvas keyboard shortcuts: 1-2 views, L loupe, +/- zoom, 0 reset
   useEffect(() => {
     if (!hasImage) return;
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -265,13 +265,7 @@ export function StudioCanvas({
         setViewMode("vector");
       } else if (hasSvg && event.key === "2") {
         event.preventDefault();
-        setViewMode("split");
-      } else if (hasSvg && event.key === "3") {
-        event.preventDefault();
         setViewMode("original");
-      } else if (hasSvg && event.key === "4") {
-        event.preventDefault();
-        setViewMode("outline");
       } else if (hasSvg && (event.key === "l" || event.key === "L")) {
         event.preventDefault();
         handleToggleLoupe();
@@ -281,7 +275,7 @@ export function StudioCanvas({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [hasImage, hasSvg, onResetView, onZoomChange, handleToggleLoupe]);
 
-  // Cursor-anchored wheel zoom via direct DOM transform
+  // Cursor-anchored wheel zoom via relative scale during wheel ticks, settling to native size
   useEffect(() => {
     const container = containerRef.current;
     if (!container || !hasImage) return;
@@ -316,7 +310,8 @@ export function StudioCanvas({
       panRef.current = nextPan;
 
       if (stageRef.current) {
-        stageRef.current.style.transform = `translate3d(${nextPan.x}px, ${nextPan.y}px, 0) scale(${nextZoom})`;
+        const relScale = nextZoom / settledZoomRef.current;
+        stageRef.current.style.transform = `translate(${nextPan.x}px, ${nextPan.y}px) scale(${relScale})`;
       }
       if (loupeOuterRef.current && lastPointerRef.current) {
         syncLoupeDom(event.clientX, event.clientY);
@@ -365,7 +360,11 @@ export function StudioCanvas({
         panRafRef.current = window.requestAnimationFrame(() => {
           panRafRef.current = null;
           if (stageRef.current) {
-            stageRef.current.style.transform = `translate3d(${panRef.current.x}px, ${panRef.current.y}px, 0) scale(${zoomRef.current})`;
+            const relScale = zoomRef.current / settledZoomRef.current;
+            stageRef.current.style.transform =
+              relScale === 1
+                ? `translate(${panRef.current.x}px, ${panRef.current.y}px)`
+                : `translate(${panRef.current.x}px, ${panRef.current.y}px) scale(${relScale})`;
           }
         });
       }
@@ -461,17 +460,6 @@ export function StudioCanvas({
         />
       )}
 
-      {hasSvg && !loading && effectiveView === "split" && (
-        <>
-          <span className="pointer-events-none absolute top-16 left-4 z-10 rounded-lg border border-studio-border/80 bg-studio-panel/90 px-2.5 py-1 font-mono text-[11px] font-medium text-studio-foreground shadow-xs backdrop-blur-sm sm:top-4">
-            Original
-          </span>
-          <span className="pointer-events-none absolute top-16 right-4 z-10 rounded-lg border border-studio-border/80 bg-studio-panel/90 px-2.5 py-1 font-mono text-[11px] font-medium text-studio-foreground shadow-xs backdrop-blur-sm sm:top-4 lg:right-20">
-            Vector
-          </span>
-        </>
-      )}
-
       {!hasImage ? (
         <CanvasEmptyState
           isDraggingFile={isDraggingFile}
@@ -482,13 +470,13 @@ export function StudioCanvas({
           <div
             ref={stageRef}
             style={{
-              width: stageSize ? `${stageSize.width}px` : undefined,
-              height: stageSize ? `${stageSize.height}px` : undefined,
+              width: stageSize ? `${Math.round(stageSize.width * zoom)}px` : undefined,
+              height: stageSize ? `${Math.round(stageSize.height * zoom)}px` : undefined,
               aspectRatio: stageSize ? undefined : `${artworkRatio}`,
-              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+              transform: `translate(${pan.x}px, ${pan.y}px)`,
               transformOrigin: "center",
             }}
-            className="relative flex max-h-[78vh] max-w-[85vw] shrink-0 items-center justify-center select-none will-change-transform"
+            className="relative flex shrink-0 items-center justify-center select-none"
           >
             {effectiveView === "original" && originalUrl && (
               // eslint-disable-next-line @next/next/no-img-element
@@ -515,44 +503,6 @@ export function StudioCanvas({
 
             {effectiveView === "vector" && svgContent && (
               <CanvasSvgLayer svgContent={svgContent} />
-            )}
-
-            {effectiveView === "outline" && svgContent && (
-              <CanvasSvgLayer
-                svgContent={svgContent}
-                className="vector-mode-lines"
-              />
-            )}
-
-            {effectiveView === "split" && originalUrl && svgContent && (
-              <>
-                <div
-                  style={{ clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }}
-                  className="pointer-events-none absolute inset-0"
-                >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={originalUrl}
-                    alt="Original raster comparison side"
-                    draggable={false}
-                    style={{
-                      imageRendering: pixelatedOriginal ? "pixelated" : "auto",
-                    }}
-                    className="block h-full w-full object-contain"
-                  />
-                </div>
-                <div
-                  style={{ clipPath: `inset(0 0 0 ${splitPercent}%)` }}
-                  className="pointer-events-none absolute inset-0"
-                >
-                  <CanvasSvgLayer svgContent={svgContent} />
-                </div>
-                <CanvasSplitHandle
-                  splitPercent={splitPercent}
-                  zoom={zoom}
-                  onSplitChange={setSplitPercent}
-                />
-              </>
             )}
           </div>
         </div>
@@ -583,7 +533,7 @@ export function StudioCanvas({
           className="pointer-events-none absolute bottom-4 left-4 hidden rounded-xl border border-studio-border/70 bg-studio-panel/85 px-3 py-1.5 font-mono text-[11px] text-studio-muted backdrop-blur-sm xl:block"
         >
           Scroll zoom · Drag pan · Double-click reset
-          {hasSvg ? " · 1–4 views · L loupe" : " · Ctrl+V paste"}
+          {hasSvg ? " · 1–2 views · L loupe" : " · Ctrl+V paste"}
         </p>
       )}
 

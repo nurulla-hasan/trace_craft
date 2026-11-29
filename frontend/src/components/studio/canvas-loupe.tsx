@@ -30,10 +30,10 @@ export function CanvasLoupe({
         opacity: 0,
         transform: "translate3d(-9999px, -9999px, 0)",
       }}
-      className="pointer-events-none absolute top-0 left-0 z-30 overflow-hidden rounded-full border-2 border-trace bg-studio-surface shadow-2xl ring-1 ring-studio-border/80 select-none will-change-transform"
+      className="pointer-events-none absolute top-0 left-0 z-10 overflow-hidden rounded-full border-2 border-trace bg-studio-surface shadow-2xl ring-1 ring-studio-border/80 select-none will-change-transform"
     >
       {/* Aligned 1:1 with the zoomed canvas stage via direct DOM transforms */}
-      <div ref={innerRef} className="relative will-change-transform">
+      <div ref={innerRef} className="relative">
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
           src={originalUrl}

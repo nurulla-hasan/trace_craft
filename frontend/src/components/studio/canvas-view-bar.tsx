@@ -1,12 +1,6 @@
 "use client";
 
-import {
-  Columns2,
-  Image as ImageIcon,
-  ScanSearch,
-  Shapes,
-  Waypoints,
-} from "lucide-react";
+import { Image as ImageIcon, ScanSearch, Shapes } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { CanvasViewMode } from "./types";
 
@@ -28,9 +22,7 @@ const VIEW_MODES: ReadonlyArray<{
   icon: typeof Shapes;
 }> = [
   { id: "vector", label: "Vector", shortcut: "1", icon: Shapes },
-  { id: "split", label: "Split", shortcut: "2", icon: Columns2 },
-  { id: "original", label: "Original", shortcut: "3", icon: ImageIcon },
-  { id: "outline", label: "Outline", shortcut: "4", icon: Waypoints },
+  { id: "original", label: "Original", shortcut: "2", icon: ImageIcon },
 ];
 
 export function CanvasViewBar({

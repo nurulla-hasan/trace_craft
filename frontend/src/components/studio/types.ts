@@ -1,6 +1,6 @@
 export type TraceMode = "auto" | "color" | "binary";
 export type CanvasBg = "surface" | "muted" | "checker";
-export type CanvasViewMode = "vector" | "split" | "original" | "outline";
+export type CanvasViewMode = "vector" | "original";
 
 export interface VectorizeStats {
   mode: string;
