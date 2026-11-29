@@ -7,9 +7,9 @@ TraceCraft's **v4 Smart Path A** engine converts raster illustrations, icon shee
 - **Color pipeline:** Local Real-ESRGAN 4x restoration with raw-1x hallucination & pastel/filament guards → CIE94 perceptual adaptive palette discovery → local-neighbor sub-pixel AA unmixing (`0.5` alpha, zero 3rd-color halos) → Numba `@njit(nogil=True)` MDL Dynamic Programming (`L`/`A`/`C` primitives) + G2 curvature-energy fairing.
 - **Monochrome pipeline:** Sub-pixel Marching Squares + Dual-Contouring corner sharpening (`L1 ∩ L2`) + Numba MDL DP (`L`/`A`/`C`) + G2 fairing.
 - **Verified baseline metrics:**
-  - Color 50-icon sheets: `match ≈ 0.983–0.988` (`sea_animals.svg`: `match=0.9879`, `834.4 KB`; `candy.svg`: `match=0.9854`, `785.8 KB`; `halloween_characters_v2.svg`: `match=0.9830`, `1255.8 KB`).
-  - Monochrome complex sheet (`australia-icon.jpeg`): `12.20s`, `match=0.9904`, `240.6 KB`.
-  - Regression & API tests: `23/23` in `test_segment.py`, `6/6` in `engine.test_engine`.
+  - Color 50-icon sheets: `match ≈ 0.982–0.988` (`sea_animals.svg`: `match=0.9876`, `759.7 KB`, `-18.0%` segs; `candy.svg`: `match=0.9847`, `707.6 KB`, `-20.2%` segs; `halloween_characters_v2.svg`: `match=0.9821`, `1124.1 KB`, `-20.0%` segs).
+  - Monochrome complex sheet (`australia-icon.jpeg`): `19.94s`, `match=0.9899`, `204.5 KB`, `-26.5%` segs.
+  - Regression & API tests: `26/26` in `test_segment.py`, `7/7` in `engine.test_engine`.
 
 ---
 
@@ -20,8 +20,8 @@ TraceCraft's **v4 Smart Path A** engine converts raster illustrations, icon shee
 | **Phase 0** | Lock quality fixes & regression suite | 30 min | \$0 | Beluga/Shark/Shrimp/Candy fixes, `ROADMAP.md`, 22 regression tests | **Complete** |
 | **Phase 1** | Auto 20x worst-spot QA & fast self-critic | 1–2 days | \$0 | `tools/qa_20x_audit.py` + `< 200 ms` deterministic self-repair pass | **Complete** |
 | **Phase 2** | Custom Vector-Clean 4x Restorer (ONNX) | 3–5 days | ~\$10–\$20 GPU | Synthetic SVG→JPEG dataset + SPAN ONNX model + drop-in runtime (`engine/restorer_onnx.py`) | **Pipeline Ready (GPU Train Next)** |
-| **Phase 3** | Vectorizer.AI-grade smoothness & priors | 3–5 days | \$0 | 1x pixel-edge Bezier loss + parallel/arc/ellipse/symmetry snapping (`30–40%` fewer nodes) | Planned |
-| **Phase 4** | Rust (`PyO3` + `Rayon`) native core | 5–7 days | \$0 | Compiled Rust core: 50-icon color sheet in **8–15s** on KVM 4 (`16 GB` RAM) | Planned |
+| **Phase 3** | Vectorizer.AI-grade smoothness & priors | 3–5 days | \$0 | 1x inflection-midpoint coverage + parallel/circle/axis/symmetry priors + drift-free coalescing (`-18%..-26.5%` segs) | **Complete** |
+| **Phase 4** | Rust (`PyO3` + `Rayon`) native core | 5–7 days | \$0 | Compiled Rust core: 50-icon color sheet in **8–15s** on KVM 4 (`16 GB` RAM) | **Next** |
 
 ---
 
@@ -67,18 +67,20 @@ Replacing `realesrgan-x4plus-anime` eliminates the root cause of ~80–90% of ve
 
 ---
 
-## Phase 3 — Vectorizer.AI-Grade Curve Smoothness & Geometric Priors
+## Phase 3 — Vectorizer.AI-Grade Curve Smoothness & Geometric Priors (Complete)
 
 **Effort:** 3–5 days | **Cost:** \$0
 
-Move beyond purely discrete mask-contour fitting in `planar.py` and `curve_solver.py`:
+Move beyond purely discrete mask-contour fitting in `planar.py`, `curve_solver.py`, and `_jit_kernels.py`:
 
-1. **Direct 1x Analytical Raster-Coverage Optimization:**
-   - Refine Bezier/Arc control points against sub-pixel anti-aliased edge coverage from the original 1x image, rather than locking tightly to 4x discrete pixel-crack polylines.
-2. **Geometric Priors & Shape Snapping:**
-   - Parallel stroke thickness uniformity (e.g., uniform basket handles and ribbons).
-   - Rounded-rectangle, circle, ellipse, and symmetric lobe fitting across shared regions.
-   - Global G2 curvature-energy minimization targeting `30–40%` fewer Bezier nodes with cleaner Illustrator edits.
+- [x] **Direct 1x Analytical Sub-Pixel Coverage Refinement (`refine_chains_1x_coverage` in `engine/planar.py`):**
+  - Pulls continuous boundary chains onto the true local symmetric inflection midpoint (`0.5 * (ap + am)`) of the raw 1x image without eroding blurred dark outlines, keeping open T-junctions watertight and 100% reversal-symmetric (`TopSpot MAE`: `halloween_characters` `21.3 → 17.6`, `candy` `19.1 → 18.6`).
+- [x] **Geometric Priors & Shape Snapping (`engine/planar.py` + `engine/curve_solver.py`):**
+  - **Parallel-ribbon uniformity (`smooth_parallel_ribbon_chains`):** `cKDTree` ball queries + `gaussian_filter1d` thickness smoothing on thin ribbon strokes/handles (`-18%..-20%` cleaner ribbons).
+  - **Axis/circle primitive snapping (`fit_primitive` & `snap_hv_open_segs`):** Snaps near-circular ellipses (`aspect < 1.045`) to exact `<circle>`, snaps tilted ellipses/rounded-rects (`<= 2.2°`) to exact `0° / ±45° / ±90°`, and snaps interior open straight walls to H/V while locking T-junction endpoints.
+  - **Bilateral symmetry prior (`snap_bilateral_symmetry`):** Softly symmetrizes clean symmetric closed loops (`p95 <= 0.35*S`, `max <= 0.70*S`).
+- [x] **Global Node Reduction & Drift-Free Coalescing (`engine/_jit_kernels.py` + `engine/curve_solver.py`):**
+  - Tuned MDL BIC weights + reference-tracked `coalesce_smooth_segs`, cutting fill segments across all 4 benchmarks (`sea_animals`: `19304 → 15823` **`-18.0%`**, `759.7 KB`; `candy`: `18025 → 14375` **`-20.2%`**, `707.6 KB`; `characters`: `29069 → 23255` **`-20.0%`**, `1124.1 KB`; `australia`: `11632 → 8546` **`-26.5%`**, `204.5 KB`) with `26/26` `pytest` and `7/7` `engine.test_engine` green.
 
 ---
 

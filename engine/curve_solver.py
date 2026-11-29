@@ -411,11 +411,11 @@ def fit_mdl_dp(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.13, arc_t
     # - 4x upscaled colored raster (S >= 2.0): stronger parsimony (sigma = 0.52*err, BIC = 4.5/5.5/8.5)
     #   so DP glides smoothly over sub-0.2px JPG/AI ripples with minimal Illustrator-grade nodes!
     if S >= 2.0:
-        sigma2 = max((0.52 * err) ** 2, 1e-6)
-        BIC_L, BIC_A, BIC_C = 4.5, 5.5, 8.5
+        sigma2 = max((0.56 * err) ** 2, 1e-6)
+        BIC_L, BIC_A, BIC_C = 5.8, 6.8, 11.8
     else:
-        sigma2 = max((0.40 * err) ** 2, 1e-6)
-        BIC_L, BIC_A, BIC_C = 2.6, 3.1, 4.2
+        sigma2 = max((0.41 * err) ** 2, 1e-6)
+        BIC_L, BIC_A, BIC_C = 2.9, 3.4, 4.8
     lt_short = line_tol * S
     lt_long = max(line_tol * 1.45, 0.19) * S
     at = arc_tol * S
@@ -714,10 +714,116 @@ def polish_g2_cubics(segs, Q, S=1.0, max_node_shift=0.28, lam_g2=0.32, lam_fair=
     return segs
 
 
-def _critic_repair(typed_segs, Q, S=1.0, err=0.95, fair_weight=0.06, max_node_shift=0.28):
+def coalesce_smooth_segs(segs, S=4.0, err=0.95, line_tol=0.16, arc_tol=0.20):
+    """Drift-free post-polish segment coalescing: merges adjacent G1-smooth `(c1, c2)` pairs
+    while checking error strictly against the original pre-coalesced reference geometry."""
+    if len(segs) < 2:
+        return segs
+    out = [c.copy() for c in segs]
+    ts = np.linspace(0.0, 1.0, 9)[:, None]
+    mt = 1.0 - ts
+    lt = max(line_tol, 0.14 if S >= 2.0 else 0.11) * S
+    at = (arc_tol if S >= 2.0 else min(arc_tol, 0.16)) * S
+    err_lim = (0.62 if S >= 2.0 else 0.52) * err
+
+    def _eval_pts(c):
+        return (mt ** 3) * c[0] + 3.0 * (mt ** 2) * ts * c[1] + 3.0 * mt * (ts ** 2) * c[2] + (ts ** 3) * c[3]
+
+    refs = [_eval_pts(c) for c in out]
+
+    for _ in range(2):
+        merged_any = False
+        nxt_c = []
+        nxt_r = []
+        i = 0
+        n = len(out)
+        while i < n:
+            if i == n - 1:
+                nxt_c.append(out[i])
+                nxt_r.append(refs[i])
+                break
+            c1, c2 = out[i], out[i + 1]
+            t1_e = _unit(c1[3] - c1[2])
+            t2_s = _unit(c2[1] - c2[0])
+            if float(t1_e @ t2_s) < 0.990:
+                nxt_c.append(c1)
+                nxt_r.append(refs[i])
+                i += 1
+                continue
+
+            t_s = _unit(c1[1] - c1[0])
+            t_e = _unit(c2[3] - c2[2])
+            if float(t_s @ t_e) <= -0.50:
+                nxt_c.append(c1)
+                nxt_r.append(refs[i])
+                i += 1
+                continue
+
+            ch = c2[3] - c1[0]
+            chL = float(np.hypot(ch[0], ch[1]))
+            if chL < 1e-6:
+                nxt_c.append(c1)
+                nxt_r.append(refs[i])
+                i += 1
+                continue
+
+            pts_ref = np.vstack([refs[i], refs[i + 1][1:]])
+            if len(pts_ref) > 33:
+                pts_ref = pts_ref[np.linspace(0, len(pts_ref) - 1, 33).round().astype(int)]
+            arc_l = float(np.hypot(*np.diff(pts_ref, axis=0).T).sum())
+            if arc_l > 2.0 * chL:
+                nxt_c.append(c1)
+                nxt_r.append(refs[i])
+                i += 1
+                continue
+
+            u_ch = ch / chL
+            n_ch = np.array([-u_ch[1], u_ch[0]], dtype=np.float64)
+            max_perp = float(np.abs((pts_ref - c1[0]) @ n_ch).max())
+            cand = None
+            if max_perp <= lt and float(t_s @ u_ch) >= 0.98 and float(t_e @ u_ch) >= 0.98:
+                cand = np.array([c1[0], c1[0] + ch / 3.0, c1[0] + 2.0 * ch / 3.0, c2[3]], dtype=np.float64)
+
+            if cand is None:
+                arc = _fit_arc_endpoints(pts_ref)
+                if arc is not None:
+                    cen, r, max_eA, _, t0_a, t1_a, sgn, span = arc
+                    if 0.45 * S < r < 350.0 * S and max_eA <= at and span <= 0.85 * np.pi:
+                        if float(t0_a @ t_s) > 0.997 and float(t1_a @ t_e) > 0.997:
+                            cand = _arc_to_cubic(c1[0], c2[3], cen, r, sgn, span)
+
+            if cand is None:
+                c_m, max_eC, _ = _fit_cubic_span(pts_ref, t_s, -t_e, err_lim)
+                if max_eC <= err_lim:
+                    h1 = float(np.hypot(*(c_m[1] - c_m[0])))
+                    h2 = float(np.hypot(*(c_m[3] - c_m[2])))
+                    if h1 <= 1.55 * chL and h2 <= 1.55 * chL:
+                        r1 = _cubic_curv_roughness(c1, S=S)
+                        r2 = _cubic_curv_roughness(c2, S=S)
+                        if _cubic_curv_roughness(c_m, S=S) <= 1.15 * (r1 + r2 + 0.30):
+                            cand = c_m
+
+            if cand is not None:
+                nxt_c.append(cand)
+                nxt_r.append(pts_ref)
+                i += 2
+                merged_any = True
+            else:
+                nxt_c.append(c1)
+                nxt_r.append(refs[i])
+                i += 1
+        out = nxt_c
+        refs = nxt_r
+        if not merged_any or len(out) < 2:
+            break
+    return out
+
+
+def _critic_repair(typed_segs, Q, S=1.0, err=0.95, fair_weight=0.06, max_node_shift=0.28, line_tol=0.14, arc_tol=0.18):
     """Auto Geometric Critic:
     1. Polishes contiguous cubic runs with Vector-Space G2 Curvature-Energy Polishing.
     2. Checks every interior join for residual >4 deg tangent kinks (not at locked corners) and aligns handles.
+    3. Greedily coalesces adjacent redundant G1 segments cleanly within tolerance.
     """
     out = []
     # Group contiguous 'C' runs for G2 vector-space polishing
@@ -763,7 +869,7 @@ def _critic_repair(typed_segs, Q, S=1.0, err=0.95, fair_weight=0.06, max_node_sh
                 tm = _unit(t1 + t2)
                 c1[2] = c1[3] - n1 * tm
                 c2[1] = c2[0] + n2 * tm
-    return out
+    return coalesce_smooth_segs(out, S=S, err=err, line_tol=line_tol, arc_tol=arc_tol)
 
 
 def solve_smooth_span(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.14, arc_tol=0.18, polish_g2=True, fair_weight=0.06, max_node_shift=0.28):
@@ -795,13 +901,83 @@ def solve_smooth_span(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.14
 
     typed = fit_mdl_dp(Qc, tac, tbc, err=err, S=S, allow_arcs=allow_arcs, line_tol=line_tol, arc_tol=arc_tol)
     if polish_g2:
-        segs = _critic_repair(typed, Qc, S=S, err=err, fair_weight=fair_weight, max_node_shift=max_node_shift)
+        segs = _critic_repair(typed, Qc, S=S, err=err, fair_weight=fair_weight, max_node_shift=max_node_shift, line_tol=line_tol, arc_tol=arc_tol)
     else:
         segs = [c for _, c in typed]
 
     if flip:
         segs = [c[::-1].copy() for c in segs[::-1]]
     return segs
+
+
+def snap_bilateral_symmetry(pts, S=4.0, p95_tol=0.35, max_tol=0.70, blend=0.35):
+    """Detect clean vertical/horizontal bilateral symmetry on an isolated closed loop and
+    gently blend matching mirror pairs toward exact bilateral symmetry."""
+    P = np.asarray(pts, dtype=np.float64)
+    closed = len(P) >= 3 and float(np.hypot(*(P[-1] - P[0]))) < 1e-6
+    Q = P[:-1].copy() if closed else P.copy()
+    N = len(Q)
+    if N < 16 or N > 512:
+        return pts
+    cx, cy = float(Q[:, 0].mean()), float(Q[:, 1].mean())
+
+    for axis in (0, 1):
+        if axis == 0:
+            P_mir = np.column_stack([2.0 * cx - Q[:, 0], Q[:, 1]])
+        else:
+            P_mir = np.column_stack([Q[:, 0], 2.0 * cy - Q[:, 1]])
+        dx = Q[:, 0:1] - P_mir[:, 0][None, :]
+        dy = Q[:, 1:2] - P_mir[:, 1][None, :]
+        d2 = dx * dx + dy * dy
+        nn_idx = d2.argmin(axis=1)
+        d_min = np.sqrt(d2[np.arange(N), nn_idx])
+        if float(np.percentile(d_min, 95)) <= p95_tol * S and float(d_min.max()) <= max_tol * S:
+            Q_sym = (1.0 - blend) * Q + blend * P_mir[nn_idx]
+            return np.vstack([Q_sym, Q_sym[:1]]) if closed else Q_sym
+    return pts
+
+
+def snap_hv_open_segs(segs, S=4.0, angle_deg=1.3, min_len=4.0, line_tol=0.14):
+    """Snap interior near-horizontal / near-vertical straight segments on an open chain to
+    exact H/V while keeping chain start/end vertices (`segs[0][0]`, `segs[-1][3]`) 100% FIXED."""
+    n = len(segs)
+    if n < 3:
+        return segs
+    out = [c.copy() for c in segs]
+    sin_thr = np.sin(np.radians(angle_deg))
+    lt = line_tol * S
+    ml = min_len * S
+
+    for k in range(1, n - 1):
+        c = out[k]
+        ch = c[3] - c[0]
+        L = float(np.hypot(ch[0], ch[1]))
+        if L < ml:
+            continue
+        nn = np.array([-ch[1], ch[0]], dtype=np.float64) / L
+        if max(abs(float((c[1] - c[0]) @ nn)), abs(float((c[2] - c[0]) @ nn))) > lt:
+            continue
+        if abs(ch[1]) / L < sin_thr:
+            ym = 0.5 * (c[0, 1] + c[3, 1])
+            d0 = ym - c[0, 1]; d3 = ym - c[3, 1]
+            c[0, 1] = ym; c[3, 1] = ym
+            c[1] = c[0] + (c[3] - c[0]) / 3.0
+            c[2] = c[0] + 2.0 * (c[3] - c[0]) / 3.0
+            prev = out[k - 1]
+            nxt = out[k + 1]
+            prev[3, 1] = ym; prev[2, 1] += d0
+            nxt[0, 1] = ym; nxt[1, 1] += d3
+        elif abs(ch[0]) / L < sin_thr:
+            xm = 0.5 * (c[0, 0] + c[3, 0])
+            d0 = xm - c[0, 0]; d3 = xm - c[3, 0]
+            c[0, 0] = xm; c[3, 0] = xm
+            c[1] = c[0] + (c[3] - c[0]) / 3.0
+            c[2] = c[0] + 2.0 * (c[3] - c[0]) / 3.0
+            prev = out[k - 1]
+            nxt = out[k + 1]
+            prev[3, 0] = xm; prev[2, 0] += d0
+            nxt[0, 0] = xm; nxt[1, 0] += d3
+    return out
 
 
 def snap_hv_closed_segs(segs, S=1.0, angle_deg=1.5, min_len=2.2, line_tol=0.14):

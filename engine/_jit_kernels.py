@@ -615,11 +615,11 @@ def jit_fit_mdl_dp(
     K = nodes.shape[0]
 
     if S >= 2.0:
-        sigma2 = max((0.52 * err) ** 2, 1e-6)
-        BIC_L, BIC_A, BIC_C = 4.5, 5.5, 8.5
+        sigma2 = max((0.56 * err) ** 2, 1e-6)
+        BIC_L, BIC_A, BIC_C = 5.8, 6.8, 11.8
     else:
-        sigma2 = max((0.40 * err) ** 2, 1e-6)
-        BIC_L, BIC_A, BIC_C = 2.6, 3.1, 4.2
+        sigma2 = max((0.41 * err) ** 2, 1e-6)
+        BIC_L, BIC_A, BIC_C = 2.9, 3.4, 4.8
 
     lt_short = line_tol * S
     lt_long = max(line_tol * 1.45, 0.19) * S

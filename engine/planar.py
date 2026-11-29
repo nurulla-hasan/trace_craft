@@ -738,6 +738,271 @@ def extract_chains(L):
     return chains
 
 
+def _bilerp_rgb(img_rgb_f32, gx, gy):
+    """Vectorized bilinear RGB sampling at 1x grid-corner coordinates `(gx, gy)`."""
+    H, W = img_rgb_f32.shape[:2]
+    fx = np.clip(gx - 0.5, 0.0, W - 1.0001)
+    fy = np.clip(gy - 0.5, 0.0, H - 1.0001)
+    x0 = fx.astype(np.int32)
+    y0 = fy.astype(np.int32)
+    tx = (fx - x0)[:, None]
+    ty = (fy - y0)[:, None]
+    p00 = img_rgb_f32[y0, x0]
+    p10 = img_rgb_f32[y0, x0 + 1]
+    p01 = img_rgb_f32[y0 + 1, x0]
+    p11 = img_rgb_f32[y0 + 1, x0 + 1]
+    return (1.0 - ty) * ((1.0 - tx) * p00 + tx * p10) + ty * ((1.0 - tx) * p01 + tx * p11)
+
+
+def _chain_tangents_normals(Q, closed):
+    """Smooth symmetric forward unit tangents and inward-left unit normals for polyline vertices."""
+    n = len(Q)
+    t = np.zeros((n, 2), dtype=np.float64)
+    if closed:
+        v = np.roll(Q, -1, axis=0) - np.roll(Q, 1, axis=0)
+    else:
+        v = np.zeros_like(Q)
+        v[0] = Q[1] - Q[0]
+        v[-1] = Q[-1] - Q[-2]
+        v[1:-1] = Q[2:] - Q[:-2]
+    ln = np.hypot(v[:, 0], v[:, 1])
+    ok = ln > 1e-9
+    t[ok] = v[ok] / ln[ok, None]
+    if not ok.all():
+        t[~ok] = np.array([1.0, 0.0])
+    # Extract-chains orientation: left side lies along (+t_y, -t_x)
+    n_left = np.stack([t[:, 1], -t[:, 0]], axis=1)
+    return t, n_left
+
+
+def refine_chains_1x_coverage(chains, pal_rgb, raw_crop_bgr, pad=8, S=4, max_shift_1x=0.30, damping=0.70):
+    """Phase 3 Direct 1x Analytical Raster-Coverage Refinement:
+    Centers continuous chain boundaries onto the true local symmetric inflection midpoint of
+    the original 1x image (`raw_crop_bgr`), eliminating 4x upscaler/AI stair-step bias without
+    eroding thin JPEG-blurred dark outlines while keeping endpoints & symmetry 100% intact.
+    """
+    if not chains or raw_crop_bgr is None or pal_rgb is None:
+        return chains
+
+    pad_r = 2
+    raw_rgb = cv2.copyMakeBorder(
+        raw_crop_bgr[:, :, ::-1], pad_r, pad_r, pad_r, pad_r,
+        cv2.BORDER_CONSTANT, value=(255, 255, 255),
+    ).astype(np.float32)
+
+    for c in chains:
+        P = c['pts']
+        closed = c['closed']
+        Q = P[:-1].copy() if closed else P.copy()
+        if len(Q) < 5:
+            continue
+
+        cL = np.asarray(pal_rgb[c['left']], dtype=np.float64) if c['left'] >= 0 else np.array([255.0, 255.0, 255.0])
+        cR = np.asarray(pal_rgb[c['right']], dtype=np.float64) if c['right'] >= 0 else np.array([255.0, 255.0, 255.0])
+        v = cL - cR
+        vv = float(v @ v)
+        norm_v = float(np.sqrt(vv))
+        if norm_v < 28.0:
+            continue
+
+        _, n_left = _chain_tangents_normals(Q, closed)
+        gx = Q[:, 0] / S - pad + pad_r
+        gy = Q[:, 1] / S - pad + pad_r
+
+        I0 = _bilerp_rgb(raw_rgb, gx, gy).astype(np.float64)
+        Ip = _bilerp_rgb(raw_rgb, gx + 0.75 * n_left[:, 0], gy + 0.75 * n_left[:, 1]).astype(np.float64)
+        Im = _bilerp_rgb(raw_rgb, gx - 0.75 * n_left[:, 0], gy - 0.75 * n_left[:, 1]).astype(np.float64)
+
+        a0 = ((I0 - cR) @ v) / vv
+        ap = ((Ip - cR) @ v) / vv
+        am = ((Im - cR) @ v) / vv
+
+        proj = cR + np.clip(a0, 0.0, 1.0)[:, None] * v[None, :]
+        perp_ratio = np.linalg.norm(I0 - proj, axis=1) / norm_v
+
+        a_mid = 0.5 * (ap + am)
+        valid = (
+            (perp_ratio < 0.25)
+            & ((ap - am) >= 0.35)
+            & (ap > a0)
+            & (a0 > am)
+        )
+        if not valid.any():
+            continue
+
+        slope = np.maximum((ap - am) / 1.50, 0.75)
+        ds = np.where(valid, np.clip((a_mid - a0) / slope, -max_shift_1x, max_shift_1x) * damping, 0.0)
+        if not closed:
+            ds[0] = 0.0
+            ds[-1] = 0.0
+
+        for _ in range(2):
+            if closed:
+                ds = 0.5 * ds + 0.25 * (np.roll(ds, 1) + np.roll(ds, -1))
+            else:
+                ds[1:-1] = 0.5 * ds[1:-1] + 0.25 * (ds[:-2] + ds[2:])
+                ds[0] = 0.0
+                ds[-1] = 0.0
+        ds = np.clip(ds, -max_shift_1x, max_shift_1x)
+
+        Q_new = Q + (ds * S)[:, None] * n_left
+        if closed:
+            c['pts'] = np.vstack([Q_new, Q_new[:1]])
+        else:
+            Q_new[0] = P[0]
+            Q_new[-1] = P[-1]
+            c['pts'] = Q_new
+
+    return chains
+
+
+def smooth_parallel_ribbon_chains(chains, L, S=4.0, max_shift=0.24):
+    """Phase 3 Parallel-Stroke / Ribbon Uniformity Prior:
+    Detects thin elongated ribbon regions (`120 <= area <= 12000`, `area/perim <= 2.8*S`,
+    isoperimetric ratio `>= 34`) and gently nudges opposing boundary walls toward local
+    running-median thickness without touching open junction endpoints.
+    """
+    if not chains or L is None:
+        return chains
+    from scipy.spatial import cKDTree
+
+    pos_L = L[L >= 0]
+    if pos_L.size == 0:
+        return chains
+    areas = np.bincount(pos_L)
+
+    reg_chains = defaultdict(list)
+    reg_perim = defaultdict(float)
+    for ci, c in enumerate(chains):
+        P = c['pts']
+        if len(P) < 3:
+            continue
+        plen = float(np.hypot(*np.diff(P, axis=0).T).sum())
+        if c['left'] >= 0:
+            reg_chains[c['left']].append(ci)
+            reg_perim[c['left']] += plen
+        if c['right'] >= 0 and c['right'] != c['left']:
+            reg_chains[c['right']].append(ci)
+            reg_perim[c['right']] += plen
+
+    for r, c_idxs in reg_chains.items():
+        if r >= len(areas):
+            continue
+        area = int(areas[r])
+        perim = reg_perim[r]
+        if not (120 <= area <= 12000):
+            continue
+        if (area / max(perim, 1.0)) > 2.8 * S or ((perim * perim) / max(float(area), 1.0)) < 34.0:
+            continue
+
+        pts_list = []
+        nrm_list = []
+        cid_list = []
+        vid_list = []
+        per_chain_slices = []
+        offset = 0
+
+        for ci in c_idxs:
+            c = chains[ci]
+            P = c['pts']
+            closed = c['closed']
+            Q = P[:-1] if closed else P
+            if len(Q) < 6:
+                continue
+            _, n_left = _chain_tangents_normals(Q, closed)
+            n_in = n_left if c['left'] == r else -n_left
+            nv = len(Q)
+            pts_list.append(Q)
+            nrm_list.append(n_in)
+            cid_list.append(np.full(nv, ci, dtype=np.int32))
+            vid_list.append(np.arange(nv, dtype=np.int32))
+            per_chain_slices.append((ci, closed, offset, offset + nv))
+            offset += nv
+
+        if offset < 16 or offset > 2000:
+            continue
+
+        pts_all = np.vstack(pts_list)
+        nrm_all = np.vstack(nrm_list)
+        cid_all = np.concatenate(cid_list)
+        vid_all = np.concatenate(vid_list)
+
+        tree = cKDTree(pts_all)
+        w_min, w_max = 0.9 * S, 5.2 * S
+        nbr_lists = tree.query_ball_point(pts_all, r=w_max)
+        w_est = np.zeros(offset, dtype=np.float64)
+        has_match = np.zeros(offset, dtype=bool)
+
+        for i in range(offset):
+            cand = np.asarray(nbr_lists[i], dtype=np.int32)
+            if cand.size <= 1:
+                continue
+            ci_i = cid_all[i]
+            vi_i = int(vid_all[i])
+            mask_c = (cid_all[cand] != ci_i) | (np.abs(vid_all[cand] - vi_i) >= 6)
+            if not mask_c.any():
+                continue
+            cand = cand[mask_c]
+            dp = pts_all[cand] - pts_all[i]
+            d_arr = np.hypot(dp[:, 0], dp[:, 1])
+            dots = nrm_all[cand] @ nrm_all[i]
+            valid = (d_arr >= w_min) & (d_arr <= w_max) & (dots < -0.90)
+            if valid.any():
+                w_est[i] = float(d_arr[valid].min())
+                has_match[i] = True
+
+        if not has_match.any():
+            continue
+
+        for ci, closed, s0, s1 in per_chain_slices:
+            c = chains[ci]
+            P = c['pts']
+            Q = P[:-1].copy() if closed else P.copy()
+            nv = len(Q)
+            segs_len = np.hypot(*np.diff(Q, axis=0).T)
+            step_est = float(np.median(segs_len)) if segs_len.size else 1.0
+            step_est = max(0.5, step_est)
+            target_k = max(15, int(round(16.0 * S / step_est))) | 1
+
+            hm = has_match[s0:s1]
+            wr = w_est[s0:s1]
+            n_in = nrm_all[s0:s1]
+            shift_in = np.zeros(nv, dtype=np.float64)
+
+            # Find contiguous runs of matched ribbon wall vertices
+            idx = 0
+            while idx < nv:
+                if not hm[idx]:
+                    idx += 1
+                    continue
+                end = idx + 1
+                while end < nv and hm[end]:
+                    end += 1
+                if end - idx >= 8:
+                    w_sub = wr[idx:end]
+                    sigma_w = max(3.0, (5.5 * S) / step_est)
+                    w_smooth = ndi.gaussian_filter1d(w_sub, sigma=sigma_w, mode='nearest')
+                    delta = np.clip(0.50 * (w_sub - w_smooth), -max_shift * S, max_shift * S)
+                    delta[0] = 0.0
+                    delta[-1] = 0.0
+                    shift_in[idx:end] = delta
+                idx = end
+
+            if not closed:
+                shift_in[0] = 0.0
+                shift_in[-1] = 0.0
+            if np.any(shift_in != 0.0):
+                Q_new = Q + shift_in[:, None] * n_in
+                if closed:
+                    c['pts'] = np.vstack([Q_new, Q_new[:1]])
+                else:
+                    Q_new[0] = P[0]
+                    Q_new[-1] = P[-1]
+                    c['pts'] = Q_new
+
+    return chains
+
+
 def _bilerp_grid(field2d, gx, gy):
     """Bilinear sample of a 2D image array at grid-corner coordinates `(gx, gy)` where pixel `[r, c]`
     has its center at `(c + 0.5, r + 0.5)`."""
@@ -852,6 +1117,8 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=58.0, win=3, max_dev
             segs += CS.solve_smooth_span(Q, ta, tb, err=err_q, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.16), arc_tol=max(ARC_TOL, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
         else:
             segs += BF.fit_hybrid(Q, ta, tb, err_q, S=S) if len(Q) >= 16 else BF.fit_cubic(Q, ta, tb, err_q)
+    if mdl_solver and len(segs) >= 3:
+        segs = CS.snap_hv_open_segs(segs, S=S, angle_deg=1.3, min_len=4.0, line_tol=max(LINE_TOL, 0.14))
     return segs
 
 
@@ -976,6 +1243,23 @@ def fit_primitive(pts, S=4, tol=0.32):
                 dist = np.abs(k * k - 1.0) / (2.0 * np.maximum(g, 1e-9))
                 if float(dist.max()) < tol_e * S:
                     if angle > 90.0: angle -= 180.0
+                    # Axis & circle prior snapping on clean geometric fits
+                    if abs(rx - ry) / max(rx, ry) < 0.045:
+                        r_avg = 0.5 * (rx + ry)
+                        if float(np.abs(np.hypot(dx, dy) - r_avg).max()) < max(tol, 0.36) * S:
+                            return dict(kind='circle', cx=float(cx), cy=float(cy), rx=float(r_avg), ry=float(r_avg), rot=0.0, cw=cw)
+                    for target_ang in (-90.0, -45.0, 0.0, 45.0, 90.0):
+                        if abs(angle - target_ang) <= 2.2:
+                            r_t = np.radians(target_ang)
+                            ct, st = np.cos(r_t), np.sin(r_t)
+                            ut = dx * ct + dy * st
+                            vt = -dx * st + dy * ct
+                            kt = np.hypot(ut / rx, vt / ry)
+                            gt = np.hypot(ut / (rx * rx), vt / (ry * ry))
+                            dt_snap = np.abs(kt * kt - 1.0) / (2.0 * np.maximum(gt, 1e-9))
+                            if float(dt_snap.max()) < tol_e * S:
+                                angle = float(target_ang)
+                            break
                     return dict(kind='ellipse', cx=float(cx), cy=float(cy), rx=float(rx), ry=float(ry), rot=float(angle), cw=cw)
         except cv2.error:
             pass
@@ -988,45 +1272,60 @@ def fit_primitive(pts, S=4, tol=0.32):
             ratio = w / max(h, 1e-6)
             if h >= 1.6 * S and ratio <= 14.0:
                 if angle > 90.0: angle -= 180.0
-                rad = np.radians(angle)
-                ca, sa = np.cos(rad), np.sin(rad)
-                # For elongated capsules (e.g. basket handles / slots), refine center/extents via robust percentiles
-                # so a single 1px JPEG pinch on one flank never shifts the bounding box!
-                dx0, dy0 = P[:, 0] - cx, P[:, 1] - cy
-                u0 = dx0 * ca + dy0 * sa
-                v0 = -dx0 * sa + dy0 * ca
-                if ratio >= 2.2:
-                    u_lo, u_hi = float(np.percentile(u0, 1)), float(np.percentile(u0, 99))
-                    v_lo, v_hi = float(np.percentile(v0, 2)), float(np.percentile(v0, 98))
-                    du = 0.5 * (u_lo + u_hi); dv = 0.5 * (v_lo + v_hi)
-                    cx = float(cx + du * ca - dv * sa)
-                    cy = float(cy + du * sa + dv * ca)
-                    w = max(w * 0.85, u_hi - u_lo)
-                    h = max(h * 0.80, v_hi - v_lo)
-                    dx0, dy0 = P[:, 0] - cx, P[:, 1] - cy
-                    u0 = dx0 * ca + dy0 * sa
-                    v0 = -dx0 * sa + dy0 * ca
-                au = np.abs(u0); av = np.abs(v0)
-                hw, hh = w / 2.0, h / 2.0
-                best_r = None
-                for frac in np.linspace(0.0, 1.0, 21):
-                    r_try = frac * hh
-                    qx = au - (hw - r_try); qy = av - (hh - r_try)
-                    sdf = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r_try
-                    ad = np.abs(sdf)
-                    err_r = float(ad.max())
-                    p90_r = float(np.percentile(ad, 90))
-                    # Gently prefer subtle corner rounding over harsh 90-deg sharp corners when errors tie
-                    bonus = (0.11 * S if h < 4.5 * S else 0.06 * S) if 0.18 <= frac <= 0.48 else 0.0
-                    score = (p90_r if (ratio >= 2.2 and frac >= 0.70) else err_r) - bonus
-                    if best_r is None or score < best_r[0]:
-                        best_r = (score, err_r, p90_r, float(r_try), float(frac))
+                # Check exact axis snap within 2.2 deg (0, +-45, +-90)
+                def _eval_rect(ang_deg):
+                    rad_a = np.radians(ang_deg)
+                    ca_a, sa_a = np.cos(rad_a), np.sin(rad_a)
+                    dx0_a, dy0_a = P[:, 0] - cx, P[:, 1] - cy
+                    u0_a = dx0_a * ca_a + dy0_a * sa_a
+                    v0_a = -dx0_a * sa_a + dy0_a * ca_a
+                    cx_a, cy_a, w_a, h_a = float(cx), float(cy), float(w), float(h)
+                    if ratio >= 2.2:
+                        u_lo, u_hi = float(np.percentile(u0_a, 1)), float(np.percentile(u0_a, 99))
+                        v_lo, v_hi = float(np.percentile(v0_a, 2)), float(np.percentile(v0_a, 98))
+                        du = 0.5 * (u_lo + u_hi); dv = 0.5 * (v_lo + v_hi)
+                        cx_a = float(cx + du * ca_a - dv * sa_a)
+                        cy_a = float(cy + du * sa_a + dv * ca_a)
+                        w_a = min(float(w), max(w * 0.85, u_hi - u_lo))
+                        h_a = min(float(h), max(h * 0.80, v_hi - v_lo))
+                        dx0_a, dy0_a = P[:, 0] - cx_a, P[:, 1] - cy_a
+                        u0_a = dx0_a * ca_a + dy0_a * sa_a
+                        v0_a = -dx0_a * sa_a + dy0_a * ca_a
+                    au_a = np.abs(u0_a); av_a = np.abs(v0_a)
+                    hw_a, hh_a = w_a / 2.0, h_a / 2.0
+                    best_a = None
+                    for frac in np.linspace(0.0, 1.0, 21):
+                        r_try = frac * hh_a
+                        qx = au_a - (hw_a - r_try); qy = av_a - (hh_a - r_try)
+                        sdf = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r_try
+                        ad = np.abs(sdf)
+                        err_r = float(ad.max())
+                        p90_r = float(np.percentile(ad, 90))
+                        bonus = (0.11 * S if h_a < 4.5 * S else 0.06 * S) if 0.18 <= frac <= 0.48 else 0.0
+                        score = (p90_r if (ratio >= 2.2 and frac >= 0.70) else err_r) - bonus
+                        if best_a is None or score < best_a[0]:
+                            best_a = (score, err_r, p90_r, float(r_try), float(frac), cx_a, cy_a, w_a, h_a)
+                    return best_a
+
+                best_r = _eval_rect(angle)
                 if best_r is not None:
-                    _, err_r, p90_r, r_best, f_best = best_r
+                    _, err_r, p90_r, r_best, f_best, cx_f, cy_f, w_f, h_f = best_r
                     ok_std = err_r < tol * S
                     ok_cap = (ratio >= 2.2 and f_best >= 0.70 and p90_r < 0.28 * S and err_r < 1.05 * S)
                     if ok_std or ok_cap:
-                        return dict(kind='rect', cx=float(cx), cy=float(cy), w=float(w), h=float(h), r=r_best, rot=float(angle), cw=cw)
+                        final_ang = float(angle)
+                        for target_ang in (-90.0, -45.0, 0.0, 45.0, 90.0):
+                            if abs(final_ang - target_ang) <= 2.2:
+                                snap_r = _eval_rect(target_ang)
+                                if snap_r is not None:
+                                    _, s_err, s_p90, s_rb, s_fb, s_cx, s_cy, s_w, s_h = snap_r
+                                    s_ok_std = s_err < tol * S
+                                    s_ok_cap = (ratio >= 2.2 and s_fb >= 0.70 and s_p90 < 0.28 * S and s_err < 1.05 * S)
+                                    if s_ok_std or s_ok_cap:
+                                        final_ang = float(target_ang)
+                                        r_best, cx_f, cy_f, w_f, h_f = s_rb, s_cx, s_cy, s_w, s_h
+                                break
+                        return dict(kind='rect', cx=cx_f, cy=cy_f, w=w_f, h=h_f, r=r_best, rot=final_ang, cw=cw)
         except cv2.error:
             pass
     return None
@@ -1230,6 +1529,9 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
     chains = extract_chains(L)
     if subpixel and den is not None:
         subpixel_refine_chains(chains, pal_rgb, den)
+        if raw_crop is not None:
+            refine_chains_1x_coverage(chains, pal_rgb, raw_crop, pad=pad, S=S)
+        smooth_parallel_ribbon_chains(chains, L, S=S)
     # Build region-to-chain map first (including -1 exterior silhouette for exact seam clipPath!)
     starts = {l: defaultdict(list) for l in np.unique(L) if l >= 0}
     bg_starts = defaultdict(list)
@@ -1262,7 +1564,11 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
             fits.append(None)
         else:
             is_ext = (c['left'] < 0 or c['right'] < 0)
-            fits.append(fit_loop(c['pts'], err, smooth, max_dev=max_dev, fair=is_ext, S=S, mdl_solver=mdl_solver) if c['closed'] else fit_chain(c['pts'], err, smooth, max_dev=max_dev, S=S, fair=is_ext, mdl_solver=mdl_solver))
+            if c['closed']:
+                pts_l = CS.snap_bilateral_symmetry(c['pts'], S=S) if (ep_count[c['v'][0]] == 2) else c['pts']
+                fits.append(fit_loop(pts_l, err, smooth, max_dev=max_dev, fair=is_ext, S=S, mdl_solver=mdl_solver))
+            else:
+                fits.append(fit_chain(c['pts'], err, smooth, max_dev=max_dev, S=S, fair=is_ext, mdl_solver=mdl_solver))
 
     def _walk_loops(pool):
         loops = []
