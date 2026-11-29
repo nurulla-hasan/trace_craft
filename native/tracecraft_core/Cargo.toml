@@ -1,0 +1,18 @@
+[package]
+name = "tracecraft_core"
+version = "0.1.0"
+edition = "2021"
+description = "Compiled Rust + PyO3 native acceleration core for TraceCraft SVG vectorizer"
+
+[lib]
+name = "tracecraft_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+numpy = "0.23"
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

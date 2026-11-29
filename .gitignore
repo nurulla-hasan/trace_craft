@@ -88,6 +88,8 @@ training/runs/
 *.pth
 *.ckpt
 engine/models/*.onnx
+native/tracecraft_core/target/
+*.pyd
 .env.development.local
 .env.test.local
 .env.production.local
