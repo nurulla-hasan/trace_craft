@@ -161,7 +161,7 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         # Check health contract includes aiUpscalerBackend
         h = health()
         self.assertIn("aiUpscalerBackend", h)
-        self.assertIn(h["aiUpscalerBackend"], ("onnx", "realesrgan", "none"))
+        self.assertIn(h["aiUpscalerBackend"], ("onnx", "none"))
 
         def _vi(n: int) -> bytes:
             out = bytearray()

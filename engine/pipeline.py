@@ -4,7 +4,7 @@ Preserves the exact TraceCraft API/CLI contract (`load_image`, `detect_mode`, `v
 routing automatically between:
   - `binary` (0%-AI Monochrome / 2-Color): Asymptotic-Decider Marching Squares + Dual-Contouring Corner
     Sharpening + Global MDL DP (L/A/C) + G2 Curvature Polishing -> pure evenodd compound SVG.
-  - `color` (Colored Flat / Cel-Shaded / Outlined): Local GPU Real-ESRGAN 4x restoration (with raw-1x
+  - `color` (Colored Flat / Cel-Shaded / Outlined): Local 4x custom ONNX Vector-Clean restoration (DirectML/CUDA/CPU, with raw-1x
     interior/exterior hallucination & 1px thin-filament guards; graceful cubic fallback when binary is
     unavailable) + Zero-Bias Sub-Pixel De-Staircasing + Global MDL DP + G2 Fairing + CIE Lab palette
     consolidation across 100% of canvas foreground (icons + typography).

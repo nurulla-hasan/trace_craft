@@ -7,4 +7,5 @@ resvg-py
 fastapi
 uvicorn
 python-multipart
-onnxruntime>=1.19.0
+onnxruntime-directml>=1.19.0; sys_platform == "win32"
+onnxruntime>=1.19.0; sys_platform != "win32"

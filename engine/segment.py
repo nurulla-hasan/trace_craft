@@ -10,11 +10,6 @@ like maroon rings on Devil, peach eye halos on Pumpkin, and gray bands on Party 
      local adjacent seed colors A and B at alpha=0.5 -> 3rd-color AA halos mathematically impossible)
 """
 import math
-import os
-import re
-import subprocess
-import sys
-import tempfile
 import cv2
 import numpy as np
 from scipy import ndimage as ndi
@@ -67,76 +62,27 @@ def _bgr_luma_u8(arr):
     return 0.114 * arr[:, :, 0].astype(np.float32) + 0.587 * arr[:, :, 1].astype(np.float32) + 0.299 * arr[:, :, 2].astype(np.float32)
 
 
-def find_realesrgan():
-    """Locate bundled local realesrgan-ncnn-vulkan binary + models directory (Windows & Linux safe)."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    bin_name = 'realesrgan-ncnn-vulkan.exe' if sys.platform == 'win32' else 'realesrgan-ncnn-vulkan'
-    exe = os.path.join(here, 'tools', 'realesrgan', bin_name)
-    models = os.path.join(here, 'tools', 'realesrgan', 'models')
-    if os.path.isfile(exe) and os.path.isdir(models):
-        return exe, models
-    return None, None
-
-
 def get_ai_upscaler_backend() -> str:
-    """Return active 4x AI upscaler backend: `'onnx'`, `'realesrgan'`, or `'none'`."""
+    """Return active 4x AI upscaler backend: `'onnx'` or `'none'`."""
     if ONNX_R.is_available() and ONNX_R.find_onnx_restorer() is not None:
         return 'onnx'
-    exe, _ = find_realesrgan()
-    if exe is not None:
-        return 'realesrgan'
     return 'none'
 
 
 def ai_upscale_sheet(img_bgr, model='auto', scale=SCALE):
-    """Run local 4x AI vector restoration on an entire sheet in one pass.
+    """Run local 4x custom ONNX vector restoration on an entire sheet in one pass.
 
     Routing (`model='auto'`):
       1. Custom Vector-Clean 4x Restorer ONNX (`engine/models/vector_restorer_x4.onnx` or `TRACECRAFT_RESTORER_ONNX`),
-         or an explicit `.onnx` path.
-      2. Fallback to bundled `realesrgan-ncnn-vulkan` (`realesrgan-x4plus-anime`) when ONNX weights are absent.
-      3. Return `None` when no AI backend is available (triggers clamped cubic fallback).
+         or an explicit `.onnx` path (DirectML/CUDA/CPU via `onnxruntime`).
+      2. Return `None` when ONNX runtime or weights are unavailable (triggers clamped cubic fallback).
     """
     m_str = str(model or 'auto')
     m_low = m_str.lower()
     if m_low in ('auto', 'onnx', 'vector-clean') or m_low.endswith('.onnx'):
         onnx_path = m_str if m_low.endswith('.onnx') else None
-        up_onnx = ONNX_R.onnx_upscale_sheet(img_bgr, model_path=onnx_path, scale=scale)
-        if up_onnx is not None:
-            return up_onnx
-        if m_low == 'onnx' or m_low.endswith('.onnx'):
-            return None
-
-    esrgan_model = 'realesrgan-x4plus-anime' if m_low in ('auto', 'onnx', 'vector-clean') else m_str
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', esrgan_model):
-        return None
-    exe, models = find_realesrgan()
-    if exe is None:
-        return None
-    timeout_sec = int(os.environ.get('TRACECRAFT_UPSCALER_TIMEOUT', '120'))
-    with tempfile.TemporaryDirectory() as td:
-        inp = os.path.join(td, 'in.png')
-        out = os.path.join(td, 'out.png')
-        ok_enc, buf = cv2.imencode('.png', img_bgr)
-        if not ok_enc:
-            return None
-        with open(inp, 'wb') as f_in:
-            f_in.write(buf.tobytes())
-        cmd = [exe, '-i', inp, '-o', out, '-s', str(scale), '-m', models, '-n', esrgan_model, '-f', 'png']
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
-        except (subprocess.TimeoutExpired, OSError):
-            return None
-        if res.returncode != 0 or not os.path.isfile(out):
-            return None
-        out_bytes = np.fromfile(out, dtype=np.uint8)
-        up = cv2.imdecode(out_bytes, cv2.IMREAD_COLOR) if out_bytes.size > 0 else None
-        if up is None:
-            return None
-        th, tw = img_bgr.shape[0] * scale, img_bgr.shape[1] * scale
-        if up.shape[0] != th or up.shape[1] != tw:
-            up = cv2.resize(up, (tw, th), interpolation=cv2.INTER_AREA)
-        return up
+        return ONNX_R.onnx_upscale_sheet(img_bgr, model_path=onnx_path, scale=scale)
+    return None
 
 
 def _el(r):
@@ -444,7 +390,7 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
                 diff = (255 - den.min(axis=2)).astype(np.int32)
                 Y_ai = _bgr_luma_u8(den)
 
-        # Interior AI bright-bubble guard: catches Real-ESRGAN white/cream overshoot holes inside saturated strokes
+        # Interior AI bright-bubble guard: catches 4x AI white/cream overshoot holes inside saturated strokes
         max_Y_raw1 = cv2.dilate(Y_raw4, _el(1))
         bhall_core = (~bg) & (Y_ai > 205.0) & (max_Y_raw1 < 202.0) & ((Y_ai - Y_raw4) > 32.0)
         n_bh, cc_bh, st_bh, _ = cv2.connectedComponentsWithStats(bhall_core.astype(np.uint8), connectivity=8)
@@ -1139,7 +1085,7 @@ def segment_sticker(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), flat_grad=2.6, fla
                     ridge_rgb=28.0, merge_de=8.0, dark_de=22.0, comp_de=10.0, comp_min=14,
                     smooth_sigma=0.65, up_4x=None):
     """Drop-in replacement for engine2.trace_sticker(..., labels_only=True).
-    When `up_4x` (from Real-ESRGAN-x4plus-anime) is provided, automatically tightens edge/smoothing parameters
+    When `up_4x` (from the 4x AI vector restorer) is provided, automatically tightens edge/smoothing parameters
     to preserve the razor-sharp AI-restored corners, outlines, and highlights."""
     is_ai = up_4x is not None
     mask_sigma = 0.80 if is_ai else 0.75
