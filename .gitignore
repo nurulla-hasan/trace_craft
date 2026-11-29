@@ -80,7 +80,14 @@ Thumbs.db
 /new/
 /test/
 
-.env.local
+# Phase 2 ML training & binary model weights
+training/.venv/
+training/data/
+training/runs/
+*.pt
+*.pth
+*.ckpt
+engine/models/*.onnx
 .env.development.local
 .env.test.local
 .env.production.local

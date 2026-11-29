@@ -153,6 +153,83 @@ class TestTraceCraftEngineV4(unittest.TestCase):
             self.assertLessEqual(top["y0"], 58)
             self.assertGreaterEqual(top["y1"], 50)
 
+    def test_onnx_restorer_tiled_inference_and_white_tile_skip(self) -> None:
+        import struct
+        from .restorer_onnx import onnx_upscale_sheet
+        from .segment import ai_upscale_sheet
+
+        # Check health contract includes aiUpscalerBackend
+        h = health()
+        self.assertIn("aiUpscalerBackend", h)
+        self.assertIn(h["aiUpscalerBackend"], ("onnx", "realesrgan", "none"))
+
+        def _vi(n: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = n & 0x7F
+                n >>= 7
+                out.append(b | 0x80 if n else b)
+                if not n:
+                    return bytes(out)
+
+        def _fb(fid: int, data: bytes) -> bytes:
+            return _vi((fid << 3) | 2) + _vi(len(data)) + data
+
+        def _fs(fid: int, s: str) -> bytes:
+            return _fb(fid, s.encode("utf-8"))
+
+        def _fi(fid: int, v: int) -> bytes:
+            return _vi((fid << 3) | 0) + _vi(v)
+
+        def _vinfo(name: str, elem_type: int, dims: list) -> bytes:
+            shape = b"".join(
+                _fb(1, _fi(1, d) if isinstance(d, int) else _fs(2, d)) for d in dims
+            )
+            return _fs(1, name) + _fb(2, _fb(1, _fi(1, elem_type) + _fb(2, shape)))
+
+        scales_raw = struct.pack("<4f", 1.0, 1.0, 4.0, 4.0)
+        scales_init = _fi(1, 4) + _fi(2, 1) + _fs(8, "scales") + _fb(9, scales_raw)
+        node = (
+            _fs(1, "input") + _fs(1, "") + _fs(1, "scales")
+            + _fs(2, "output") + _fs(4, "Resize")
+            + _fb(5, _fs(1, "mode") + _fs(4, "nearest") + _fi(20, 3))
+        )
+        graph = (
+            _fb(1, node) + _fs(2, "resize4x") + _fb(5, scales_init)
+            + _fb(11, _vinfo("input", 1, ["b", 3, "h", "w"]))
+            + _fb(12, _vinfo("output", 1, ["b", 3, "h4", "w4"]))
+        )
+        onnx_bytes = _fi(1, 8) + _fb(7, graph) + _fb(8, _fs(1, "") + _fi(2, 17))
+
+        img = np.full((140, 140, 3), 255, np.uint8)
+        cv2.rectangle(img, (8, 8), (58, 58), (35, 130, 240), -1)
+        cv2.circle(img, (32, 95), 20, (40, 165, 85), -1)
+
+        with tempfile.TemporaryDirectory() as td:
+            onnx_p = os.path.join(td, "resize4x.onnx")
+            with open(onnx_p, "wb") as f:
+                f.write(onnx_bytes)
+
+            stats: dict = {}
+            up = onnx_upscale_sheet(
+                img, model_path=onnx_p, scale=4, tile=64, overlap=8, white_skip=True, stats_out=stats
+            )
+            self.assertIsNotNone(up)
+            assert up is not None
+            self.assertEqual(up.shape, (560, 560, 3))
+            self.assertEqual(up.dtype, np.uint8)
+            self.assertEqual(stats["tiles_total"], 9)
+            self.assertGreaterEqual(stats["tiles_skipped_white"], 1)
+            self.assertGreaterEqual(stats["tiles_inferred"], 1)
+
+            expected = np.repeat(np.repeat(img, 4, axis=0), 4, axis=1)
+            self.assertTrue(np.array_equal(up, expected), "Tiled ONNX upscale had seam/pixel mismatch!")
+
+            up2 = ai_upscale_sheet(img, model=onnx_p, scale=4)
+            self.assertIsNotNone(up2)
+            assert up2 is not None
+            self.assertTrue(np.array_equal(up2, expected))
+
 
 if __name__ == "__main__":
     unittest.main()

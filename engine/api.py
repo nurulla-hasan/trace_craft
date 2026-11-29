@@ -14,7 +14,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
 
-from .segment import find_realesrgan
+from .segment import get_ai_upscaler_backend
 
 _ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_PARENT_DIR = os.path.dirname(_ENGINE_DIR)
@@ -89,11 +89,12 @@ def _run_vectorize_worker(
 
 @app.get("/health")
 def health() -> dict:
-    exe, _ = find_realesrgan()
+    backend = get_ai_upscaler_backend()
     return {
         "status": "ok",
         "engine": "tracecraft-v4-smart-a-subpixel-mdl",
-        "aiUpscaler": exe is not None,
+        "aiUpscaler": backend != "none",
+        "aiUpscalerBackend": backend,
         "multiCoreWorker": True,
     }
 

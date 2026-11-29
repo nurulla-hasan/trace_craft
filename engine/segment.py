@@ -17,6 +17,8 @@ import cv2
 import numpy as np
 from scipy import ndimage as ndi
 
+from . import restorer_onnx as ONNX_R
+
 SCALE = 4
 
 
@@ -31,9 +33,36 @@ def find_realesrgan():
     return None, None
 
 
-def ai_upscale_sheet(img_bgr, model='realesrgan-x4plus-anime', scale=SCALE):
-    """Run local GPU/Vulkan Real-ESRGAN anime 4x restoration on an entire sheet in one pass.
-    Returns 4x BGR ndarray (H*4, W*4, 3), or None if realesrgan-ncnn-vulkan is not installed."""
+def get_ai_upscaler_backend() -> str:
+    """Return active 4x AI upscaler backend: `'onnx'`, `'realesrgan'`, or `'none'`."""
+    if ONNX_R.is_available() and ONNX_R.find_onnx_restorer() is not None:
+        return 'onnx'
+    exe, _ = find_realesrgan()
+    if exe is not None:
+        return 'realesrgan'
+    return 'none'
+
+
+def ai_upscale_sheet(img_bgr, model='auto', scale=SCALE):
+    """Run local 4x AI vector restoration on an entire sheet in one pass.
+
+    Routing (`model='auto'`):
+      1. Custom Vector-Clean 4x Restorer ONNX (`engine/models/vector_restorer_x4.onnx` or `TRACECRAFT_RESTORER_ONNX`),
+         or an explicit `.onnx` path.
+      2. Fallback to bundled `realesrgan-ncnn-vulkan` (`realesrgan-x4plus-anime`) when ONNX weights are absent.
+      3. Return `None` when no AI backend is available (triggers clamped cubic fallback).
+    """
+    m_str = str(model or 'auto')
+    m_low = m_str.lower()
+    if m_low in ('auto', 'onnx', 'vector-clean') or m_low.endswith('.onnx'):
+        onnx_path = m_str if m_low.endswith('.onnx') else None
+        up_onnx = ONNX_R.onnx_upscale_sheet(img_bgr, model_path=onnx_path, scale=scale)
+        if up_onnx is not None:
+            return up_onnx
+        if m_low == 'onnx' or m_low.endswith('.onnx'):
+            return None
+
+    esrgan_model = 'realesrgan-x4plus-anime' if m_low in ('auto', 'onnx', 'vector-clean') else m_str
     exe, models = find_realesrgan()
     if exe is None:
         return None
@@ -41,7 +70,7 @@ def ai_upscale_sheet(img_bgr, model='realesrgan-x4plus-anime', scale=SCALE):
         inp = os.path.join(td, 'in.png')
         out = os.path.join(td, 'out.png')
         cv2.imwrite(inp, img_bgr)
-        cmd = [exe, '-i', inp, '-o', out, '-s', str(scale), '-m', models, '-n', model, '-f', 'png']
+        cmd = [exe, '-i', inp, '-o', out, '-s', str(scale), '-m', models, '-n', esrgan_model, '-f', 'png']
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0 or not os.path.isfile(out):
             return None

@@ -7,3 +7,4 @@ resvg-py
 fastapi
 uvicorn
 python-multipart
+onnxruntime>=1.19.0

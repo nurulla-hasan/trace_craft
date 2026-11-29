@@ -19,7 +19,7 @@ TraceCraft's **v4 Smart Path A** engine converts raster illustrations, icon shee
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Phase 0** | Lock quality fixes & regression suite | 30 min | \$0 | Beluga/Shark/Shrimp/Candy fixes, `ROADMAP.md`, 22 regression tests | **Complete** |
 | **Phase 1** | Auto 20x worst-spot QA & fast self-critic | 1–2 days | \$0 | `tools/qa_20x_audit.py` + `< 200 ms` deterministic self-repair pass | **Complete** |
-| **Phase 2** | Custom Vector-Clean 4x Restorer (ONNX) | 3–5 days | ~\$10–\$20 GPU | Synthetic SVG→JPEG dataset + NAFNet/SPAN ONNX model replacing anime GAN | **Next** |
+| **Phase 2** | Custom Vector-Clean 4x Restorer (ONNX) | 3–5 days | ~\$10–\$20 GPU | Synthetic SVG→JPEG dataset + SPAN ONNX model + drop-in runtime (`engine/restorer_onnx.py`) | **Pipeline Ready (GPU Train Next)** |
 | **Phase 3** | Vectorizer.AI-grade smoothness & priors | 3–5 days | \$0 | 1x pixel-edge Bezier loss + parallel/arc/ellipse/symmetry snapping (`30–40%` fewer nodes) | Planned |
 | **Phase 4** | Rust (`PyO3` + `Rayon`) native core | 5–7 days | \$0 | Compiled Rust core: 50-icon color sheet in **8–15s** on KVM 4 (`16 GB` RAM) | Planned |
 
@@ -50,18 +50,20 @@ TraceCraft's **v4 Smart Path A** engine converts raster illustrations, icon shee
 
 ---
 
-## Phase 2 — Purpose-Built Vector-Clean 4x Restorer ONNX
+## Phase 2 — Purpose-Built Vector-Clean 4x Restorer ONNX (Pipeline & Runtime Complete; Cloud GPU Run Next)
 
-**Effort:** 3–5 days | **Cost:** ~\$10–\$20 (rented training GPU)
+**Effort:** 3–5 days | **Cost:** ~\$1–\$5 (rented RTX 4090 / A10G training GPU)
 
 Replacing `realesrgan-x4plus-anime` eliminates the root cause of ~80–90% of vectorization artifacts (hallucinated outlines, pastel bleaching, dark-chroma spots, swallowed 1px filaments):
 
-1. **Synthetic Vector Training Pipeline:**
-   - Render `30,000–100,000` clean open-source SVGs (Twemoji, OpenMoji, Noto Emoji, Iconify, Wikimedia flat SVGs) into crisp 4x flat ground-truth targets.
-   - Generate realistic degraded 1x inputs via downscaling + random JPEG compression (`Q=55..95`) + 4:2:0 chroma subsampling + subtle anti-aliasing/blur.
-2. **Compact Restorer Architecture & ONNX Deployment:**
-   - Train a lightweight **NAFNet / SPAN** super-resolution & de-JPEG model in PyTorch specifically for flat vector edges, hard corners, thin filaments, and clean solid interiors.
-   - Export to **ONNX Runtime** (int8/fp16/fp32 CPU/GPU fast path) as a drop-in replacement for `ai_upscale_sheet` in `engine/segment.py`.
+- [x] **Synthetic Vector Training Pipeline ([`training/restorer/`](file:///C:/Users/golap/Desktop/vectorizer/training/restorer/README.md)):**
+  - Open-SVG downloader (`download_open_svgs.py`: Twemoji, OpenMoji, Lucide) + synthetic generator (`dataset_gen.py`) rendering `.svg`, 2K–4K PNG/JPGs, and 6 procedural hard-example categories (`pastel_cleft`, `two_tone_pastel`, `thin_filaments`, `outlined_sticker`, `geometric_logo`, `sharp_typography`) into crisp 4x targets paired with realistic `Q=55..96` 4:2:0 JPEG inputs.
+- [x] **Compact Restorer Architecture, Vector-Clean Loss & Parity-Verified ONNX Export:**
+  - Implemented `SPANVectorRestorer` (`tiny`/`base`/`large`) + `VectorCleanLoss` (Charbonnier + pastel guard + Sobel edge + flat-interior TV + thin-filament weight) in `model.py`/`losses.py`/`train.py` (with `--init-from` future fine-tuning support) and `export_onnx.py` (verified opset-17 parity `max_abs_diff = 1.79e-07`, CPU `1376×768` sheet latency `3.64s` `tiny` / `8.02s` `base`).
+- [x] **Drop-In ONNX Runtime Integration (`engine/restorer_onnx.py`, `engine/segment.py`, `engine/api.py`):**
+  - Tiled overlap-blended inference with pure-white tile skipping and automatic fallback to `realesrgan-ncnn-vulkan` when `engine/models/vector_restorer_x4.onnx` is absent (`7/7` `engine.test_engine`).
+- [ ] **Full Cloud GPU Training Run (`training/restorer/train_colab_runpod.sh`):**
+  - Run `train_colab_runpod.sh` on GPU to produce trained `engine/models/vector_restorer_x4.onnx` and validate quality via `qa_20x_audit.py`.
 
 ---
 

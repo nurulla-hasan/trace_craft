@@ -1,0 +1,8 @@
+torch>=2.3.0
+onnx>=1.16.0
+onnxruntime>=1.19.0
+opencv-python-headless
+resvg-py
+Pillow
+numpy
+tqdm
