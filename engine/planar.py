@@ -1,0 +1,1032 @@
+"""Planar partition vectorisation.
+
+Label map (HxW ints, -1 = transparent) -> regions that tile the plane without overlap:
+  1. boundary 'cracks' between differently labelled pixels -> graph -> chains between junctions (each shared boundary ONCE)
+  2. every chain: uniform resample -> Taubin smoothing (ends fixed) -> corner split -> Schneider cubic fit
+  3. a region's path is its chains walked with the region on the left (the neighbour walks the same chain reversed)
+  4. hairline strokes (mean colour of the two neighbours, non-scaling) are drawn first to hide anti-alias seams
+  5. cubic segments that are straight or circular are written as L / A
+"""
+import numpy as np, cv2
+from collections import defaultdict
+from scipy import ndimage as ndi
+from . import bezier_fit as BF
+from . import curve_solver as CS
+
+
+def clean_labels(L, min_area=14):
+    """Tiny connected components (single pixels, specks) are absorbed by the nearest larger region."""
+    small = np.zeros(L.shape, bool)
+    for l in np.unique(L):
+        n, cc, st, _ = cv2.connectedComponentsWithStats((L == l).astype(np.uint8), connectivity=4)
+        for i in range(1, n):
+            if st[i, 4] < min_area:
+                small |= (cc == i)
+    if not small.any() or small.all():
+        return L
+    _, (iy, ix) = ndi.distance_transform_edt(small, return_indices=True)
+    return L[iy, ix]
+
+
+def relabel_components(L):
+    """One id per connected region (4-connectivity); parent[id] = original palette label."""
+    out = np.full(L.shape, -1, np.int32); parent = {}; nid = 0
+    for l in np.unique(L):
+        if l < 0:
+            continue
+        n, cc = cv2.connectedComponents((L == l).astype(np.uint8), connectivity=4)
+        for i in range(1, n):
+            out[cc == i] = nid; parent[nid] = int(l); nid += 1
+    return out, parent
+
+
+def region_colors(Lc, parent, den, pal_bgr, r=3, snap_tol=0.0, thin_mean=False):
+    """Colour of each region = median of its DEEP interior pixels (so shading differences between regions of the same
+    palette label survive); thin regions with no interior keep their palette colour."""
+    el = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    el_deep = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * (r + 1) + 1, 2 * (r + 1) + 1))
+    cols = {}
+    objs = ndi.find_objects(Lc + 1)
+    for cid, l in parent.items():
+        sl = objs[cid] if cid < len(objs) else None
+        bgr = np.asarray(pal_bgr[l], float)
+        y_pal = 0.114 * bgr[0] + 0.587 * bgr[1] + 0.299 * bgr[2]
+        if sl is not None and y_pal >= 52.0:
+            sl = (slice(max(0, sl[0].start - 1), sl[0].stop + 1), slice(max(0, sl[1].start - 1), sl[1].stop + 1))
+            m = (Lc[sl] == cid).astype(np.uint8)
+            deep2 = cv2.erode(m, el_deep) > 0
+            deep = deep2 if deep2.sum() >= 24 else (cv2.erode(m, el) > 0)
+            if deep.sum() >= 12:
+                pix = den[sl][deep].reshape(-1, 3)
+                med = np.median(pix, axis=0)
+                y_med = 0.114 * med[0] + 0.587 * med[1] + 0.299 * med[2]
+                if y_med < 60:
+                    med = np.percentile(pix, 25, axis=0)
+                if np.linalg.norm(med - bgr) >= snap_tol:       # keep real shading, drop JPEG-noise level deviations
+                    bgr = med
+            elif thin_mean and m.sum() >= 3:
+                bgr = den[sl][m > 0].reshape(-1, 3).mean(0)
+        cols[cid] = bgr[::-1]
+    return cols
+
+
+def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.2, blend_tol=24.0, topology_safe=True):
+    """Topology-safe cleanup for residual thin AA slivers, exterior-rim AI sharpening crusts, and double-ring dark eyes.
+    When `topology_safe=True` (default for segment.py v2):
+    - NEVER merges an internal thin region flanked by only ONE fill colour (protects pumpkin ribs, leaf veins, shadows!).
+    - (1) Splits genuine residual AA slivers (< blend_thick 1x-px) sitting strictly between TWO DIFFERENT neighbours (a != c).
+    - (2) Absorbs ultra-thin (< 0.90 1x-px) disconnected exterior-rim crusts touching transparent bg (-1) with only ONE
+          foreground neighbour of similar hue (removes anime-upscaler dark-green fringes on un-outlined vines/tails).
+    - (3) Unifies thin dark-black rings (< 1.2 1x-px, area < 40 1x-px) wrapping a small dark-brown eye island into one solid eye."""
+    if len(cols) < 2:
+        return L, cols
+    L = L.copy()
+    cols = dict(cols)
+    for _pass in range(2 if not topology_safe else 1):
+        ids = [i for i in cols if i >= 0]
+        if len(ids) < 2:
+            break
+        N = max(ids) + 1
+        area4 = np.bincount(L[L >= 0].ravel(), minlength=N).astype(float)
+        perim4 = np.zeros(N, float)
+        bg_border4 = np.zeros(N, float)
+        adj = defaultdict(lambda: defaultdict(int))
+        for a, b in ((L[:, :-1], L[:, 1:]), (L[:-1, :], L[1:, :])):
+            m = a != b
+            if m.any():
+                aa, bb = a[m], b[m]
+                ma = aa >= 0; mb = bb >= 0
+                if ma.any():
+                    u, c = np.unique(aa[ma], return_counts=True)
+                    perim4[u] += c
+                if mb.any():
+                    u, c = np.unique(bb[mb], return_counts=True)
+                    perim4[u] += c
+                # Track shared border with transparent exterior background (-1)
+                m_abg = ma & ~mb
+                if m_abg.any():
+                    u, c = np.unique(aa[m_abg], return_counts=True)
+                    bg_border4[u] += c
+                m_bbg = mb & ~ma
+                if m_bbg.any():
+                    u, c = np.unique(bb[m_bbg], return_counts=True)
+                    bg_border4[u] += c
+                mab = ma & mb
+                if mab.any():
+                    codes, cnt = np.unique(aa[mab].astype(np.int64) * N + bb[mab], return_counts=True)
+                    for cd, c in zip(codes.tolist(), cnt.tolist()):
+                        x, y = cd // N, cd % N
+                        adj[x][y] += c; adj[y][x] += c
+        thick1 = (area4 / np.maximum(perim4, 1.0)) / S
+        area1 = area4 / (S * S)
+        col = {i: np.asarray(cols[i], float) for i in ids if area4[i] > 0}
+        # Precompute HSV hue/sat and luminance for hue-aware exterior rim check
+        rgb_u8 = np.array([col[i] for i in col], np.uint8) if col else np.zeros((0, 3), np.uint8)
+        col_keys = list(col.keys())
+        hsv_map = {}
+        lum_map = {}
+        if len(col_keys):
+            hsv_arr = cv2.cvtColor(rgb_u8.reshape(-1, 1, 3), cv2.COLOR_RGB2HSV).reshape(-1, 3).astype(float)
+            for idx_k, k_id in enumerate(col_keys):
+                hsv_map[k_id] = hsv_arr[idx_k]
+                c_rgb = col[k_id]
+                lum_map[k_id] = 0.299 * c_rgb[0] + 0.587 * c_rgb[1] + 0.114 * c_rgb[2]
+
+        changed = False
+        for b in sorted(col, key=lambda i: (thick1[i], area4[i])):
+            if area4[b] <= 0 or b not in adj or not adj[b]:
+                continue
+            nbrs = sorted(adj[b].items(), key=lambda kv: -kv[1])
+
+            # (1) Residual AA blend sliver strictly between TWO DIFFERENT neighbours (a != c):
+            # A genuine 2-sided AA ribbon has BOTH neighbours covering a full flank (>=28% each, >=78% combined)
+            # and thin cross-section (< 0.85 1x-px) -> never eats real embossed lines/frames (e.g. chocolate squares)
+            # that merely touch an outline along one short end (<18%)!
+            if thick1[b] < min(blend_thick, 0.85) and len(nbrs) >= 2:
+                best = None
+                top_n = [n for n, cnt in nbrs[:4] if n in col and area4[n] > area4[b] * 0.7]
+                for i1 in range(len(top_n)):
+                    for i2 in range(i1 + 1, len(top_n)):
+                        a, c = top_n[i1], top_n[i2]
+                        if adj[b][a] < 0.28 * perim4[b] or adj[b][c] < 0.28 * perim4[b]:
+                            continue
+                        if adj[b][a] + adj[b][c] < 0.78 * perim4[b]:
+                            continue
+                        if float(np.linalg.norm(col[a] - col[c])) < 45.0:
+                            continue
+                        va = col[a] - col[c]; vv = float((va * va).sum()) + 1e-6
+                        al = float(np.clip(((col[b] - col[c]) @ va) / vv, 0.0, 1.0))
+                        dist = float(np.linalg.norm(col[b] - (col[c] + al * va)))
+                        if 0.12 < al < 0.88 and dist < blend_tol and (best is None or dist < best[0]):
+                            best = (dist, a, c)
+                if best is not None:
+                    _, a, c = best
+                    m = L == b
+                    pix_rgb = den[m][:, ::-1].astype(float)
+                    da = ((pix_rgb - col[a]) ** 2).sum(1)
+                    dc_ = ((pix_rgb - col[c]) ** 2).sum(1)
+                    L[m] = np.where(da <= dc_, a, c)
+                    area4[b] = 0; changed = True
+                    continue
+
+            # (1b) Chroma-bled dark-ink edge smudge (JPEG 4:2:0 / AI warm-hue darkening at concave V-corners):
+            # A tiny thin dark sliver (area < 14 1x-px, thick < 1.05, lum < 65) wedged between jet-black (lum < 25)
+            # and a brighter same-hue fill (lum > lum_b + 30, hue diff < 32 deg) -> split cleanly between fill & black.
+            if thick1[b] < 1.05 and area1[b] < 14.0 and lum_map[b] < 65.0 and len(nbrs) >= 2:
+                blk_n = [n for n, cnt in nbrs if n in col and lum_map[n] < 25.0 and cnt >= 0.20 * perim4[b]]
+                if blk_n:
+                    a_blk = blk_n[0]
+                    hb, sb, _ = hsv_map[b]
+                    best_f = None
+                    for n, cnt in nbrs:
+                        if n == a_blk or n not in col or cnt < 0.25 * perim4[b]:
+                            continue
+                        if lum_map[n] > lum_map[b] + 30.0:
+                            hn, sn, _ = hsv_map[n]
+                            dh = min(abs(hb - hn), 180.0 - abs(hb - hn)) * 2.0
+                            if sb > 30.0 and sn > 30.0 and dh < 32.0:
+                                if best_f is None or cnt > best_f[0]:
+                                    best_f = (cnt, n)
+                    if best_f is not None:
+                        c_fill = best_f[1]
+                        m = L == b
+                        pix_rgb = den[m][:, ::-1].astype(float)
+                        da = ((pix_rgb - col[a_blk]) ** 2).sum(1)
+                        dc_ = ((pix_rgb - col[c_fill]) ** 2).sum(1)
+                        L[m] = np.where(da <= dc_, a_blk, c_fill)
+                        area4[b] = 0; changed = True
+                        continue
+
+            # (2) Exterior-rim crust: ultra-thin small sliver touching transparent background (-1) whose foreground
+            # border is dominated (>=75%) by a single neighbour `a` of similar hue (e.g. dark-green AI sharpening
+            # scraps on curly pumpkin vine, even if one tip touches the black stem). Never absorbs jet-black outlines.
+            fg_border = sum(cnt for _, cnt in nbrs)
+            if (thick1[b] < 0.95 and area1[b] < 24.0 and lum_map[b] >= 25.0
+                    and bg_border4[b] > 0.25 * perim4[b] and fg_border > 0
+                    and nbrs[0][1] >= 0.75 * fg_border):
+                a = nbrs[0][0]
+                if a in col and area4[a] > area4[b] * 1.4:
+                    hb, sb, vb = hsv_map[b]
+                    ha, sa, va_ = hsv_map[a]
+                    dh = min(abs(hb - ha), 180.0 - abs(hb - ha)) * 2.0  # degrees [0..180]
+                    same_hue = (sb > 35.0 and sa > 35.0 and dh < 38.0)
+                    close_col = float(np.linalg.norm(col[a] - col[b])) < 65.0
+                    if same_hue or close_col:
+                        L[L == b] = a
+                        area4[a] += area4[b]; area4[b] = 0; changed = True
+                        continue
+
+            # (2b) Internal ultra-thin same-hue sharpening hairline (e.g. Gummy Bear's #045213 overshoot rim between
+            # green outline and green belly): < 0.55 1x-px thick, flanked on both sides by two different neighbours
+            # where one dominant much-larger neighbour `a` shares the exact same hue (< 22 deg, dc < 75).
+            if thick1[b] < 0.55 and area1[b] < 25.0 and bg_border4[b] < 0.15 * perim4[b] and len(nbrs) >= 2:
+                a_id, a_cnt = nbrs[0]
+                c_id, c_cnt = nbrs[1]
+                if (a_id in col and c_id in col and area4[a_id] > area4[b] * 3.0
+                        and a_cnt >= 0.35 * perim4[b] and c_cnt >= 0.30 * perim4[b]):
+                    hb, sb, _ = hsv_map[b]
+                    ha, sa, _ = hsv_map[a_id]
+                    dh = min(abs(hb - ha), 180.0 - abs(hb - ha)) * 2.0
+                    if sb > 35.0 and sa > 35.0 and dh < 22.0 and float(np.linalg.norm(col[a_id] - col[b])) < 75.0:
+                        L[L == b] = a_id
+                        area4[a_id] += area4[b]; area4[b] = 0; changed = True
+                        continue
+
+            # (3) Symmetric double-ring / crescent dark eye unifier: purely internal thin dark ring or crescent
+            # hugging a small dark eye island (e.g. anime dark ring around dark eye OR dark crescent inside black eye).
+            if thick1[b] < 1.35 and area1[b] < 45.0 and lum_map[b] < 58.0 and bg_border4[b] < 0.05 * perim4[b]:
+                for a, cnt in nbrs:
+                    if a in col and area1[a] < 120.0 and lum_map[a] < 64.0 and min(lum_map[a], lum_map[b]) < 32.0 and cnt >= 0.30 * perim4[b]:
+                        if area4[a] >= area4[b] and float(np.linalg.norm(col[a] - col[b])) < 95.0:
+                            wa, wb = area4[a], area4[b]
+                            merged_c = (col[a] * wa + col[b] * wb) / max(wa + wb, 1.0)
+                            col[a] = merged_c; cols[a] = merged_c
+                            lum_map[a] = 0.299 * merged_c[0] + 0.587 * merged_c[1] + 0.114 * merged_c[2]
+                            L[L == b] = a
+                            area4[a] += area4[b]; area4[b] = 0; changed = True
+                            break
+                if area4[b] == 0:
+                    continue
+
+            # (3b) Dark-on-dark outline noise cleanup: tiny dark speck/streak (< 22 1x-px, thick < 1.0, lum < 72)
+            # embedded inside a dark outline (dark outline covers >=55% of its fg border, dc < 85), e.g. brown streaks
+            # inside a black basket rim or V-notch -> absorb cleanly into the dark outline.
+            if (thick1[b] < 1.0 and area1[b] < 22.0 and lum_map[b] < 72.0
+                    and bg_border4[b] < 0.10 * perim4[b] and fg_border > 0):
+                dk_nbrs = [(n, cnt) for n, cnt in nbrs if n in col and lum_map[n] < 32.0 and area4[n] > area4[b] * 2.5]
+                dk_cnt = sum(cnt for _, cnt in dk_nbrs)
+                if dk_nbrs and dk_cnt >= 0.55 * fg_border:
+                    a_dk = dk_nbrs[0][0]
+                    if float(np.linalg.norm(col[a_dk] - col[b])) < 85.0:
+                        L[L == b] = a_dk
+                        area4[a_dk] += area4[b]; area4[b] = 0; changed = True
+                        continue
+
+            # (4) Tiny specular-donut hole fill: an ultra-tiny enclosed speck (< 3.5 1x-px) inside a tiny highlight
+            # dot (< 18 1x-px) whose colour matches the surrounding body colour (dc < 25) is an AI bubble artifact,
+            # never a real button hole or eye highlight -> fill the dot solid.
+            if area1[b] < 3.5 and bg_border4[b] == 0 and len(nbrs) == 1:
+                a = nbrs[0][0]
+                if a in col and area1[a] < 18.0 and area4[a] > area4[b]:
+                    # Check if any outer neighbour of `a` (other than `b`) matches `b`'s colour
+                    outer_match = any(
+                        gp != b and gp in col and float(np.linalg.norm(col[gp] - col[b])) < 28.0
+                        for gp in adj[a]
+                    )
+                    if outer_match:
+                        L[L == b] = a
+                        area4[a] += area4[b]; area4[b] = 0; changed = True
+                        continue
+
+            # Legacy halo ring absorption only when topology_safe=False
+            if not topology_safe and thick1[b] < halo_thick:
+                best_a = None
+                for a, cnt in nbrs:
+                    if a not in col or area4[a] < area4[b] * 1.4:
+                        continue
+                    dc = float(np.linalg.norm(col[a] - col[b]))
+                    thr = 28.0 if min(lum_map[a], lum_map[b]) < 55 else halo_dc
+                    if dc < thr and (best_a is None or dc < best_a[0]):
+                        best_a = (dc, a)
+                if best_a is not None:
+                    a = best_a[1]
+                    L[L == b] = a
+                    area4[a] += area4[b]; area4[b] = 0; changed = True
+        if not changed:
+            break
+    uniq = sorted(int(u) for u in np.unique(L) if u >= 0)
+    remap = {u: k for k, u in enumerate(uniq)}
+    lut = np.full(max(uniq) + 1 if uniq else 1, -1, np.int32)
+    for u, k in remap.items(): lut[u] = k
+    L2 = np.where(L >= 0, lut[np.clip(L, 0, None)], -1).astype(np.int32)
+    return L2, {remap[u]: cols[u] for u in uniq}
+
+
+def merge_similar(L, cols, tol):
+    """Region-adjacency merge: neighbouring regions whose colours differ by < tol (RGB distance) become one region.
+    Colour of a merged group = area-weighted mean. Removes the chain between them (fewer nodes, flatter colour)."""
+    ids = [i for i in cols]
+    if tol <= 0 or len(ids) < 2:
+        return L, cols
+    N = max(ids) + 1
+    pairs = set()
+    for a, b in ((L[:, :-1], L[:, 1:]), (L[:-1, :], L[1:, :])):
+        m = (a != b) & (a >= 0) & (b >= 0)
+        if m.any():
+            u = np.unique(np.minimum(a[m], b[m]).astype(np.int64) * N + np.maximum(a[m], b[m]))
+            pairs.update(u.tolist())
+    area = np.bincount(L[L >= 0].ravel(), minlength=N).astype(float)
+    col = {i: np.asarray(cols[i], float) for i in ids}
+    parent = {i: i for i in ids}
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]; x = parent[x]
+        return x
+    order = sorted(pairs, key=lambda p: np.linalg.norm(col[p // N] - col[p % N]))
+    for p in order:
+        a, b = find(p // N), find(p % N)
+        if a == b: continue
+        if np.linalg.norm(col[a] - col[b]) < tol:
+            wa, wb = area[a], area[b]
+            col[a] = (col[a] * wa + col[b] * wb) / max(wa + wb, 1); area[a] = wa + wb; parent[b] = a
+    root = np.arange(N); 
+    for i in ids: root[i] = find(i)
+    L2 = np.where(L >= 0, root[np.clip(L, 0, None)], -1)
+    uniq = sorted(set(root[i] for i in ids))
+    remap = {u: k for k, u in enumerate(uniq)}
+    L3 = np.where(L2 >= 0, np.vectorize(lambda v: remap.get(v, -1))(L2) if False else 0, -1)
+    lut = np.full(N, -1, np.int64)
+    for u in uniq: lut[u] = remap[u]
+    L3 = np.where(L2 >= 0, lut[np.clip(L2, 0, None)], -1).astype(np.int32)
+    return L3, {remap[u]: col[u] for u in uniq}
+
+
+def simplify_regions(L, cols, lam, S=4, a_small=0.0, max_dc=75.0, min_protect_area=1.6):
+    """Ward-style agglomeration: merge the pair (a, b) of ADJACENT regions with the lowest cost
+         cost = (A_a * A_b / (A_a + A_b)) * |c_a - c_b|^2        (areas in 1x pixels)
+    until the cheapest merge costs more than `lam`.
+    High-contrast features (|dc| > max_dc and area >= min_protect_area, e.g. button holes, eye highlights, stitches)
+    are protected from being swallowed. When a small patch is absorbed into a dominant region (area[b] < 0.25*area[a]),
+    the dominant region keeps its pure interior colour instead of being muddied by the patch."""
+    import heapq
+    if lam <= 0 or len(cols) < 2:
+        return L, cols
+    N = max(cols) + 1
+    area = np.bincount(L[L >= 0].ravel(), minlength=N).astype(float) / (S * S)
+    adj = defaultdict(lambda: defaultdict(int))
+    for a, b in ((L[:, :-1], L[:, 1:]), (L[:-1, :], L[1:, :])):
+        m = (a != b) & (a >= 0) & (b >= 0)
+        if m.any():
+            codes, cnt = np.unique(a[m].astype(np.int64) * N + b[m], return_counts=True)
+            for cd, c in zip(codes.tolist(), cnt.tolist()):
+                x, y = cd // N, cd % N
+                adj[x][y] += c; adj[y][x] += c
+    col = {i: np.asarray(cols[i], float) for i in cols}
+    alive = {i: True for i in cols}; ver = defaultdict(int); parent = {i: i for i in cols}; deleted = set()
+    cost = lambda a, b: area[a] * area[b] / (area[a] + area[b] + 1e-9) * float(((col[a] - col[b]) ** 2).sum())
+    heap = []
+    for a in list(adj):
+        for b in adj[a]:
+            if a < b: heapq.heappush(heap, (cost(a, b), a, b, 0, 0))
+    while heap:
+        c, a, b, va, vb = heapq.heappop(heap)
+        if c > lam: break
+        if not (alive.get(a) and alive.get(b)) or ver[a] != va or ver[b] != vb: continue
+        # merge b into a (keep the larger one's identity)
+        if area[b] > area[a]: a, b = b, a
+        if max_dc > 0 and area[b] >= min_protect_area:
+            dc = float(np.linalg.norm(col[a] - col[b]))
+            # True enclosed islands (button holes, eye highlights, Beluga dorsal shine, pearl highlight) are NEVER
+            # AA slivers -> protect them down to gentle contrast (34 RGB); multi-neighbour slivers need 2x max_dc.
+            thr = min(max_dc, 34.0) if len(adj[b]) == 1 else max_dc * 2.0
+            if dc > thr:
+                continue
+        if area[b] < a_small:
+            # a sliver/speck: do NOT shift the boundary by dumping it into one neighbour -> delete it and later give every
+            # pixel to its nearest surviving region (the sliver is split between its neighbours)
+            alive[b] = False; deleted.add(b); ver[a] += 1
+            for n in list(adj[b]):
+                adj[n].pop(b, None)
+            del adj[b]
+            for n in adj[a]:
+                if alive.get(n): heapq.heappush(heap, (cost(a, n), min(a, n), max(a, n), ver[min(a, n)], ver[max(a, n)]))
+            continue
+        if area[b] >= 0.25 * area[a]:
+            col[a] = (col[a] * area[a] + col[b] * area[b]) / (area[a] + area[b])
+        area[a] += area[b]
+        alive[b] = False; parent[b] = a; ver[a] += 1
+        for n, cnt in list(adj[b].items()):
+            if n == a: continue
+            adj[a][n] += cnt; adj[n][a] += cnt; adj[n].pop(b, None)
+        adj[a].pop(b, None); del adj[b]
+        for n in adj[a]:
+            if alive.get(n): heapq.heappush(heap, (cost(a, n), min(a, n), max(a, n), ver[min(a, n)], ver[max(a, n)]))
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]; x = parent[x]
+        return x
+    root = {i: find(i) for i in cols}
+    survivors = [i for i in cols if i not in deleted]
+    uniq = sorted(set(root[i] for i in survivors)); remap = {u: k for k, u in enumerate(uniq)}
+    lut = np.full(N, -1, np.int64)
+    for i in survivors: lut[i] = remap[root[i]]
+    L2 = np.where(L >= 0, lut[np.clip(L, 0, None)], -1).astype(np.int32)
+    if deleted:
+        gone = np.isin(L, list(deleted))
+        if gone.any() and (~gone & (L >= 0)).any():
+            _, (iy, ix) = ndi.distance_transform_edt(gone, return_indices=True)
+            L2 = np.where(gone, L2[iy, ix], L2)
+    return L2, {remap[u]: col[u] for u in uniq}
+
+
+def extract_chains(L):
+    H, W = L.shape
+    P = np.full((H + 2, W + 2), -1, np.int32); P[1:-1, 1:-1] = L
+    Hp, Wp = P.shape; V = Wp + 1
+    A = P[:, :-1]; B = P[:, 1:]
+    ys, xs = np.nonzero(A != B)                         # vertical cracks: walking down keeps the RIGHT pixel on the left
+    v1 = list((ys * V + xs + 1)); v2 = list(((ys + 1) * V + xs + 1)); lf = list(B[ys, xs]); rt = list(A[ys, xs])
+    A2 = P[:-1, :]; B2 = P[1:, :]
+    ys2, xs2 = np.nonzero(A2 != B2)                     # horizontal cracks: walking right keeps the TOP pixel on the left
+    v1 += list(((ys2 + 1) * V + xs2)); v2 += list(((ys2 + 1) * V + xs2 + 1)); lf += list(A2[ys2, xs2]); rt += list(B2[ys2, xs2])
+    E = len(v1)
+    adj = defaultdict(list)
+    for e in range(E):
+        adj[v1[e]].append((e, 0)); adj[v2[e]].append((e, 1))
+    used = [False] * E
+    chains = []
+
+    def walk(e, d, start):
+        verts = [start]
+        left, right = (lf[e], rt[e]) if d == 0 else (rt[e], lf[e])
+        cur = v2[e] if d == 0 else v1[e]
+        used[e] = True; verts.append(cur)
+        while len(adj[cur]) == 2 and cur != start:
+            (e2, d2), (e3, d3) = adj[cur]
+            e, d = (e3, d3) if e2 == e else (e2, d2)
+            if used[e]:
+                break
+            used[e] = True
+            cur = v2[e] if d == 0 else v1[e]
+            verts.append(cur)
+        return dict(v=verts, left=int(left), right=int(right), closed=(verts[0] == verts[-1]))
+
+    for v, lst in list(adj.items()):
+        if len(lst) >= 3:
+            for (e, d) in lst:
+                if not used[e]:
+                    chains.append(walk(e, d, v))
+    for e in range(E):                                   # islands: loops with no junction at all
+        if not used[e]:
+            chains.append(walk(e, 0, v1[e]))
+    for c in chains:
+        arr = np.array(c['v'])
+        c['pts'] = np.stack([(arr % V) - 1, (arr // V) - 1], 1).astype(float)   # (x, y) in label-map pixel corners
+    return chains
+
+
+def _bilerp_grid(field2d, gx, gy):
+    """Bilinear sample of a 2D image array at grid-corner coordinates `(gx, gy)` where pixel `[r, c]`
+    has its center at `(c + 0.5, r + 0.5)`."""
+    H, W = field2d.shape
+    fx = np.clip(gx - 0.5, 0.0, W - 1.0001)
+    fy = np.clip(gy - 0.5, 0.0, H - 1.0001)
+    x0 = fx.astype(np.int32)
+    y0 = fy.astype(np.int32)
+    tx = fx - x0
+    ty = fy - y0
+    return ((1.0 - ty) * ((1.0 - tx) * field2d[y0, x0] + tx * field2d[y0, x0 + 1]) +
+            ty * ((1.0 - tx) * field2d[y0 + 1, x0] + tx * field2d[y0 + 1, x0 + 1]))
+
+
+def subpixel_refine_chains(chains, pal_rgb=None, den=None, max_shift=0.50, phi_sigma=0.0):
+    """Zero-bias geometric sub-pixel de-staircasing for integer 4x pixel-crack chains.
+
+    Folds every 90-deg pixel-crack staircase corner `(0,0) -> (1,0) -> (1,1)` directly onto its exact
+    continuous diagonal midpoint `(0.75, 0.25)` while keeping straight H/V walls at 0.00 shift and
+    preserving `unmix_edges`'s exact gamma-calibrated outline thickness and `alpha_raw` silhouettes.
+
+    Invariants:
+    - Open-chain junction endpoints (`pts[0]`, `pts[-1]`) stay 100% FIXED -> watertight shared topology!
+    - 100% symmetric under reversal -> bit-identical shared borders!
+    - Zero normal drift on dark outlines or exterior silhouettes (max shift <= 0.35 4x-px = 0.09 1x-px)!
+    """
+    if not chains:
+        return chains
+    for c in chains:
+        P = c['pts']
+        closed = c['closed']
+        Q = P[:-1].copy() if closed else P.copy()
+        if len(Q) < 5:
+            continue
+        if closed:
+            Q_mid = 0.5 * Q + 0.25 * (np.roll(Q, 1, axis=0) + np.roll(Q, -1, axis=0))
+            c['pts'] = np.vstack([Q_mid, Q_mid[:1]])
+        else:
+            Q_mid = Q.copy()
+            Q_mid[1:-1] = 0.5 * Q[1:-1] + 0.25 * (Q[:-2] + Q[2:])
+            Q_mid[0] = P[0]
+            Q_mid[-1] = P[-1]
+            c['pts'] = Q_mid
+    return chains
+
+
+def _resample_open(P, step):
+    seg = np.hypot(*np.diff(P, axis=0).T)
+    cum = np.concatenate([[0], np.cumsum(seg)]); tot = cum[-1]
+    n = max(2, int(round(tot / step)) + 1)
+    s = np.linspace(0, tot, n)
+    return np.stack([np.interp(s, cum, P[:, 0]), np.interp(s, cum, P[:, 1])], 1), tot
+
+
+def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=58.0, win=3, max_dev=None, S=4, fair=False, mdl_solver=False):
+    P = np.asarray(pts, float)
+    R, tot = _resample_open(P, step)
+    if len(R) < 4 or tot < 6:
+        d = P[-1] - P[0]
+        return [np.array([P[0], P[0] + d / 3, P[0] + 2 * d / 3, P[-1]])]
+    n = len(R)
+    smooth = int(min(smooth, (n / 6.0) ** 2))
+    if fair and smooth > 0 and n >= 14:
+        R = BF.de_notch(R, closed=False, iters=2)
+    Rs = BF.taubin(R, 3, False, max_dev=max_dev)
+    ang = np.zeros(n)
+    ang_m = np.zeros(n)
+    idx = np.arange(win, n - win)
+    if len(idx):
+        a = Rs[idx - win]; b = Rs[idx]; c = Rs[idx + win]
+        v1 = b - a; v2 = c - b
+        cross = v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0]; dot = (v1 * v2).sum(1)
+        ang[idx] = np.abs(np.degrees(np.arctan2(cross, dot)))
+        # Multi-scale macro turning angle: rejects 1-2px sawtooth noise spikes while keeping true corners razor-sharp
+        win_m = win * 2
+        i_lo = np.maximum(0, idx - win_m); i_hi = np.minimum(n - 1, idx + win_m)
+        vm1 = b - Rs[i_lo]; vm2 = Rs[i_hi] - b
+        cm = vm1[:, 0] * vm2[:, 1] - vm1[:, 1] * vm2[:, 0]; dm = (vm1 * vm2).sum(1)
+        ang_m[idx] = np.abs(np.degrees(np.arctan2(cm, dm)))
+    corners = []
+    for i in np.where((ang > corner_deg) & (ang_m > 26.0))[0]:
+        lo = max(0, i - win); hi = min(n, i + win + 1)
+        if ang[i] >= ang[lo:hi].max() and (not corners or i - corners[-1] > win):
+            corners.append(int(i))
+    cuts = [0] + corners + [n - 1]
+    segs = []
+    for a_, b_ in zip(cuts[:-1], cuts[1:]):
+        Q = R[a_:b_ + 1]
+        if len(Q) < 3:
+            d = Q[-1] - Q[0]; segs.append(np.array([Q[0], Q[0] + d / 3, Q[0] + 2 * d / 3, Q[-1]])); continue
+        ch = Q[-1] - Q[0]; chL = np.hypot(*ch)
+        if chL > 1e-6:
+            nn = np.array([-ch[1], ch[0]]) / chL
+            # Snap straight walls, diagonal stripes, and geometric edges cleanly to exact straight lines
+            lt = (0.28 if chL >= 6.0 * S else max(LINE_TOL, 0.16)) * S
+            if np.abs((Q - Q[0]) @ nn).max() < lt:
+                segs.append(np.array([Q[0], Q[0] + ch / 3, Q[0] + 2 * ch / 3, Q[-1]])); continue
+        m_q = len(Q)
+        use_f = fair and m_q >= 22 and smooth > 0
+        sm_q = max(smooth, min(72, int(m_q * 1.4))) if use_f else smooth
+        md_q = max(max_dev, 2.1) if (use_f and max_dev is not None) else max_dev
+        err_q = max(err, 1.35) if use_f else err
+        Q = BF.taubin(Q, sm_q, False, max_dev=md_q)
+        k_tan = min(4, len(Q) - 1)
+        ta = BF._unit(Q[k_tan] - Q[0]); tb = BF._unit(Q[-1 - k_tan] - Q[-1])
+        if mdl_solver and len(Q) >= 8:
+            fw = 0.16 if use_f else 0.06
+            mns = 0.38 if use_f else 0.26
+            segs += CS.solve_smooth_span(Q, ta, tb, err=err_q, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.14), arc_tol=max(ARC_TOL, 0.16), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+        else:
+            segs += BF.fit_hybrid(Q, ta, tb, err_q, S=S) if len(Q) >= 16 else BF.fit_cubic(Q, ta, tb, err_q)
+    return segs
+
+
+def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False):
+    per = float(np.hypot(*np.diff(np.asarray(pts, float), axis=0).T).sum())
+    # Small closed loops (eye highlights, blushes, teardrops): finer resampling (step=1.0) & high corner_deg=65
+    # so ovals NEVER get chopped into pointy lemons and tiny dots NEVER become pentagons!
+    small = per < 90.0
+    step = 1.0 if small else 2.0
+    cdeg = 65.0 if small else 58.0
+    sm_eff = int(max(8, min(smooth, (per / step / 5.0) ** 2))) if small else int(min(smooth, (per / 2.0 / 6.0) ** 2))
+    if mdl_solver:
+        P = BF.resample_closed(np.asarray(pts[:-1], float), step)
+        if P is not None and len(P) >= 10:
+            use_fair = fair and not small
+            if use_fair and sm_eff > 0:
+                P = BF.de_notch(P, closed=True, iters=2)
+            n = len(P)
+            Ps = BF.taubin(P, 3, True, max_dev=max_dev)
+            ang = BF.turning_angles(Ps, 3)
+            win_m = min(6, max(3, n // 5))
+            ang_m = BF.turning_angles(Ps, win_m) if win_m > 3 else ang
+            cand = np.where((ang > cdeg) & (ang_m > 26.0))[0]
+            corners = []
+            for i in cand:
+                lo = [(i + k) % n for k in range(-3, 4)]
+                if ang[i] >= ang[lo].max():
+                    if not corners or (i - corners[-1]) % n > 3:
+                        corners.append(int(i))
+            out = []
+            if len(corners) == 0:
+                s = int(np.argmax(ang))
+                use_f = use_fair and n >= 28 and sm_eff > 0
+                sm_c = max(sm_eff, min(72, int(n * 1.2))) if use_f else sm_eff
+                md_c = max(max_dev, 2.1) if (use_f and max_dev is not None) else max_dev
+                err_c = max(err, 1.35) if use_f else err
+                Pr = BF.taubin(np.roll(P, -s, axis=0), sm_c, True, max_dev=md_c)
+                Q = np.vstack([Pr, Pr[:1]])
+                t = BF._unit(Pr[2 % len(Pr)] - Pr[-2])
+                fw = 0.16 if use_f else 0.06
+                mns = 0.38 if use_f else 0.26
+                out = CS.solve_smooth_span(Q, t, -t, err=err_c, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.14), arc_tol=max(ARC_TOL, 0.16), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+            else:
+                for a, b in zip(corners, corners[1:] + [corners[0]]):
+                    idx = [(a + k) % n for k in range(((b - a) % n or n) + 1)]
+                    m = len(idx)
+                    use_f = use_fair and m >= 22 and sm_eff > 0
+                    sm_c = max(sm_eff, min(72, int(m * 1.4))) if use_f else sm_eff
+                    md_c = max(max_dev, 2.1) if (use_f and max_dev is not None) else max_dev
+                    err_c = max(err, 1.35) if use_f else err
+                    Q = BF.taubin(P[idx], sm_c, False, max_dev=md_c)
+                    if len(Q) < 3:
+                        continue
+                    k_t = min(3, len(Q) - 1)
+                    ta = BF._unit(Q[k_t] - Q[0]); tb = BF._unit(Q[-1 - k_t] - Q[-1])
+                    if len(Q) >= 8:
+                        fw = 0.16 if use_f else 0.06
+                        mns = 0.38 if use_f else 0.26
+                        out += CS.solve_smooth_span(Q, ta, tb, err=err_c, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.14), arc_tol=max(ARC_TOL, 0.16), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+                    else:
+                        out += BF.fit_cubic(Q, ta, tb, err_c)
+            if out:
+                return CS.snap_hv_closed_segs(out, S=S, angle_deg=1.3, min_len=3.5, line_tol=max(LINE_TOL, 0.14))
+    fit = BF.fit_contour(np.asarray(pts[:-1], float), err, step, cdeg, win=3, smooth=sm_eff, max_dev=max_dev, fair=(fair and not small), S=S)
+    if fit is None:                                     # tiny island: keep as a polygon of straight cubics
+        P = np.asarray(pts, float)
+        return [np.array([P[i], P[i] + (P[i + 1] - P[i]) / 3, P[i] + 2 * (P[i + 1] - P[i]) / 3, P[i + 1]]) for i in range(len(P) - 1)]
+    return fit
+
+
+def _signed_area(P):
+    return 0.5 * float(np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1]))
+
+
+def fit_primitive(pts, S=4, tol=0.32):
+    """Test if a closed loop fits a <circle>, <ellipse>, or rounded <rect rx> within `tol` 1x-pixels.
+    Returns None or dict(kind='circle'|'ellipse'|'rect', ...) in 4x pixel coordinates."""
+    P = np.asarray(pts[:-1], float)
+    if len(P) < 10:
+        return None
+    cw = _signed_area(P) > 0
+    # 1) Algebraic circle fit (Kasa) — allow small clean dots (eye highlights, button holes) down to r=0.55 1x-px!
+    A = np.column_stack([2.0 * P[:, 0], 2.0 * P[:, 1], np.ones(len(P))])
+    b = P[:, 0] ** 2 + P[:, 1] ** 2
+    try:
+        sol, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+        cx, cy, c0 = sol
+        r2 = c0 + cx * cx + cy * cy
+        if r2 > 0:
+            r = float(np.sqrt(r2))
+            if r >= 0.55 * S:
+                tol_c = max(tol, 0.38) if r < 3.0 * S else tol
+                err_c = float(np.abs(np.hypot(P[:, 0] - cx, P[:, 1] - cy) - r).max())
+                ang = np.arctan2(P[:, 1] - cy, P[:, 0] - cx)
+                quads = len(set(int((a + np.pi) / (np.pi / 2)) % 4 for a in ang))
+                if quads == 4 and err_c < tol_c * S:
+                    return dict(kind='circle', cx=float(cx), cy=float(cy), rx=r, ry=r, rot=0.0, cw=cw)
+    except np.linalg.LinAlgError:
+        pass
+    # 2) Ellipse fit (blushes, eyes, oval highlights)
+    if len(P) >= 12:
+        try:
+            (cx, cy), (w, h), angle = cv2.fitEllipse(P.astype(np.float32))
+            rx, ry = w / 2.0, h / 2.0
+            if rx < ry:
+                rx, ry = ry, rx; angle = (angle + 90.0) % 180.0
+            if ry >= 0.55 * S and rx / ry <= 4.2:
+                tol_e = max(tol, 0.45) if rx < 7.0 * S else tol
+                rad = np.radians(angle)
+                ca, sa = np.cos(rad), np.sin(rad)
+                dx, dy = P[:, 0] - cx, P[:, 1] - cy
+                u = dx * ca + dy * sa
+                v = -dx * sa + dy * ca
+                k = np.hypot(u / rx, v / ry)
+                g = np.hypot(u / (rx * rx), v / (ry * ry))
+                dist = np.abs(k * k - 1.0) / (2.0 * np.maximum(g, 1e-9))
+                if float(dist.max()) < tol_e * S:
+                    if angle > 90.0: angle -= 180.0
+                    return dict(kind='ellipse', cx=float(cx), cy=float(cy), rx=float(rx), ry=float(ry), rot=float(angle), cw=cw)
+        except cv2.error:
+            pass
+    # 3) Rounded rectangle / capsule / pill fit (<rect rx="...">)
+    if len(P) >= 16:
+        try:
+            (cx, cy), (w, h), angle = cv2.minAreaRect(P.astype(np.float32))
+            if w < h:
+                w, h = h, w; angle = (angle + 90.0) % 180.0
+            ratio = w / max(h, 1e-6)
+            if h >= 1.6 * S and ratio <= 14.0:
+                if angle > 90.0: angle -= 180.0
+                rad = np.radians(angle)
+                ca, sa = np.cos(rad), np.sin(rad)
+                # For elongated capsules (e.g. basket handles / slots), refine center/extents via robust percentiles
+                # so a single 1px JPEG pinch on one flank never shifts the bounding box!
+                dx0, dy0 = P[:, 0] - cx, P[:, 1] - cy
+                u0 = dx0 * ca + dy0 * sa
+                v0 = -dx0 * sa + dy0 * ca
+                if ratio >= 2.2:
+                    u_lo, u_hi = float(np.percentile(u0, 1)), float(np.percentile(u0, 99))
+                    v_lo, v_hi = float(np.percentile(v0, 2)), float(np.percentile(v0, 98))
+                    du = 0.5 * (u_lo + u_hi); dv = 0.5 * (v_lo + v_hi)
+                    cx = float(cx + du * ca - dv * sa)
+                    cy = float(cy + du * sa + dv * ca)
+                    w = max(w * 0.85, u_hi - u_lo)
+                    h = max(h * 0.80, v_hi - v_lo)
+                    dx0, dy0 = P[:, 0] - cx, P[:, 1] - cy
+                    u0 = dx0 * ca + dy0 * sa
+                    v0 = -dx0 * sa + dy0 * ca
+                au = np.abs(u0); av = np.abs(v0)
+                hw, hh = w / 2.0, h / 2.0
+                best_r = None
+                for frac in np.linspace(0.0, 1.0, 21):
+                    r_try = frac * hh
+                    qx = au - (hw - r_try); qy = av - (hh - r_try)
+                    sdf = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r_try
+                    ad = np.abs(sdf)
+                    err_r = float(ad.max())
+                    p90_r = float(np.percentile(ad, 90))
+                    # Gently prefer subtle corner rounding over harsh 90-deg sharp corners when errors tie
+                    bonus = (0.11 * S if h < 4.5 * S else 0.06 * S) if 0.18 <= frac <= 0.48 else 0.0
+                    score = (p90_r if (ratio >= 2.2 and frac >= 0.70) else err_r) - bonus
+                    if best_r is None or score < best_r[0]:
+                        best_r = (score, err_r, p90_r, float(r_try), float(frac))
+                if best_r is not None:
+                    _, err_r, p90_r, r_best, f_best = best_r
+                    ok_std = err_r < tol * S
+                    ok_cap = (ratio >= 2.2 and f_best >= 0.70 and p90_r < 0.28 * S and err_r < 1.05 * S)
+                    if ok_std or ok_cap:
+                        return dict(kind='rect', cx=float(cx), cy=float(cy), w=float(w), h=float(h), r=r_best, rot=float(angle), cw=cw)
+        except cv2.error:
+            pass
+    return None
+
+
+def prim_loop_d(pr, S, ox, oy, rev=False):
+    """Exact closed SVG path for a circle/ellipse/rounded-rect primitive (for parent hole & seam stroke)."""
+    cx = pr['cx'] / S + ox; cy = pr['cy'] / S + oy
+    rot = pr['rot']; rad = np.radians(rot)
+    ca, sa = np.cos(rad), np.sin(rad)
+    if pr['kind'] == 'rect':
+        hw = pr['w'] / (2.0 * S); hh = pr['h'] / (2.0 * S); r = min(pr['r'] / S, hw, hh)
+        def tr(u, v): return (cx + u * ca - v * sa, cy + u * sa + v * ca)
+        # 8 tangent points around rounded rect in CW screen order (top-left -> top-right -> bot-right -> bot-left)
+        cw_eff = (not pr['cw']) if rev else pr['cw']
+        if r < 0.05:
+            pts = [tr(-hw, -hh), tr(hw, -hh), tr(hw, hh), tr(-hw, hh)]
+            if not cw_eff: pts = pts[:1] + pts[1:][::-1]
+            return 'M' + 'L'.join(f'{_fmt(x)} {_fmt(y)}' for x, y in pts) + 'z'
+        # Pairs of (arc_start, arc_end) in CW order
+        p = [
+            tr(-hw + r, -hh), tr(hw - r, -hh),
+            tr(hw, -hh + r), tr(hw, hh - r),
+            tr(hw - r, hh), tr(-hw + r, hh),
+            tr(-hw, hh - r), tr(-hw, -hh + r),
+        ]
+        rs = _fmt(r)
+        if cw_eff:
+            return (f'M{_fmt(p[0][0])} {_fmt(p[0][1])}L{_fmt(p[1][0])} {_fmt(p[1][1])}'
+                    f'A{rs} {rs} 0 0 1 {_fmt(p[2][0])} {_fmt(p[2][1])}L{_fmt(p[3][0])} {_fmt(p[3][1])}'
+                    f'A{rs} {rs} 0 0 1 {_fmt(p[4][0])} {_fmt(p[4][1])}L{_fmt(p[5][0])} {_fmt(p[5][1])}'
+                    f'A{rs} {rs} 0 0 1 {_fmt(p[6][0])} {_fmt(p[6][1])}L{_fmt(p[7][0])} {_fmt(p[7][1])}'
+                    f'A{rs} {rs} 0 0 1 {_fmt(p[0][0])} {_fmt(p[0][1])}z')
+        else:
+            return (f'M{_fmt(p[0][0])} {_fmt(p[0][1])}A{rs} {rs} 0 0 0 {_fmt(p[7][0])} {_fmt(p[7][1])}'
+                    f'L{_fmt(p[6][0])} {_fmt(p[6][1])}A{rs} {rs} 0 0 0 {_fmt(p[5][0])} {_fmt(p[5][1])}'
+                    f'L{_fmt(p[4][0])} {_fmt(p[4][1])}A{rs} {rs} 0 0 0 {_fmt(p[3][0])} {_fmt(p[3][1])}'
+                    f'L{_fmt(p[2][0])} {_fmt(p[2][1])}A{rs} {rs} 0 0 0 {_fmt(p[1][0])} {_fmt(p[1][1])}'
+                    f'L{_fmt(p[0][0])} {_fmt(p[0][1])}z')
+    rx = pr['rx'] / S; ry = pr['ry'] / S
+    dx, dy = rx * ca, rx * sa
+    p0x, p0y = cx + dx, cy + dy
+    p1x, p1y = cx - dx, cy - dy
+    sweep = (0 if pr['cw'] else 1) if rev else (1 if pr['cw'] else 0)
+    r_str = _fmt(rot) if pr['kind'] == 'ellipse' else '0'
+    return (f'M{_fmt(p0x)} {_fmt(p0y)}'
+            f'A{_fmt(rx)} {_fmt(ry)} {r_str} 0 {sweep} {_fmt(p1x)} {_fmt(p1y)}'
+            f'A{_fmt(rx)} {_fmt(ry)} {r_str} 0 {sweep} {_fmt(p0x)} {_fmt(p0y)}z')
+
+
+def prim_element(pr, hexc, S, ox, oy):
+    """SVG <circle>, <ellipse>, or <rect> element matching prim_loop_d."""
+    cx = pr['cx'] / S + ox; cy = pr['cy'] / S + oy
+    if pr['kind'] == 'rect':
+        w = pr['w'] / S; h = pr['h'] / S; r = min(pr['r'] / S, w / 2.0, h / 2.0)
+        rx_attr = f' rx="{_fmt(r)}"' if r >= 0.05 else ''
+        return (f'<rect fill="{hexc}" x="{_fmt(-w/2.0)}" y="{_fmt(-h/2.0)}" '
+                f'transform="translate({_fmt(cx)},{_fmt(cy)}) rotate({_fmt(pr["rot"])})" '
+                f'width="{_fmt(w)}" height="{_fmt(h)}"{rx_attr}/>')
+    rx = pr['rx'] / S; ry = pr['ry'] / S
+    if pr['kind'] == 'circle':
+        return f'<circle fill="{hexc}" cx="{_fmt(cx)}" cy="{_fmt(cy)}" r="{_fmt(rx)}"/>'
+    return (f'<ellipse fill="{hexc}" cx="0" cy="0" '
+            f'transform="translate({_fmt(cx)},{_fmt(cy)}) rotate({_fmt(pr["rot"])})" '
+            f'rx="{_fmt(rx)}" ry="{_fmt(ry)}"/>')
+
+
+def _fmt(v):
+    s = f'{v:.2f}'.rstrip('0').rstrip('.')
+    return s if s not in ('-0', '') else '0'
+
+
+def fnum(i):
+    """integer centi-units -> shortest decimal string (no leading zero, no trailing zeros)."""
+    s = f'{i / 100:.2f}'.rstrip('0').rstrip('.')
+    if s.startswith('0.'): s = s[1:]
+    elif s.startswith('-0.'): s = '-' + s[2:]
+    return '0' if s in ('-0', '') else s
+
+
+def _join(nums):
+    out = nums[0]
+    for n in nums[1:]:
+        out += ('' if n.startswith('-') else ' ') + n
+    return out
+
+
+LINE_TOL = 0.12
+ARC_TOL = 0.18
+QUAD_TOL = 0.22
+
+
+def seg_rel(c, S, ox, oy, cur, line_tol=None, arc_tol=None, quad_tol=None):
+    """cubic -> relative 'l' (straight), 'a' (circular), 'q' (quadratic) or 'c'. Coordinates are rounded to 1/100 px FIRST
+    and deltas are taken between rounded absolutes, so forward/reverse traversals of a shared boundary stay bit-identical."""
+    line_tol = LINE_TOL if line_tol is None else line_tol; arc_tol = ARC_TOL if arc_tol is None else arc_tol
+    quad_tol = QUAD_TOL if quad_tol is None else quad_tol
+    p0, p1, p2, p3 = c
+    ci = lambda p: (int(round((p[0] / S + ox) * 100)), int(round((p[1] / S + oy) * 100)))
+    e = ci(p3)
+    d = (e[0] - cur[0], e[1] - cur[1])
+    ch = p3 - p0; L = np.hypot(*ch)
+    if L < 1e-6 or (d[0] == 0 and d[1] == 0 and L < 1e-3):
+        return ('l' + _join([fnum(d[0]), fnum(d[1])]) if d != (0, 0) else ''), e
+    n = np.array([-ch[1], ch[0]]) / L
+    dev = max(abs((p1 - p0) @ n), abs((p2 - p0) @ n))
+    if dev < line_tol * S:
+        return 'l' + _join([fnum(d[0]), fnum(d[1])]), e
+    t = np.linspace(0, 1, 9)[1:-1][:, None]
+    pts = (1 - t) ** 3 * p0 + 3 * (1 - t) ** 2 * t * p1 + 3 * (1 - t) * t ** 2 * p2 + t ** 3 * p3
+    m = pts[3]
+    a = np.array([[p3[0] - p0[0], p3[1] - p0[1]], [m[0] - p0[0], m[1] - p0[1]]]) * 2
+    rhs = np.array([p3 @ p3 - p0 @ p0, m @ m - p0 @ p0])
+    try:
+        cen = np.linalg.solve(a, rhs)
+        r = np.hypot(*(p0 - cen))
+        if 0.5 * S < r < 400 * S and np.abs(np.hypot(*(pts - cen).T) - r).max() < arc_tol * S:
+            # Verify endpoint tangents match the circular arc within ~2.5 deg so arcs NEVER break G1 smoothness!
+            t0_c = p1 - p0; t1_c = p3 - p2
+            n0 = np.hypot(*t0_c); n1 = np.hypot(*t1_c)
+            if n0 > 1e-6 and n1 > 1e-6:
+                r0 = (p0 - cen) / r; r1 = (p3 - cen) / r
+                if abs((t0_c / n0) @ r0) < 0.045 and abs((t1_c / n1) @ r1) < 0.045:
+                    a0 = np.arctan2(*(p0 - cen)[::-1]); a1 = np.arctan2(*(p3 - cen)[::-1]); am = np.arctan2(*(m - cen)[::-1])
+                    d_m = (am - a0) % (2 * np.pi); d_1 = (a1 - a0) % (2 * np.pi)
+                    if d_m < d_1: sweep, span = 1, d_1
+                    else: sweep, span = 0, 2 * np.pi - d_1
+                    large = 1 if span > np.pi else 0
+                    rr = int(round(r / S * 100))
+                    return 'a' + _join([fnum(rr), fnum(rr), '0', str(large), str(sweep), fnum(d[0]), fnum(d[1])]), e
+    except np.linalg.LinAlgError:
+        pass
+    # Quadratic Bezier check (symmetric under reversal p0<->p3, p1<->p2 -> bit-identical shared boundaries).
+    # STRICT G1 guard: only emit 'q' if BOTH endpoint tangents stay within ~3 deg (dot > 0.9985),
+    # preventing 10-18 deg faceted polygon kinks on smooth curved silhouettes (like Gummy Bear's ears)!
+    if quad_tol > 0:
+        d3 = np.hypot(*(p3 - 3.0 * p2 + 3.0 * p1 - p0))
+        if d3 / 20.7846097 < quad_tol * S:
+            q1 = 0.75 * (p1 + p2) - 0.25 * (p0 + p3)
+            t0_c = p1 - p0; t1_c = p3 - p2
+            t0_q = q1 - p0; t1_q = p3 - q1
+            n0c, n1c = np.hypot(*t0_c), np.hypot(*t1_c)
+            n0q, n1q = np.hypot(*t0_q), np.hypot(*t1_q)
+            if n0c > 1e-6 and n1c > 1e-6 and n0q > 1e-6 and n1q > 1e-6:
+                if ((t0_c / n0c) @ (t0_q / n0q)) > 0.9985 and ((t1_c / n1c) @ (t1_q / n1q)) > 0.9985:
+                    qi = ci(q1)
+                    return 'q' + _join([fnum(qi[0] - cur[0]), fnum(qi[1] - cur[1]), fnum(d[0]), fnum(d[1])]), e
+    q1 = ci(p1); q2 = ci(p2)
+    return 'c' + _join([fnum(q1[0] - cur[0]), fnum(q1[1] - cur[1]), fnum(q2[0] - cur[0]), fnum(q2[1] - cur[1]), fnum(d[0]), fnum(d[1])]), e
+
+
+def chain_d(segs, S, ox, oy, move=True, cur=None):
+    """returns (path string, last absolute point in centi-units)."""
+    ci = lambda p: (int(round((p[0] / S + ox) * 100)), int(round((p[1] / S + oy) * 100)))
+    start = ci(segs[0][0])
+    out = []
+    if move:
+        out.append('M' + _join([fnum(start[0]), fnum(start[1])])); cur = start
+    for c in segs:
+        t, cur = seg_rel(c, S, ox, oy, cur)
+        out.append(t)
+    return ''.join(out), cur
+
+
+def _rev(segs):
+    return [c[::-1].copy() for c in segs[::-1]]
+
+
+def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=14, seams=True, den=None, snap_tol=0.0, thin_mean=False, return_regions=False, merge_tol=0.0, simplify=0.0, max_dev=None, max_dc=75.0, prim_tol=0.0, halo_clean=False, seam_tokens=False, clip_id=None, subpixel=True, mdl_solver=False):
+    L = clean_labels(L, min_area)
+    if den is not None:
+        L, parent = relabel_components(L)
+        cols = region_colors(L, parent, den, np.asarray(pal_rgb)[:, ::-1], snap_tol=snap_tol, thin_mean=thin_mean)
+        if halo_clean:
+            L, cols = absorb_halos(L, cols, den, S=S)
+            L = clean_labels(L, min_area)
+            cols = {k: v for k, v in cols.items() if (L == k).any()}
+            uniq = sorted(cols); remap = {u: i for i, u in enumerate(uniq)}
+            lut = np.full(max(uniq) + 1 if uniq else 1, -1, np.int32)
+            for u, i in remap.items(): lut[u] = i
+            L = np.where(L >= 0, lut[np.clip(L, 0, None)], -1).astype(np.int32)
+            cols = {remap[u]: cols[u] for u in uniq}
+        if merge_tol > 0:
+            L, cols = merge_similar(L, cols, merge_tol)
+        if simplify > 0:
+            L, cols = simplify_regions(L, cols, simplify, S, max_dc=max_dc)
+        pal_rgb = [cols[i] for i in range(len(cols))]
+    chains = extract_chains(L)
+    if subpixel and den is not None:
+        subpixel_refine_chains(chains, pal_rgb, den)
+    # Build region-to-chain map first (including -1 exterior silhouette for exact seam clipPath!)
+    starts = {l: defaultdict(list) for l in np.unique(L) if l >= 0}
+    bg_starts = defaultdict(list)
+    ends = {}
+    chain_count = defaultdict(int)
+    ep_count = defaultdict(int)
+    for ci, c in enumerate(chains):
+        sv, ev = c['v'][0], c['v'][-1]
+        ep_count[sv] += 1; ep_count[ev] += 1
+        if c['left'] >= 0:
+            starts[c['left']][sv].append((ci, False)); ends[(ci, False)] = ev; chain_count[c['left']] += 1
+        else:
+            bg_starts[sv].append((ci, False)); ends[(ci, False)] = ev
+        if c['right'] >= 0:
+            starts[c['right']][ev].append((ci, True)); ends[(ci, True)] = sv; chain_count[c['right']] += 1
+        else:
+            bg_starts[ev].append((ci, True)); ends[(ci, True)] = sv
+    prims = {}
+    if prim_tol > 0:
+        for ci, c in enumerate(chains):
+            if not c['closed'] or ep_count[c['v'][0]] != 2: continue
+            is_island = (c['left'] >= 0 and chain_count[c['left']] == 1) or (c['right'] >= 0 and chain_count[c['right']] == 1)
+            if is_island:
+                pr = fit_primitive(c['pts'], S=S, tol=prim_tol)
+                if pr is not None:
+                    prims[ci] = pr
+    fits = []
+    for ci, c in enumerate(chains):
+        if ci in prims:
+            fits.append(None)
+        else:
+            is_ext = (c['left'] < 0 or c['right'] < 0)
+            fits.append(fit_loop(c['pts'], err, smooth, max_dev=max_dev, fair=is_ext, S=S, mdl_solver=mdl_solver) if c['closed'] else fit_chain(c['pts'], err, smooth, max_dev=max_dev, S=S, fair=is_ext, mdl_solver=mdl_solver))
+
+    def _walk_loops(pool):
+        loops = []
+        while any(pool.values()):
+            k = next(k for k, v in pool.items() if v)
+            first = pool[k].pop(); loop = [first]; cur = ends[first]
+            guard = 0
+            while cur != k and pool.get(cur) and guard < 100000:
+                nxt = pool[cur].pop(); loop.append(nxt); cur = ends[nxt]; guard += 1
+            loops.append(loop)
+        return loops
+
+    def _loops_to_d(loops):
+        d = []
+        for loop in loops:
+            if len(loop) == 1 and loop[0][0] in prims:
+                ci, rev = loop[0]
+                d.append(prim_loop_d(prims[ci], S, ox, oy, rev=rev))
+                continue
+            parts = []; cur = None
+            for (ci, rev) in loop:
+                segs = _rev(fits[ci]) if rev else fits[ci]
+                txt, cur = chain_d(segs, S, ox, oy, move=(len(parts) == 0), cur=cur)
+                parts.append(txt)
+            d.append(''.join(parts) + 'z')
+        return ''.join(d)
+
+    fills = []; areas = {l: int((L == l).sum()) for l in starts}
+    for l in sorted(starts, key=lambda k: -areas[k]):
+        loops = _walk_loops(starts[l])
+        hexc = '#%02x%02x%02x' % tuple(int(v) for v in pal_rgb[l])
+        if len(loops) == 1 and len(loops[0]) == 1 and loops[0][0][0] in prims:
+            fills.append(prim_element(prims[loops[0][0][0]], hexc, S, ox, oy))
+            continue
+        d_str = _loops_to_d(loops)
+        if d_str:
+            fills.append(f'<path fill="{hexc}" d="{d_str}"/>')
+    strokes = []
+    if seams:
+        for ci, c in enumerate(chains):
+            if c['left'] >= 0 and c['right'] >= 0:
+                d_s = prim_loop_d(prims[ci], S, ox, oy, rev=False) if ci in prims else chain_d(fits[ci], S, ox, oy)[0]
+                if seam_tokens:
+                    hl = '#%02x%02x%02x' % tuple(int(v) for v in pal_rgb[c['left']])
+                    hr = '#%02x%02x%02x' % tuple(int(v) for v in pal_rgb[c['right']])
+                    strokes.append(f'<path stroke="SEAM:{hl}:{hr}" vector-effect="non-scaling-stroke" d="{d_s}"/>')
+                else:
+                    m = (np.asarray(pal_rgb[c['left']], float) + np.asarray(pal_rgb[c['right']], float)) / 2
+                    strokes.append(f'<path stroke="#%02x%02x%02x" vector-effect="non-scaling-stroke" d="{d_s}"/>' % tuple(int(round(v)) for v in m))
+    g = ''
+    if strokes:
+        clip_attr = ''
+        if clip_id and any(bg_starts.values()):
+            sil_d = _loops_to_d(_walk_loops(bg_starts))
+            if sil_d:
+                g += f'<defs><clipPath id="{clip_id}"><path clip-rule="evenodd" d="{sil_d}"/></clipPath></defs>'
+                clip_attr = f' clip-path="url(#{clip_id})"'
+        g += f'<g{clip_attr} stroke-width="1.50" fill="none" stroke-linecap="round">' + ''.join(strokes) + '</g>'
+    out = g + ''.join(fills)
+    if return_regions:
+        return out, len(chains), [('#%02x%02x%02x' % tuple(int(v) for v in pal_rgb[l]), areas[l]) for l in sorted(starts, key=lambda k: -areas[k])]
+    return out, len(chains)

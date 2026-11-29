@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import time
 import cv2
 import numpy as np
@@ -34,13 +35,22 @@ def main() -> None:
     parser.add_argument("--mode", choices=["auto", "binary", "color"], default="auto")
     parser.add_argument("--preview", help="Optional output PNG path for top/bottom comparison")
     parser.add_argument("--no-bg", action="store_true", help="Omit background rect in SVG")
+    parser.add_argument("--no-eval", action="store_true", help="Skip raster verification render")
+    parser.add_argument("--json-stats", help="Optional path to write JSON stats output")
     args = parser.parse_args()
 
     t0 = time.perf_counter()
     stats = vectorize_image(args.input, args.output, mode=args.mode, include_bg=not args.no_bg)
     dt = time.perf_counter() - t0
-    metrics = evaluate_svg(args.input, args.output, preview_path=args.preview)
 
+    if args.json_stats:
+        with open(args.json_stats, "w", encoding="utf-8") as f:
+            json.dump({**stats, "elapsedMs": round(dt * 1000)}, f)
+
+    if args.no_eval:
+        return
+
+    metrics = evaluate_svg(args.input, args.output, preview_path=args.preview)
     print(
         f"Done in {dt:.2f}s | mode={stats['mode']} | {stats['width']}x{stats['height']} | "
         f"regions={stats['regions']} | paths={stats['paths']} | "

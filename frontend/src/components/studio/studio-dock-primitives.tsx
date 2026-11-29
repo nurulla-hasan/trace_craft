@@ -2,11 +2,6 @@
 
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 
 interface DockButtonProps {
   label: string;
@@ -32,26 +27,20 @@ export function DockButton({
   className,
 }: DockButtonProps) {
   return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            variant={variant}
-            size={size}
-            onClick={onClick}
-            disabled={disabled}
-            loading={loading}
-            loadingText=""
-            aria-label={label}
-            aria-pressed={pressed}
-            className={className}
-          />
-        }
-      >
-        {children}
-      </TooltipTrigger>
-      <TooltipContent side="top">{label}</TooltipContent>
-    </Tooltip>
+    <Button
+      variant={variant}
+      size={size}
+      onClick={onClick}
+      disabled={disabled}
+      loading={loading}
+      loadingText=""
+      title={label}
+      aria-label={label}
+      aria-pressed={pressed}
+      className={className}
+    >
+      {children}
+    </Button>
   );
 }
 

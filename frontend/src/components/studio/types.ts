@@ -1,7 +1,6 @@
 export type TraceMode = "auto" | "color" | "binary";
 export type CanvasBg = "surface" | "muted" | "checker";
-export type StudioView = "original" | "vector" | "split";
-export type VectorDrawMode = "filled" | "lines" | "both";
+export type CanvasViewMode = "vector" | "split" | "original" | "outline";
 
 export interface VectorizeStats {
   mode: string;
@@ -10,6 +9,7 @@ export interface VectorizeStats {
   regions: number;
   paths: number;
   bytes: number;
+  elapsedMs?: number;
   duration_ms?: number;
 }
 
@@ -51,4 +51,5 @@ export const CANVAS_BG_CLASSES: Record<CanvasBg, string> = {
 };
 
 export const MIN_ZOOM = 0.25;
-export const MAX_ZOOM = 10;
+export const MAX_ZOOM = 16;
+export const ZOOM_PRESETS = [0.5, 1, 2, 4, 8, 16] as const;

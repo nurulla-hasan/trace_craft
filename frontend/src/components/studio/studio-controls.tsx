@@ -23,11 +23,6 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { DockButton, DockDivider } from "./studio-dock-primitives";
 import { StudioStatsPopover } from "./studio-stats-popover";
@@ -246,33 +241,27 @@ export function StudioControls({
           >
             <div className="flex items-center gap-1">
               {CANVAS_BGS.map((option) => {
+                const bgLabel = `${CANVAS_BG_LABELS[option]} canvas`;
                 return (
-                  <Tooltip key={option}>
-                    <TooltipTrigger
-                      render={
-                        <Button
-                          variant={canvasBg === option ? "secondary" : "ghost"}
-                          size="icon"
-                          aria-label={`${CANVAS_BG_LABELS[option]} canvas`}
-                          aria-pressed={canvasBg === option}
-                          onClick={() => {
-                            onCanvasBgChange(option);
-                            setBgOpen(false);
-                          }}
-                        />
-                      }
-                    >
-                      <span
-                        className={cn(
-                          "size-6 rounded-md border border-border",
-                          CANVAS_BG_CLASSES[option],
-                        )}
-                      />
-                    </TooltipTrigger>
-                    <TooltipContent side="top">
-                      {CANVAS_BG_LABELS[option]} canvas
-                    </TooltipContent>
-                  </Tooltip>
+                  <Button
+                    key={option}
+                    variant={canvasBg === option ? "secondary" : "ghost"}
+                    size="icon"
+                    title={bgLabel}
+                    aria-label={bgLabel}
+                    aria-pressed={canvasBg === option}
+                    onClick={() => {
+                      onCanvasBgChange(option);
+                      setBgOpen(false);
+                    }}
+                  >
+                    <span
+                      className={cn(
+                        "size-6 rounded-md border border-border",
+                        CANVAS_BG_CLASSES[option],
+                      )}
+                    />
+                  </Button>
                 );
               })}
             </div>

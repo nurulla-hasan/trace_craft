@@ -95,8 +95,8 @@ export function StudioStatsPopover({
             <div className="rounded-lg bg-muted p-2">
               <dt className="text-muted-foreground">Time</dt>
               <dd className="mt-0.5 font-mono">
-                {stats.duration_ms !== undefined
-                  ? `${(stats.duration_ms / 1000).toFixed(2)}s`
+                {(stats.elapsedMs ?? stats.duration_ms) !== undefined
+                  ? `${((stats.elapsedMs ?? stats.duration_ms ?? 0) / 1000).toFixed(2)}s`
                   : "—"}
               </dd>
             </div>

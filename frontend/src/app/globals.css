@@ -30,6 +30,8 @@
   --color-destructive: var(--destructive);
   --color-trace: var(--trace);
   --color-trace-foreground: var(--trace-foreground);
+  --color-vector-wire: var(--vector-wire);
+  --color-vector-wire-subtle: var(--vector-wire-subtle);
   --color-studio-surface: var(--studio-surface);
   --color-studio-panel: var(--studio-panel);
   --color-studio-foreground: var(--studio-foreground);
@@ -77,6 +79,8 @@
   --accent-foreground: oklch(0.22 0.015 65);
   --trace: oklch(0.6 0.16 42);
   --trace-foreground: oklch(0.99 0.004 85);
+  --vector-wire: oklch(0.55 0.17 245);
+  --vector-wire-subtle: oklch(0.55 0.17 245 / 0.65);
   --studio-surface: oklch(0.98 0.008 85);
   --studio-panel: oklch(0.945 0.01 82);
   --studio-foreground: oklch(0.18 0.01 70);
@@ -126,6 +130,8 @@
   --accent-foreground: #f4f4f5;
   --trace: #f6d55c;
   --trace-foreground: #1e1f22;
+  --vector-wire: #38bdf8;
+  --vector-wire-subtle: rgba(56, 189, 248, 0.7);
   --studio-surface: #202124;
   --studio-panel: #28292e;
   --studio-foreground: #f4f4f5;
@@ -337,8 +343,8 @@
   .vector-lens-lines svg circle,
   .vector-lens-lines svg rect {
     fill: transparent !important;
-    stroke: #00ffff !important;
-    stroke-width: 1.5px !important;
+    stroke: var(--vector-wire) !important;
+    stroke-width: 1.25px !important;
     vector-effect: non-scaling-stroke !important;
   }
 
@@ -348,7 +354,7 @@
   .vector-mode-both svg polyline,
   .vector-mode-both svg circle,
   .vector-mode-both svg rect {
-    stroke: rgba(0, 242, 254, 0.75) !important;
+    stroke: var(--vector-wire-subtle) !important;
     stroke-width: 1px !important;
     vector-effect: non-scaling-stroke !important;
   }

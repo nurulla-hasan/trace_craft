@@ -1,5 +1,5 @@
-"""TraceCraft Vectorization Engine package (v2 — trace_color9 + vtracer)."""
+"""TraceCraft Vectorization Engine package (v4 — Smart Path A: Sub-Pixel + Global MDL + G2)."""
 
-from .pipeline import vectorize_image, trace_color9, trace_binary_sheet, SCALE
+from .pipeline import SCALE, detect_mode, load_image, trace_binary_sheet, vectorize_image
 
-__all__ = ["vectorize_image", "trace_color9", "trace_binary_sheet", "SCALE"]
+__all__ = ["vectorize_image", "trace_binary_sheet", "detect_mode", "load_image", "SCALE"]

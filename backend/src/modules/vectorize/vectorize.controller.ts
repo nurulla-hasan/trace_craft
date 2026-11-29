@@ -1,9 +1,57 @@
+import http from 'node:http';
+import https from 'node:https';
 import httpStatus from 'http-status';
 import config from '../../config/index.js';
 import { prisma } from '../../lib/prisma.js';
 import { AppError } from '../../utils/app-error.js';
 import { catchAsync } from '../../utils/catch-async.js';
 import { sendResponse } from '../../utils/send-response.js';
+
+const ENGINE_TIMEOUT_MS = 10 * 60 * 1000;
+
+interface EngineRawResponse {
+  status: number;
+  body: string;
+}
+
+async function postFormToEngine(urlStr: string, form: FormData): Promise<EngineRawResponse> {
+  const serialized = new Response(form);
+  const contentType = serialized.headers.get('content-type') || 'multipart/form-data';
+  const payload = Buffer.from(await serialized.arrayBuffer());
+  const url = new URL(urlStr);
+  const transport = url.protocol === 'https:' ? https : http;
+
+  return new Promise((resolve, reject) => {
+    const req = transport.request(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': contentType,
+          'Content-Length': String(payload.byteLength),
+        },
+        timeout: ENGINE_TIMEOUT_MS,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 500,
+            body: Buffer.concat(chunks).toString('utf-8'),
+          });
+        });
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('ENGINE_TIMEOUT'));
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
 
 const vectorizeImage = catchAsync(async (req, res) => {
   const file = req.file;
@@ -51,13 +99,20 @@ const vectorizeImage = catchAsync(async (req, res) => {
   form.append('mode', mode);
   form.append('include_bg', includeBg ? 'true' : 'false');
 
-  let engineRes: Response;
+  let engineRes: EngineRawResponse;
   try {
-    engineRes = await fetch(`${config.vectorizer_engine_url.replace(/\/$/, '')}/vectorize`, {
-      method: 'POST',
-      body: form,
-    });
-  } catch {
+    engineRes = await postFormToEngine(
+      `${config.vectorizer_engine_url.replace(/\/$/, '')}/vectorize`,
+      form,
+    );
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message === 'ENGINE_TIMEOUT') {
+      throw new AppError(
+        httpStatus.GATEWAY_TIMEOUT,
+        'Vectorization timed out while processing a very large image. Please try again.',
+        'ENGINE_TIMEOUT',
+      );
+    }
     throw new AppError(
       httpStatus.SERVICE_UNAVAILABLE,
       'Vectorization engine is unreachable. Please ensure the engine service is running on port 8000.',
@@ -65,16 +120,15 @@ const vectorizeImage = catchAsync(async (req, res) => {
     );
   }
 
-  if (!engineRes.ok) {
-    const errText = await engineRes.text().catch(() => '');
+  if (engineRes.status < 200 || engineRes.status >= 300) {
     throw new AppError(
       httpStatus.BAD_GATEWAY,
-      `Vectorization engine error (${engineRes.status}): ${errText || 'Unknown error'}`,
+      `Vectorization engine error (${engineRes.status}): ${engineRes.body || 'Unknown error'}`,
       'ENGINE_ERROR',
     );
   }
 
-  const data = (await engineRes.json()) as {
+  const data = JSON.parse(engineRes.body) as {
     svg: string;
     stats: Record<string, unknown>;
   };

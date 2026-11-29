@@ -1,13 +1,20 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ImagePlus, LoaderCircle, Upload } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Upload } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { CanvasEmptyState } from "./canvas-empty-state";
+import { CanvasLoadingOverlay } from "./canvas-loading-overlay";
+import { CanvasLoupe } from "./canvas-loupe";
+import { CanvasSplitHandle } from "./canvas-split-handle";
+import { CanvasSvgLayer } from "./canvas-svg-layer";
+import { CanvasViewBar } from "./canvas-view-bar";
 import {
   CANVAS_BG_CLASSES,
   MAX_ZOOM,
   MIN_ZOOM,
   type CanvasBg,
+  type CanvasViewMode,
 } from "./types";
 
 export interface CanvasPan {
@@ -29,9 +36,20 @@ interface StudioCanvasProps {
   onResetView: () => void;
 }
 
-// Vectorizer.ai LoupeCutoffScale: lens appears automatically at 400% - 500% zoom
-const LOUPE_CUTOFF_ZOOM = 4.0;
-const LENS_RADIUS = 105;
+const LOUPE_AUTO_ZOOM = 4.0;
+const LENS_RADIUS = 108;
+const ZOOM_STEP_FACTOR = 1.25;
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    target.isContentEditable
+  );
+}
 
 export function StudioCanvas({
   originalUrl,
@@ -48,20 +66,27 @@ export function StudioCanvas({
 }: StudioCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const loupeOuterRef = useRef<HTMLDivElement | null>(null);
+  const loupeInnerRef = useRef<HTMLDivElement | null>(null);
 
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
-  const [mousePos, setMousePos] = useState<{ x: number; y: number } | null>(null);
-  const [stageRect, setStageRect] = useState<{
-    left: number;
-    top: number;
+  const [viewMode, setViewMode] = useState<CanvasViewMode>("vector");
+  const [splitPercent, setSplitPercent] = useState<number>(50);
+  const [loupePinned, setLoupePinned] = useState<boolean>(false);
+  const [loupeDismissedAtAuto, setLoupeDismissedAtAuto] = useState<boolean>(false);
+  const [containerBox, setContainerBox] = useState<{ width: number; height: number } | null>(
+    null,
+  );
+  const [naturalSize, setNaturalSize] = useState<{
+    url: string;
     width: number;
     height: number;
   } | null>(null);
 
-  // High performance animation refs: isolates interaction from React re-renders
   const zoomRef = useRef(zoom);
   const panRef = useRef(pan);
+  const lastPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
   const panStartRef = useRef<{
     pointerId: number;
     startX: number;
@@ -69,11 +94,53 @@ export function StudioCanvas({
     originX: number;
     originY: number;
   } | null>(null);
-
-  const rafIdRef = useRef<number | null>(null);
+  const panRafRef = useRef<number | null>(null);
+  const loupeRafRef = useRef<number | null>(null);
   const syncTimeoutRef = useRef<number | null>(null);
+  const dragDepthRef = useRef(0);
 
-  // Sync internal refs with props when props change externally (e.g. zoom buttons, reset view)
+  const hasImage = Boolean(originalUrl);
+  const hasSvg = Boolean(svgContent);
+  const loupeAutoActive = hasSvg && zoom >= LOUPE_AUTO_ZOOM && !loupeDismissedAtAuto;
+  const loupeActive =
+    hasSvg && hasImage && !loading && !isPanning && (loupePinned || loupeAutoActive);
+
+  const imageSize = useMemo(
+    () =>
+      naturalSize && naturalSize.url === originalUrl
+        ? { width: naturalSize.width, height: naturalSize.height }
+        : null,
+    [naturalSize, originalUrl],
+  );
+
+  // Measure canvas container for pixel-perfect stage sizing across all 4 view modes
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const updateBox = () => {
+      const rect = container.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setContainerBox({ width: rect.width, height: rect.height });
+      }
+    };
+    updateBox();
+
+    const observer = new ResizeObserver(updateBox);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, []);
+
+  // Cancel any pending RAF frames on unmount
+  useEffect(() => {
+    return () => {
+      if (panRafRef.current) window.cancelAnimationFrame(panRafRef.current);
+      if (loupeRafRef.current) window.cancelAnimationFrame(loupeRafRef.current);
+      if (syncTimeoutRef.current) window.clearTimeout(syncTimeoutRef.current);
+    };
+  }, []);
+
+  // Keep stage DOM transform in sync with external zoom/pan updates
   useEffect(() => {
     zoomRef.current = zoom;
     panRef.current = pan;
@@ -82,11 +149,16 @@ export function StudioCanvas({
     }
   }, [zoom, pan]);
 
-  const hasImage = Boolean(originalUrl);
-  const hasSvg = Boolean(svgContent);
+  // Reset loupe dismissal once user drops below auto-loupe threshold
+  const prevZoomRef = useRef(zoom);
+  useEffect(() => {
+    if (prevZoomRef.current >= LOUPE_AUTO_ZOOM && zoom < LOUPE_AUTO_ZOOM) {
+      setLoupeDismissedAtAuto(false);
+    }
+    prevZoomRef.current = zoom;
+  }, [zoom]);
 
-  // Natural aspect ratio from SVG viewBox
-  const aspectRatio = useMemo(() => {
+  const artworkRatio = useMemo(() => {
     if (svgContent) {
       const vb = svgContent.match(
         /viewBox=["']([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)["']/,
@@ -94,39 +166,128 @@ export function StudioCanvas({
       if (vb) {
         const w = parseFloat(vb[3]);
         const h = parseFloat(vb[4]);
-        if (w > 0 && h > 0) return `${w} / ${h}`;
+        if (w > 0 && h > 0) return w / h;
       }
     }
-    return "4 / 3";
-  }, [svgContent]);
+    if (imageSize && imageSize.width > 0 && imageSize.height > 0) {
+      return imageSize.width / imageSize.height;
+    }
+    return 4 / 3;
+  }, [svgContent, imageSize]);
 
-  // Update stage geometry for 500% zoom lens overlay alignment
-  const updateStageGeometry = () => {
+  const stageSize = useMemo(() => {
+    if (!containerBox) return null;
+    const isNarrow = containerBox.width < 640;
+    const maxW = Math.max(160, containerBox.width - (isNarrow ? 32 : 128));
+    const maxH = Math.max(160, containerBox.height - (isNarrow ? 200 : 152));
+    const width = maxW / maxH > artworkRatio ? maxH * artworkRatio : maxW;
+    const height = width / artworkRatio;
+    return { width: Math.round(width), height: Math.round(height) };
+  }, [containerBox, artworkRatio]);
+
+  const syncLoupeDom = useCallback((clientX: number, clientY: number) => {
     const container = containerRef.current;
     const stage = stageRef.current;
-    if (!container || !stage) {
-      setStageRect(null);
-      return;
-    }
+    const outer = loupeOuterRef.current;
+    const inner = loupeInnerRef.current;
+    if (!container || !stage || !outer || !inner) return;
+
     const cRect = container.getBoundingClientRect();
     const sRect = stage.getBoundingClientRect();
-    setStageRect({
-      left: sRect.left - cRect.left,
-      top: sRect.top - cRect.top,
-      width: sRect.width,
-      height: sRect.height,
-    });
-  };
+    const lx = clientX - cRect.left;
+    const ly = clientY - cRect.top;
 
-  // Ultra-smooth mouse wheel zoom anchored at cursor
-  // Directly modifies stage DOM transform in RAF for zero-latency 120 FPS
+    outer.style.opacity = "1";
+    outer.style.transform = `translate3d(${lx - LENS_RADIUS}px, ${ly - LENS_RADIUS}px, 0)`;
+    inner.style.width = `${sRect.width}px`;
+    inner.style.height = `${sRect.height}px`;
+    inner.style.transform = `translate3d(${sRect.left - cRect.left - (lx - LENS_RADIUS)}px, ${sRect.top - cRect.top - (ly - LENS_RADIUS)}px, 0)`;
+  }, []);
+
+  const hideLoupeDom = useCallback(() => {
+    if (loupeOuterRef.current) {
+      loupeOuterRef.current.style.opacity = "0";
+    }
+  }, []);
+
+  const handleToggleLoupe = useCallback(() => {
+    if (loupePinned || loupeAutoActive) {
+      setLoupePinned(false);
+      if (zoomRef.current >= LOUPE_AUTO_ZOOM) {
+        setLoupeDismissedAtAuto(true);
+      }
+      hideLoupeDom();
+    } else {
+      setLoupeDismissedAtAuto(false);
+      setLoupePinned(true);
+    }
+  }, [loupePinned, loupeAutoActive, hideLoupeDom]);
+
+  // Global clipboard paste (Ctrl+V / Cmd+V) to load an image directly onto the canvas
+  useEffect(() => {
+    const handlePaste = (event: ClipboardEvent) => {
+      if (loading || isEditableElement(event.target)) return;
+      const items = event.clipboardData?.items;
+      if (!items) return;
+      for (const item of items) {
+        if (item.type.startsWith("image/")) {
+          const pastedFile = item.getAsFile();
+          if (pastedFile) {
+            event.preventDefault();
+            onFileDrop(pastedFile);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener("paste", handlePaste);
+    return () => window.removeEventListener("paste", handlePaste);
+  }, [loading, onFileDrop]);
+
+  // Canvas keyboard shortcuts: 1-4 views, L loupe, +/- zoom, 0 reset
+  useEffect(() => {
+    if (!hasImage) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableElement(event.target)) return;
+
+      if (event.key === "0") {
+        event.preventDefault();
+        onResetView();
+      } else if (event.key === "+" || event.key === "=") {
+        event.preventDefault();
+        onZoomChange(zoomRef.current * ZOOM_STEP_FACTOR);
+      } else if (event.key === "-" || event.key === "_") {
+        event.preventDefault();
+        onZoomChange(zoomRef.current / ZOOM_STEP_FACTOR);
+      } else if (hasSvg && event.key === "1") {
+        event.preventDefault();
+        setViewMode("vector");
+      } else if (hasSvg && event.key === "2") {
+        event.preventDefault();
+        setViewMode("split");
+      } else if (hasSvg && event.key === "3") {
+        event.preventDefault();
+        setViewMode("original");
+      } else if (hasSvg && event.key === "4") {
+        event.preventDefault();
+        setViewMode("outline");
+      } else if (hasSvg && (event.key === "l" || event.key === "L")) {
+        event.preventDefault();
+        handleToggleLoupe();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [hasImage, hasSvg, onResetView, onZoomChange, handleToggleLoupe]);
+
+  // Cursor-anchored wheel zoom via direct DOM transform
   useEffect(() => {
     const container = containerRef.current;
     if (!container || !hasImage) return;
 
     const handleWheel = (event: WheelEvent) => {
       event.preventDefault();
-
       const currentZoom = zoomRef.current;
       const currentPan = panRef.current;
 
@@ -140,13 +301,11 @@ export function StudioCanvas({
         MAX_ZOOM,
         Math.max(MIN_ZOOM, Math.round(currentZoom * factor * 100) / 100),
       );
-
       if (nextZoom === currentZoom) return;
 
       const rect = container.getBoundingClientRect();
       const mouseX = event.clientX - (rect.left + rect.width / 2);
       const mouseY = event.clientY - (rect.top + rect.height / 2);
-
       const scaleRatio = nextZoom / currentZoom;
       const nextPan = {
         x: mouseX - (mouseX - currentPan.x) * scaleRatio,
@@ -159,17 +318,15 @@ export function StudioCanvas({
       if (stageRef.current) {
         stageRef.current.style.transform = `translate3d(${nextPan.x}px, ${nextPan.y}px, 0) scale(${nextZoom})`;
       }
-
-      updateStageGeometry();
-
-      // Debounce notifying parent so React does not re-render on every micro-wheel tick
-      if (syncTimeoutRef.current) {
-        window.clearTimeout(syncTimeoutRef.current);
+      if (loupeOuterRef.current && lastPointerRef.current) {
+        syncLoupeDom(event.clientX, event.clientY);
       }
+
+      if (syncTimeoutRef.current) window.clearTimeout(syncTimeoutRef.current);
       syncTimeoutRef.current = window.setTimeout(() => {
         onZoomChange(nextZoom);
         onPanChange(nextPan);
-      }, 50);
+      }, 45);
     };
 
     container.addEventListener("wheel", handleWheel, { passive: false });
@@ -177,9 +334,8 @@ export function StudioCanvas({
       container.removeEventListener("wheel", handleWheel);
       if (syncTimeoutRef.current) window.clearTimeout(syncTimeoutRef.current);
     };
-  }, [hasImage, onZoomChange, onPanChange]);
+  }, [hasImage, onZoomChange, onPanChange, syncLoupeDom]);
 
-  // Pointer event handlers for butter-smooth panning & lens tracking
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if (!hasImage || loading) return;
     if (event.button !== 0 && event.button !== 1) return;
@@ -193,39 +349,38 @@ export function StudioCanvas({
       originX: panRef.current.x,
       originY: panRef.current.y,
     };
+    hideLoupeDom();
     setIsPanning(true);
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    // 1. Pan dragging with RAF — ZERO React state changes or re-renders!
     const panStart = panStartRef.current;
     if (panStart && panStart.pointerId === event.pointerId) {
-      const dx = event.clientX - panStart.startX;
-      const dy = event.clientY - panStart.startY;
-      const nextX = panStart.originX + dx;
-      const nextY = panStart.originY + dy;
+      panRef.current = {
+        x: panStart.originX + (event.clientX - panStart.startX),
+        y: panStart.originY + (event.clientY - panStart.startY),
+      };
 
-      panRef.current = { x: nextX, y: nextY };
-
-      if (!rafIdRef.current) {
-        rafIdRef.current = window.requestAnimationFrame(() => {
-          rafIdRef.current = null;
+      if (!panRafRef.current) {
+        panRafRef.current = window.requestAnimationFrame(() => {
+          panRafRef.current = null;
           if (stageRef.current) {
-            stageRef.current.style.transform = `translate3d(${nextX}px, ${nextY}px, 0) scale(${zoomRef.current})`;
+            stageRef.current.style.transform = `translate3d(${panRef.current.x}px, ${panRef.current.y}px, 0) scale(${zoomRef.current})`;
           }
-          updateStageGeometry();
         });
       }
       return;
     }
 
-    // 2. Track mouse position for 500% zoom inspection lens
-    if (containerRef.current) {
-      const cRect = containerRef.current.getBoundingClientRect();
-      const lx = event.clientX - cRect.left;
-      const ly = event.clientY - cRect.top;
-      setMousePos({ x: lx, y: ly });
-      updateStageGeometry();
+    if (!loupeActive) return;
+    lastPointerRef.current = { clientX: event.clientX, clientY: event.clientY };
+
+    if (!loupeRafRef.current) {
+      loupeRafRef.current = window.requestAnimationFrame(() => {
+        loupeRafRef.current = null;
+        const pos = lastPointerRef.current;
+        if (pos) syncLoupeDom(pos.clientX, pos.clientY);
+      });
     }
   };
 
@@ -238,41 +393,42 @@ export function StudioCanvas({
     }
     panStartRef.current = null;
     setIsPanning(false);
-
-    // Commit final coordinates once upon release
     onPanChange({ ...panRef.current });
-    updateStageGeometry();
   };
 
   const handlePointerLeave = () => {
-    setMousePos(null);
+    lastPointerRef.current = null;
+    hideLoupeDom();
+  };
+
+  const handleDragEnter = (event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingFile(true);
+  };
+
+  const handleDragLeave = () => {
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDraggingFile(false);
   };
 
   const handleDrop = (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
+    dragDepthRef.current = 0;
     setIsDraggingFile(false);
     const dropped = event.dataTransfer.files?.[0];
     if (dropped) onFileDrop(dropped);
   };
 
-  // Check if 500% zoom inspection lens should be active
-  const showInspectionLens =
-    hasSvg &&
-    hasImage &&
-    !loading &&
-    !isPanning &&
-    zoom >= LOUPE_CUTOFF_ZOOM &&
-    mousePos !== null &&
-    stageRect !== null;
+  const pixelatedOriginal = zoom >= 2;
+  const effectiveView: CanvasViewMode = hasSvg ? viewMode : "original";
 
   return (
     <div
       ref={containerRef}
-      onDragOver={(event) => {
-        event.preventDefault();
-        setIsDraggingFile(true);
-      }}
-      onDragLeave={() => setIsDraggingFile(false)}
+      onDragEnter={handleDragEnter}
+      onDragOver={(event) => event.preventDefault()}
+      onDragLeave={handleDragLeave}
       onDrop={handleDrop}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
@@ -292,151 +448,146 @@ export function StudioCanvas({
         isDraggingFile && "ring-2 ring-primary ring-inset",
       )}
     >
-      {/* Top Vectorizer Result Badge */}
       {hasImage && !loading && (
-        <div className="pointer-events-none absolute top-4 inset-x-0 z-20 flex justify-center">
-          <div className="flex items-center gap-2 rounded-full border border-studio-border/70 bg-studio-panel/90 px-3.5 py-1 text-xs font-medium text-studio-foreground shadow-md backdrop-blur-md transition-all">
-            <span className="size-2 rounded-full bg-cyan-400 shadow-[0_0_8px_#22d3ee] animate-pulse" />
-            <span>
-              {hasSvg ? "Vectorizer.AI Result" : "Original Image"}
-            </span>
-            {hasSvg && zoom >= LOUPE_CUTOFF_ZOOM && (
-              <span className="rounded bg-cyan-950/60 px-1.5 py-0.5 text-[10px] font-mono text-cyan-300 border border-cyan-400/40">
-                Pixel &amp; Line Inspection ({Math.round(zoom * 100)}%)
-              </span>
-            )}
-          </div>
-        </div>
+        <CanvasViewBar
+          hasSvg={hasSvg}
+          viewMode={viewMode}
+          loupeEnabled={loupePinned}
+          loupeAutoActive={loupeAutoActive}
+          zoom={zoom}
+          imageSize={imageSize}
+          onViewModeChange={setViewMode}
+          onToggleLoupe={handleToggleLoupe}
+        />
       )}
 
-      {/* Main Empty / Canvas Content */}
+      {hasSvg && !loading && effectiveView === "split" && (
+        <>
+          <span className="pointer-events-none absolute top-16 left-4 z-10 rounded-lg border border-studio-border/80 bg-studio-panel/90 px-2.5 py-1 font-mono text-[11px] font-medium text-studio-foreground shadow-xs backdrop-blur-sm sm:top-4">
+            Original
+          </span>
+          <span className="pointer-events-none absolute top-16 right-4 z-10 rounded-lg border border-studio-border/80 bg-studio-panel/90 px-2.5 py-1 font-mono text-[11px] font-medium text-studio-foreground shadow-xs backdrop-blur-sm sm:top-4 lg:right-20">
+            Vector
+          </span>
+        </>
+      )}
+
       {!hasImage ? (
-        <button
-          type="button"
-          onClick={onChooseImage}
-          className="flex w-full max-w-md cursor-pointer flex-col items-center gap-3 rounded-2xl border-2 border-dashed border-studio-border bg-studio-panel/90 p-8 text-center shadow-sm transition-colors hover:border-primary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <span className="flex size-14 items-center justify-center rounded-2xl bg-primary/10 text-primary">
-            <ImagePlus className="size-7" aria-hidden="true" />
-          </span>
-          <span className="text-base font-semibold text-studio-foreground">
-            Drop an image on the canvas
-          </span>
-          <span className="text-sm leading-6 text-studio-muted">
-            or click to browse. PNG, JPG, WebP, GIF, BMP and TIFF up to 5 MB.
-          </span>
-          <span className="inline-flex items-center gap-1.5 text-sm font-medium text-primary">
-            <Upload className="size-4" aria-hidden="true" />
-            Choose image
-          </span>
-        </button>
+        <CanvasEmptyState
+          isDraggingFile={isDraggingFile}
+          onChooseImage={onChooseImage}
+        />
       ) : (
         <div className="flex h-full w-full items-center justify-center">
-          {/* Main Stage with Hardware GPU Compositor Transform */}
           <div
             ref={stageRef}
             style={{
-              aspectRatio: aspectRatio,
+              width: stageSize ? `${stageSize.width}px` : undefined,
+              height: stageSize ? `${stageSize.height}px` : undefined,
+              aspectRatio: stageSize ? undefined : `${artworkRatio}`,
               transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
               transformOrigin: "center",
             }}
-            className="relative flex h-auto max-h-[80vh] w-auto max-w-[85vw] items-center justify-center select-none"
+            className="relative flex max-h-[78vh] max-w-[85vw] shrink-0 items-center justify-center select-none will-change-transform"
           >
-            {/* ONLY VECTOR VIEW: Clean, full-color mathematical vector graphics */}
-            {hasSvg && svgContent ? (
-              <div
-                className="vector-canvas-svg h-full w-full select-none"
-                dangerouslySetInnerHTML={{ __html: svgContent }}
-              />
-            ) : (
-              // If not yet vectorized: show uploaded original raster
+            {effectiveView === "original" && originalUrl && (
               // eslint-disable-next-line @next/next/no-img-element
               <img
-                src={originalUrl ?? ""}
-                alt="Original"
+                src={originalUrl}
+                alt="Original raster image"
                 draggable={false}
+                onLoad={(event) => {
+                  const img = event.currentTarget;
+                  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                    setNaturalSize({
+                      url: originalUrl,
+                      width: img.naturalWidth,
+                      height: img.naturalHeight,
+                    });
+                  }
+                }}
                 style={{
-                  width: "100%",
-                  height: "100%",
+                  imageRendering: pixelatedOriginal ? "pixelated" : "auto",
                 }}
                 className="pointer-events-none block h-full w-full object-contain"
               />
             )}
-          </div>
-        </div>
-      )}
 
-      {/* 500% ZOOM INSPECTION LENS: Exact replica of Vectorizer.ai (Screenshot 2) */}
-      {/* Appears automatically at >= 400%-500% zoom, showing pixelated raster + cyan vector lines */}
-      {showInspectionLens && mousePos && stageRect && (
-        <div
-          aria-hidden="true"
-          style={{
-            width: LENS_RADIUS * 2,
-            height: LENS_RADIUS * 2,
-            transform: `translate3d(${mousePos.x - LENS_RADIUS}px, ${mousePos.y - LENS_RADIUS}px, 0)`,
-          }}
-          className="pointer-events-none absolute top-0 left-0 z-30 select-none overflow-hidden rounded-full border-[2.5px] border-cyan-400 bg-background/90 shadow-[0_0_0_1px_rgba(0,242,254,0.6),0_0_24px_6px_rgba(0,242,254,0.55),inset_0_0_16px_rgba(0,242,254,0.25)]"
-        >
-          {/* Inner content wrapper aligned 100% seamlessly to the outer canvas coordinate */}
-          <div
-            style={{
-              width: stageRect.width,
-              height: stageRect.height,
-              transform: `translate3d(${stageRect.left - (mousePos.x - LENS_RADIUS)}px, ${stageRect.top - (mousePos.y - LENS_RADIUS)}px, 0)`,
-            }}
-            className="relative h-full w-full"
-          >
-            {/* 1. Raw Original Raster Bitmap with crisp pixel blocks */}
-            {originalUrl && (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={originalUrl}
-                alt=""
-                draggable={false}
-                style={{
-                  imageRendering: "pixelated",
-                }}
-                className="pointer-events-none absolute inset-0 block h-full w-full object-contain"
+            {effectiveView === "vector" && svgContent && (
+              <CanvasSvgLayer svgContent={svgContent} />
+            )}
+
+            {effectiveView === "outline" && svgContent && (
+              <CanvasSvgLayer
+                svgContent={svgContent}
+                className="vector-mode-lines"
               />
             )}
 
-            {/* 2. Fitted Cyan Vector Lines Superimposed over the pixels */}
-            {svgContent && (
-              <div
-                className="vector-canvas-svg vector-lens-lines pointer-events-none absolute inset-0 h-full w-full"
-                dangerouslySetInnerHTML={{ __html: svgContent }}
-              />
+            {effectiveView === "split" && originalUrl && svgContent && (
+              <>
+                <div
+                  style={{ clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }}
+                  className="pointer-events-none absolute inset-0"
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={originalUrl}
+                    alt="Original raster comparison side"
+                    draggable={false}
+                    style={{
+                      imageRendering: pixelatedOriginal ? "pixelated" : "auto",
+                    }}
+                    className="block h-full w-full object-contain"
+                  />
+                </div>
+                <div
+                  style={{ clipPath: `inset(0 0 0 ${splitPercent}%)` }}
+                  className="pointer-events-none absolute inset-0"
+                >
+                  <CanvasSvgLayer svgContent={svgContent} />
+                </div>
+                <CanvasSplitHandle
+                  splitPercent={splitPercent}
+                  zoom={zoom}
+                  onSplitChange={setSplitPercent}
+                />
+              </>
             )}
           </div>
         </div>
       )}
 
-      {/* Status Bar / Hints */}
+      {loupeActive && originalUrl && svgContent && (
+        <CanvasLoupe
+          outerRef={loupeOuterRef}
+          innerRef={loupeInnerRef}
+          originalUrl={originalUrl}
+          svgContent={svgContent}
+          radius={LENS_RADIUS}
+        />
+      )}
+
+      {hasImage && isDraggingFile && (
+        <div className="pointer-events-none absolute inset-4 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-primary bg-studio-surface/80 backdrop-blur-xs">
+          <div className="flex items-center gap-2.5 rounded-xl border border-studio-border bg-studio-panel px-4 py-2.5 text-sm font-medium text-studio-foreground shadow-lg">
+            <Upload className="size-4 text-primary" aria-hidden="true" />
+            <span>Drop image to replace canvas</span>
+          </div>
+        </div>
+      )}
+
       {hasImage && !loading && (
         <p
           aria-hidden="true"
-          className="pointer-events-none absolute bottom-3 left-4 hidden rounded-lg border border-studio-border/70 bg-studio-panel/80 px-2.5 py-1 font-mono text-xs text-studio-muted backdrop-blur-sm lg:block"
+          className="pointer-events-none absolute bottom-4 left-4 hidden rounded-xl border border-studio-border/70 bg-studio-panel/85 px-3 py-1.5 font-mono text-[11px] text-studio-muted backdrop-blur-sm xl:block"
         >
-          Scroll to zoom · Drag to pan · Double-click to reset · Zoom &gt; 400% reveals pixel &amp; vector lines
+          Scroll zoom · Drag pan · Double-click reset
+          {hasSvg ? " · 1–4 views · L loupe" : " · Ctrl+V paste"}
         </p>
       )}
 
-      {/* Loading Overlay */}
-      {loading && (
-        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-background/70 backdrop-blur-sm">
-          <LoaderCircle
-            className="size-8 animate-spin text-primary"
-            aria-hidden="true"
-          />
-          <p className="text-sm font-medium text-foreground">
-            Tracing your image…
-          </p>
-          <p className="text-xs text-muted-foreground">
-            Separating colors and fitting Bezier curves.
-          </p>
-        </div>
-      )}
+      {loading && <CanvasLoadingOverlay />}
     </div>
   );
 }
