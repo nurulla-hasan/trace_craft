@@ -49,51 +49,56 @@ class VectorCleanLoss(nn.Module):
         return gx, gy
 
     def forward(self, pred: torch.Tensor, gt: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
-        charb = self._charbonnier(pred, gt)
-        l_pix = charb.mean()
+        # Force FP32 inside the composite loss to prevent FP16 AMP underflow/NaNs
+        # when eps2 (1e-8) or mask denominators (+1e-6) underflow to 0.0 on white regions.
+        pred = pred.float()
+        gt = gt.float()
+        with torch.amp.autocast(pred.device.type, enabled=False):
+            charb = self._charbonnier(pred, gt)
+            l_pix = charb.mean()
 
-        # 2) Pastel / near-white region guard: distance from white in [10/255, 90/255]
-        dist_white = (1.0 - gt).amax(dim=1, keepdim=True)
-        pastel_mask = ((dist_white >= (10.0 / 255.0)) & (dist_white <= (90.0 / 255.0))).float()
-        l_pastel = (charb * pastel_mask).sum() / (pastel_mask.sum() * 3.0 + 1e-6)
+            # 2) Pastel / near-white region guard: distance from white in [10/255, 90/255]
+            dist_white = (1.0 - gt).amax(dim=1, keepdim=True)
+            pastel_mask = ((dist_white >= (10.0 / 255.0)) & (dist_white <= (90.0 / 255.0))).float()
+            l_pastel = (charb * pastel_mask).sum() / (pastel_mask.sum() * 3.0 + 1e-6)
 
-        # 3) Sobel edge-gradient L1
-        px, py = self._gradients(pred)
-        tx, ty = self._gradients(gt)
-        l_edge = 0.5 * ((px - tx).abs().mean() + (py - ty).abs().mean())
+            # 3) Sobel edge-gradient L1
+            px, py = self._gradients(pred)
+            tx, ty = self._gradients(gt)
+            l_edge = 0.5 * ((px - tx).abs().mean() + (py - ty).abs().mean())
 
-        # 4) Flat-interior TV smoothness strictly where GT is genuinely flat
-        gt_grad_mag = (tx.abs() + ty.abs()).amax(dim=1, keepdim=True)
-        flat_mask = (gt_grad_mag < 0.01).float()
-        pred_tv_h = (pred[:, :, 1:, :] - pred[:, :, :-1, :]).abs() * flat_mask[:, :, 1:, :]
-        pred_tv_w = (pred[:, :, :, 1:] - pred[:, :, :, :-1]).abs() * flat_mask[:, :, :, 1:]
-        l_flat_tv = 0.5 * (
-            pred_tv_h.sum() / (flat_mask[:, :, 1:, :].sum() * 3.0 + 1e-6)
-            + pred_tv_w.sum() / (flat_mask[:, :, :, 1:].sum() * 3.0 + 1e-6)
-        )
+            # 4) Flat-interior TV smoothness strictly where GT is genuinely flat
+            gt_grad_mag = (tx.abs() + ty.abs()).amax(dim=1, keepdim=True)
+            flat_mask = (gt_grad_mag < 0.01).float()
+            pred_tv_h = (pred[:, :, 1:, :] - pred[:, :, :-1, :]).abs() * flat_mask[:, :, 1:, :]
+            pred_tv_w = (pred[:, :, :, 1:] - pred[:, :, :, :-1]).abs() * flat_mask[:, :, :, 1:]
+            l_flat_tv = 0.5 * (
+                pred_tv_h.sum() / (flat_mask[:, :, 1:, :].sum() * 3.0 + 1e-6)
+                + pred_tv_w.sum() / (flat_mask[:, :, :, 1:].sum() * 3.0 + 1e-6)
+            )
 
-        # 5) Thin-filament / narrow-stroke weight via local morphological span + contrast deviation
-        gt_gray = gt.mean(dim=1, keepdim=True)
-        local_max = F.max_pool2d(gt_gray, kernel_size=5, stride=1, padding=2)
-        local_min = -F.max_pool2d(-gt_gray, kernel_size=5, stride=1, padding=2)
-        local_mean = F.avg_pool2d(gt_gray, kernel_size=9, stride=1, padding=4)
-        span = local_max - local_min
-        thin_weight = torch.clamp(span * (gt_gray - local_mean).abs() * 6.0, 0.0, 1.0)
-        l_filament = (charb * thin_weight).sum() / (thin_weight.sum() * 3.0 + 1e-6)
+            # 5) Thin-filament / narrow-stroke weight via local morphological span + contrast deviation
+            gt_gray = gt.mean(dim=1, keepdim=True)
+            local_max = F.max_pool2d(gt_gray, kernel_size=5, stride=1, padding=2)
+            local_min = -F.max_pool2d(-gt_gray, kernel_size=5, stride=1, padding=2)
+            local_mean = F.avg_pool2d(gt_gray, kernel_size=9, stride=1, padding=4)
+            span = local_max - local_min
+            thin_weight = torch.clamp(span * (gt_gray - local_mean).abs() * 6.0, 0.0, 1.0)
+            l_filament = (charb * thin_weight).sum() / (thin_weight.sum() * 3.0 + 1e-6)
 
-        total = (
-            self.w_pix * l_pix
-            + self.w_pastel * l_pastel
-            + self.w_edge * l_edge
-            + self.w_flat_tv * l_flat_tv
-            + self.w_filament * l_filament
-        )
-        metrics = {
-            "loss": float(total.detach()),
-            "l_pix": float(l_pix.detach()),
-            "l_pastel": float(l_pastel.detach()),
-            "l_edge": float(l_edge.detach()),
-            "l_flat_tv": float(l_flat_tv.detach()),
-            "l_filament": float(l_filament.detach()),
-        }
-        return total, metrics
+            total = (
+                self.w_pix * l_pix
+                + self.w_pastel * l_pastel
+                + self.w_edge * l_edge
+                + self.w_flat_tv * l_flat_tv
+                + self.w_filament * l_filament
+            )
+            metrics = {
+                "loss": float(total.detach()),
+                "l_pix": float(l_pix.detach()),
+                "l_pastel": float(l_pastel.detach()),
+                "l_edge": float(l_edge.detach()),
+                "l_flat_tv": float(l_flat_tv.detach()),
+                "l_filament": float(l_filament.detach()),
+            }
+            return total, metrics

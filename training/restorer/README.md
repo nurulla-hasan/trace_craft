@@ -2,7 +2,14 @@
 
 Replaces `realesrgan-x4plus-anime` with a compact `SPANVectorRestorer` model trained specifically on flat, cel-shaded, pastel, and outlined vector graphics so dark outlines are never hallucinated, pale pastels never bleach to white, and 1px filaments never vanish.
 
+## Free GPU 1-Click Training (Google Colab / Kaggle)
+- **Google Colab (1-Click Open):** https://colab.research.google.com/github/nurulla-hasan/trace_craft/blob/main/training/restorer/TraceCraft_Free_GPU_Training.ipynb
+  1. Select `Runtime` -> `Change runtime type` -> **T4 GPU** -> `Save`
+  2. Click `Runtime` -> **Run all** (approve Google Drive mount to auto-save checkpoints & weights)
+- **Kaggle Backup:** Upload `training/restorer/TraceCraft_Free_GPU_Training.ipynb` to a new Kaggle notebook, set `Accelerator` -> **GPU T4 x2** and `Internet` -> **ON**, click **Run All**, and download `vector_restorer_x4.onnx` from the right-hand **Output** panel.
+
 ## Directory Layout
+- `TraceCraft_Free_GPU_Training.ipynb`: Ready-to-run Google Colab & Kaggle notebook (free T4 GPU, auto-resume, visual validation).
 - `model.py`: `SPANVectorRestorer` (`tiny`, `base`, `large`), opset-17 ONNX native.
 - `losses.py`: `VectorCleanLoss` (Charbonnier + pastel guard + Sobel edge + flat-TV + thin-filament weight).
 - `download_open_svgs.py`: Downloads official Twemoji, OpenMoji, and Lucide SVG packs.

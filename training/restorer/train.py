@@ -45,6 +45,16 @@ def _to_tensor(rgb: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1))).float() * (1.0 / 255.0)
 
 
+def _seed_worker(worker_id: int) -> None:
+    """Give each forked DataLoader worker a distinct Python/NumPy RNG seed."""
+    worker_info = torch.utils.data.get_worker_info()
+    if worker_info is not None:
+        seed = worker_info.seed % (2**32)
+        if hasattr(worker_info.dataset, "rng"):
+            worker_info.dataset.rng = random.Random(seed)
+        np.random.seed(seed)
+
+
 class VectorTrainDataset(Dataset):
     """On-the-fly random crop + geometric/channel augmentation + fresh JPEG degradation."""
 
@@ -165,7 +175,16 @@ def main() -> None:
     train_ds = VectorTrainDataset(os.path.join(args.data_dir, "train", "hr"), patch_lr=args.patch_size, scale=args.scale)
     val_ds = VectorValDataset(os.path.join(args.data_dir, "val", "lr"), os.path.join(args.data_dir, "val", "hr"))
 
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.workers, drop_last=False)
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.workers,
+        pin_memory=(device.type == "cuda"),
+        persistent_workers=(args.workers > 0),
+        worker_init_fn=_seed_worker if args.workers > 0 else None,
+        drop_last=False,
+    )
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=0)
 
     model = build_model(preset=args.preset, scale=args.scale).to(device)
@@ -190,6 +209,15 @@ def main() -> None:
         scheduler.load_state_dict(ckpt["scheduler"])
         start_epoch = int(ckpt["epoch"]) + 1
         best_psnr = float(ckpt.get("best_psnr", -1.0))
+        hist_path = os.path.join(args.out_dir, "history.json")
+        if os.path.isfile(hist_path):
+            try:
+                with open(hist_path, "r", encoding="utf-8") as hf:
+                    loaded_hist = json.load(hf)
+                if isinstance(loaded_hist, list):
+                    history = [r for r in loaded_hist if int(r.get("epoch", 0)) < start_epoch]
+            except Exception:
+                pass
         print(f"Resumed training from epoch {start_epoch} (best_psnr={best_psnr:.3f})")
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -209,6 +237,8 @@ def main() -> None:
                 pred = model(lr_img)
                 loss, _ = criterion(pred, hr_img)
             scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             scaler.step(optimizer)
             scaler.update()
             running_loss += float(loss.detach())
@@ -255,8 +285,14 @@ def main() -> None:
             json.dump(history, f, indent=2)
 
     if args.auto_export:
-        exp = export_checkpoint_to_onnx(best_ckpt_path, args.auto_export, preset=args.preset, scale=args.scale)
-        print(f"Auto-exported verified ONNX -> {exp}")
+        ckpt_to_export = best_ckpt_path if os.path.isfile(best_ckpt_path) else (
+            last_ckpt_path if os.path.isfile(last_ckpt_path) else None
+        )
+        if ckpt_to_export is not None:
+            exp = export_checkpoint_to_onnx(ckpt_to_export, args.auto_export, preset=args.preset, scale=args.scale)
+            print(f"Auto-exported verified ONNX -> {exp}")
+        else:
+            print("Warning: --auto-export skipped because no checkpoint file was found.")
 
 
 if __name__ == "__main__":

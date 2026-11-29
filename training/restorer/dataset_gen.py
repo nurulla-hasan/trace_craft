@@ -24,6 +24,12 @@ import numpy as np
 from PIL import Image, ImageDraw
 import resvg_py
 
+try:
+    from tqdm import tqdm
+except ImportError:
+    def tqdm(it, **kw):  # type: ignore[no-redef]
+        return it
+
 
 CATEGORIES = (
     "pastel_cleft",
@@ -304,7 +310,7 @@ def build_dataset(
 
     if svg_dir and os.path.isdir(svg_dir):
         svg_files = sorted(str(p) for p in Path(svg_dir).rglob("*.svg"))
-        for idx, sp in enumerate(svg_files):
+        for idx, sp in enumerate(tqdm(svg_files, desc="Rendering SVGs")):
             try:
                 with open(sp, "r", encoding="utf-8", errors="ignore") as f:
                     txt = f.read()
@@ -318,7 +324,7 @@ def build_dataset(
         for idx, tile in enumerate(_extract_hr_crops_from_rasters(hr_dir, hr_size=hr_size)):
             samples.append((f"hr_{idx:06d}", tile))
 
-    for i in range(procedural):
+    for i in tqdm(range(procedural), desc="Procedural SVGs"):
         cat = CATEGORIES[i % len(CATEGORIES)]
         svg_txt = generate_procedural_svg(rng, category=cat, size=hr_size)
         hr = render_svg_to_hr_rgb(svg_txt, hr_size=hr_size)

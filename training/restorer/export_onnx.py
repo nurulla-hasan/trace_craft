@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import sys
 import time
@@ -44,21 +45,21 @@ def export_checkpoint_to_onnx(
     dummy = torch.rand(1, 3, 64, 64, dtype=torch.float32)
 
     os.makedirs(os.path.dirname(os.path.abspath(onnx_out)), exist_ok=True)
-    torch.onnx.export(
-        model,
-        dummy,
-        onnx_out,
-        export_params=True,
-        opset_version=opset,
-        do_constant_folding=True,
-        dynamo=False,
-        input_names=["input"],
-        output_names=["output"],
-        dynamic_axes={
+    export_kwargs: dict[str, Any] = {
+        "export_params": True,
+        "opset_version": opset,
+        "do_constant_folding": True,
+        "input_names": ["input"],
+        "output_names": ["output"],
+        "dynamic_axes": {
             "input": {0: "batch", 2: "height", 3: "width"},
             "output": {0: "batch", 2: "height_x4", 3: "width_x4"},
         },
-    )
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
+    torch.onnx.export(model, dummy, onnx_out, **export_kwargs)
 
     # Strict PyTorch vs ONNX Runtime parity check at two non-trivial spatial shapes
     sess = ort.InferenceSession(onnx_out, providers=["CPUExecutionProvider"])
