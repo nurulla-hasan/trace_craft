@@ -1,0 +1,26 @@
+[
+  {
+    "name": "sea_animals",
+    "category": "pastel-and-outlined-sheet",
+    "input": "c:/Users/golap/Downloads/files/input/see-animals.jpeg",
+    "svg": "c:/Users/golap/Downloads/files/output/sea_animals.svg"
+  },
+  {
+    "name": "halloween_candy",
+    "category": "dark-outlined-sheet",
+    "input": "c:/Users/golap/Downloads/files/input/Halloween_candy_vector_icon_bundle_7803ac34.jpg",
+    "svg": "c:/Users/golap/Downloads/files/output/candy.svg"
+  },
+  {
+    "name": "halloween_characters",
+    "category": "detailed-character-sheet",
+    "input": "c:/Users/golap/Downloads/files/input/Create_Halloween_vector_characte\u2026_d0689069.jpg",
+    "svg": "c:/Users/golap/Downloads/files/output/halloween_characters_v2.svg"
+  },
+  {
+    "name": "australia_mono",
+    "category": "monochrome-line-art",
+    "input": "c:/Users/golap/Downloads/files/input/australia-icon.jpeg",
+    "svg": "c:/Users/golap/Downloads/files/output/australia_icons.svg"
+  }
+]

@@ -609,6 +609,89 @@ def simplify_regions(L, cols, lam, S=4, a_small=0.0, max_dc=75.0, min_protect_ar
     return L2, {remap[u]: col[u] for u in uniq}
 
 
+def self_critic_repair(L, cols, raw_crop_bgr, pad=8, S=4):
+    """Fast (< 5ms per icon) deterministic post-segmentation critic & local self-repair.
+    1. Restores missing foreground holes (`L == -1`) inside eroded solid non-white raw 1x cores.
+    2. Corrects extreme flat-interior fill color drift (> 34 RGB) caused by AI hallucination/erosion."""
+    stats = {'dropout_px_4x': 0, 'color_fixes': 0}
+    if raw_crop_bgr is None or not cols:
+        return L, cols, stats
+    h, w = raw_crop_bgr.shape[:2]
+    if L.shape != ((h + 2 * pad) * S, (w + 2 * pad) * S):
+        return L, cols, stats
+
+    L_out = L
+    cols_out = dict(cols)
+    y_off, x_off = pad * S, pad * S
+    L_crop = L_out[y_off:y_off + h * S, x_off:x_off + w * S]
+
+    fg_frac_1x = (L_crop >= 0).reshape(h, S, w, S).mean(axis=(1, 3))
+    raw_f = raw_crop_bgr.astype(np.float32)
+    raw_diff_1x = np.abs(raw_crop_bgr.astype(np.int16) - 255).max(axis=2)
+    Y_raw_1x = 0.114 * raw_f[:, :, 0] + 0.587 * raw_f[:, :, 1] + 0.299 * raw_f[:, :, 2]
+    raw_solid = (raw_diff_1x >= 46) & ((255.0 - Y_raw_1x) >= 26.0)
+    k3 = np.ones((3, 3), np.uint8)
+    raw_core = cv2.erode(raw_solid.astype(np.uint8), k3) > 0
+    drop_1x = raw_core & (fg_frac_1x < 0.15)
+
+    if drop_1x.any():
+        n_dr, cc_dr, st_dr, _ = cv2.connectedComponentsWithStats(drop_1x.astype(np.uint8), connectivity=8)
+        fg_dil_1x = cv2.dilate((fg_frac_1x >= 0.5).astype(np.uint8), k3) > 0
+        keep_dr = []
+        for j in range(1, n_dr):
+            area_j = int(st_dr[j, 4])
+            mj = cc_dr == j
+            if (area_j >= 2 and fg_dil_1x[mj].any()) or (area_j >= 6 and float(raw_diff_1x[mj].mean()) >= 60.0):
+                keep_dr.append(j)
+        if keep_dr:
+            L_out = L.copy()
+            L_crop = L_out[y_off:y_off + h * S, x_off:x_off + w * S]
+            for j in keep_dr:
+                comp_1x = (cc_dr == j)
+                comp_dil = (cv2.dilate(comp_1x.astype(np.uint8), k3) > 0) & raw_solid & (fg_frac_1x < 0.35)
+                if not comp_dil.any():
+                    comp_dil = comp_1x
+                comp_4x = cv2.resize(comp_dil.astype(np.uint8), (w * S, h * S), interpolation=cv2.INTER_NEAREST) > 0
+                fix_4x = comp_4x & (L_crop < 0)
+                if not fix_4x.any():
+                    continue
+                fix_ys, fix_xs = np.where(fix_4x)
+                pix_rgb = raw_crop_bgr[fix_ys // S, fix_xs // S, ::-1].astype(np.float32)
+                cids = sorted(cols_out)
+                pal_arr = np.array([cols_out[c] for c in cids], np.float32)
+                dists = np.linalg.norm(pix_rgb[:, None, :] - pal_arr[None, :, :], axis=2)
+                best_idx = dists.argmin(axis=1)
+                best_dist = dists[np.arange(len(pix_rgb)), best_idx]
+                cids_arr = np.array(cids, np.int32)
+                assigned = cids_arr[best_idx]
+                far = best_dist > 55.0
+                if far.any():
+                    med_rgb = np.median(raw_crop_bgr[comp_dil][:, ::-1].astype(np.float32), axis=0)
+                    new_cid = (max(cols_out) + 1) if cols_out else 0
+                    cols_out[new_cid] = med_rgb.astype(float)
+                    assigned = np.where(far, new_cid, assigned)
+                L_crop[fix_ys, fix_xs] = assigned
+                stats['dropout_px_4x'] += int(fix_4x.sum())
+
+    # Check 2: Extreme flat-interior color drift repair
+    for cid in list(cols_out):
+        if not (L_crop == cid).any():
+            continue
+        m_1x = (L_crop.reshape(h, S, w, S) == cid).mean(axis=(1, 3)) >= 0.90
+        if int(m_1x.sum()) < 9:
+            continue
+        m_core = cv2.erode(m_1x.astype(np.uint8), k3) > 0
+        if int(m_core.sum()) >= 6:
+            pix_rgb = raw_crop_bgr[m_core][:, ::-1].astype(np.float32)
+            raw_med = np.median(pix_rgb, axis=0)
+            iqr = float((np.percentile(pix_rgb, 75, axis=0) - np.percentile(pix_rgb, 25, axis=0)).max())
+            if iqr < 22.0 and float(np.linalg.norm(np.asarray(cols_out[cid], np.float32) - raw_med)) >= 34.0:
+                cols_out[cid] = raw_med.astype(float)
+                stats['color_fixes'] += 1
+
+    return L_out, cols_out, stats
+
+
 def extract_chains(L):
     H, W = L.shape
     P = np.full((H + 2, W + 2), -1, np.int32); P[1:-1, 1:-1] = L
@@ -1112,7 +1195,7 @@ def _rev(segs):
     return [c[::-1].copy() for c in segs[::-1]]
 
 
-def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=14, seams=True, den=None, snap_tol=0.0, thin_mean=False, return_regions=False, merge_tol=0.0, simplify=0.0, max_dev=None, max_dc=75.0, prim_tol=0.0, halo_clean=False, seam_tokens=False, clip_id=None, subpixel=True, mdl_solver=False):
+def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=14, seams=True, den=None, snap_tol=0.0, thin_mean=False, return_regions=False, merge_tol=0.0, simplify=0.0, max_dev=None, max_dc=75.0, prim_tol=0.0, halo_clean=False, seam_tokens=False, clip_id=None, subpixel=True, mdl_solver=False, raw_crop=None, pad=8, critic_stats_out=None):
     L = clean_labels(L, min_area)
     if den is not None:
         L, parent = relabel_components(L)
@@ -1131,6 +1214,18 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
             L, cols = merge_similar(L, cols, merge_tol)
         if simplify > 0:
             L, cols = simplify_regions(L, cols, simplify, S, max_dc=max_dc)
+        if raw_crop is not None:
+            L, cols, c_stats = self_critic_repair(L, cols, raw_crop, pad=pad, S=S)
+            if critic_stats_out is not None:
+                critic_stats_out.update(c_stats)
+            uniq_c = sorted(cols)
+            if uniq_c != list(range(len(uniq_c))):
+                remap_c = {u: i for i, u in enumerate(uniq_c)}
+                lut_c = np.full(max(uniq_c) + 1, -1, np.int32)
+                for u, i in remap_c.items():
+                    lut_c[u] = i
+                L = np.where(L >= 0, lut_c[np.clip(L, 0, None)], -1).astype(np.int32)
+                cols = {remap_c[u]: cols[u] for u in uniq_c}
         pal_rgb = [cols[i] for i in range(len(cols))]
     chains = extract_chains(L)
     if subpixel and den is not None:

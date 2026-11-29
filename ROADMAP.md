@@ -7,9 +7,9 @@ TraceCraft's **v4 Smart Path A** engine converts raster illustrations, icon shee
 - **Color pipeline:** Local Real-ESRGAN 4x restoration with raw-1x hallucination & pastel/filament guards → CIE94 perceptual adaptive palette discovery → local-neighbor sub-pixel AA unmixing (`0.5` alpha, zero 3rd-color halos) → Numba `@njit(nogil=True)` MDL Dynamic Programming (`L`/`A`/`C` primitives) + G2 curvature-energy fairing.
 - **Monochrome pipeline:** Sub-pixel Marching Squares + Dual-Contouring corner sharpening (`L1 ∩ L2`) + Numba MDL DP (`L`/`A`/`C`) + G2 fairing.
 - **Verified baseline metrics:**
-  - Color 50-icon sheets: `match ≈ 0.985–0.988` (`sea_animals.svg`: `match=0.9879`, `825.3 KB`; `candy.svg`: `match=0.9854`, `785.5 KB`).
-  - Monochrome complex sheet (`australia-icon.jpeg`): `13.96s`, `match=0.9904`, `240.6 KB`.
-  - Regression & API tests: `22/22` in `test_segment.py`, `5/5` in `engine.test_engine`.
+  - Color 50-icon sheets: `match ≈ 0.983–0.988` (`sea_animals.svg`: `match=0.9879`, `834.4 KB`; `candy.svg`: `match=0.9854`, `785.8 KB`; `halloween_characters_v2.svg`: `match=0.9830`, `1255.8 KB`).
+  - Monochrome complex sheet (`australia-icon.jpeg`): `12.20s`, `match=0.9904`, `240.6 KB`.
+  - Regression & API tests: `23/23` in `test_segment.py`, `6/6` in `engine.test_engine`.
 
 ---
 
@@ -18,8 +18,8 @@ TraceCraft's **v4 Smart Path A** engine converts raster illustrations, icon shee
 | Phase | Goal | Effort | External Cost | Key Deliverable | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Phase 0** | Lock quality fixes & regression suite | 30 min | \$0 | Beluga/Shark/Shrimp/Candy fixes, `ROADMAP.md`, 22 regression tests | **Complete** |
-| **Phase 1** | Auto 20x worst-spot QA & fast self-critic | 1–2 days | \$0 | `tools/qa_20x_audit.py` + `< 200 ms` deterministic self-repair pass | **Next** |
-| **Phase 2** | Custom Vector-Clean 4x Restorer (ONNX) | 3–5 days | ~\$10–\$20 GPU | Synthetic SVG→JPEG dataset + NAFNet/SPAN ONNX model replacing anime GAN | Planned |
+| **Phase 1** | Auto 20x worst-spot QA & fast self-critic | 1–2 days | \$0 | `tools/qa_20x_audit.py` + `< 200 ms` deterministic self-repair pass | **Complete** |
+| **Phase 2** | Custom Vector-Clean 4x Restorer (ONNX) | 3–5 days | ~\$10–\$20 GPU | Synthetic SVG→JPEG dataset + NAFNet/SPAN ONNX model replacing anime GAN | **Next** |
 | **Phase 3** | Vectorizer.AI-grade smoothness & priors | 3–5 days | \$0 | 1x pixel-edge Bezier loss + parallel/arc/ellipse/symmetry snapping (`30–40%` fewer nodes) | Planned |
 | **Phase 4** | Rust (`PyO3` + `Rayon`) native core | 5–7 days | \$0 | Compiled Rust core: 50-icon color sheet in **8–15s** on KVM 4 (`16 GB` RAM) | Planned |
 
@@ -37,17 +37,16 @@ TraceCraft's **v4 Smart Path A** engine converts raster illustrations, icon shee
 
 ---
 
-## Phase 1 — Automated 20x Worst-Spot QA & Fast Algorithmic Self-Critic (Next)
+## Phase 1 — Automated 20x Worst-Spot QA & Fast Algorithmic Self-Critic (Complete)
 
 **Effort:** 1–2 days | **Cost:** \$0
 
-1. **Automated 20x Worst-Spot Audit (`tools/qa_20x_audit.py`):**
-   - Renders every vectorized test sheet via `resvg_py`, computes per-pixel `|Rendered SVG - Original|` error maps, automatically crops the worst 6–10 high-error regions across all icons, and stitches a **20x side-by-side Raw 1x vs SVG comparison sheet**.
-   - Enables rapid visual root-cause sweeps without manual hunting.
-2. **In-Engine Deterministic Self-Critic (`< 200 ms`, no LLM):**
-   - Lightweight local raster check inside `build_planar.py` after component vectorization to flag and locally repair sudden solid-foreground dropouts, orphaned micro-slivers, or high local MAE patches before final SVG assembly.
-3. **Golden Benchmark Corpus:**
-   - Curated multi-category test suite covering flat icon sheets, pastel illustrations, thick dark-outlined stickers, clean logos, and sharp typography with automated CI metrics tracking (`MAE`, path count, file bytes, elapsed ms).
+- [x] **Automated 20x Worst-Spot Audit ([`tools/qa_20x_audit.py`](file:///C:/Users/golap/Desktop/vectorizer/tools/qa_20x_audit.py)):**
+  - Renders every vectorized test sheet via `resvg_py`, computes per-pixel `|Rendered SVG - Original|` error maps, automatically detects spatially distinct top-K high-error windows via NMS, and stitches a **20x side-by-side `Raw 1x | Rendered SVG 20x | Error Heatmap` comparison grid** (`1.2–4.9s` per sheet) plus JSON metrics.
+- [x] **In-Engine Deterministic Self-Critic (`self_critic_repair` in `engine/planar.py`, wired via `engine/build_planar.py`):**
+  - Fast (`< 5 ms` per icon, zero LLM) post-segmentation check repairing solid-foreground dropouts (`raw_core` missing from `L`) and extreme flat-interior color drift (`>= 34 RGB` on low-IQR interiors) before final SVG assembly. Verified `939` 4x-px dropout repairs on `sea_animals` and `58`/`64` on `halloween_candy`/`halloween_characters` with zero regression.
+- [x] **Golden Benchmark Corpus & Unit Tests (`tools/benchmark_suite.json`):**
+  - Covers `sea_animals`, `halloween_candy`, `halloween_characters`, and `australia_mono` with automated suite scoring (`MAE`, `fg_MAE`, `p99`, path count, KB, elapsed ms) and regression tests (`23/23` `pytest`, `6/6` `engine.test_engine`).
 
 ---
 

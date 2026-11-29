@@ -117,6 +117,42 @@ class TestTraceCraftEngineV4(unittest.TestCase):
             ET.fromstring(svg)
             self.assertEqual(st["regions"], 0)
 
+    def test_qa_20x_audit_detects_injected_defect(self) -> None:
+        from tools.qa_20x_audit import audit_svg_pair
+
+        img = np.full((120, 140, 3), 255, np.uint8)
+        cv2.circle(img, (42, 60), 22, (40, 140, 230), -1)
+        cv2.rectangle(img, (86, 40), (118, 72), (190, 75, 45), -1)
+
+        # SVG matches circle accurately, but omits/breaks an injected 12x12 defect inside rectangle at (94..106, 48..60)
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="140" height="120" viewBox="0 0 140 120">'
+            '<rect id="background" width="140" height="120" fill="#ffffff"/>'
+            '<circle cx="42" cy="60" r="22" fill="#e68c28"/>'
+            '<path fill="#2d4bbe" d="M86,40 h32 v32 h-32 z"/>'
+            '<rect x="94" y="48" width="12" height="12" fill="#ffffff"/>'
+            '</svg>'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            inp = os.path.join(td, "src.png")
+            svg_p = os.path.join(td, "out.svg")
+            grid_p = os.path.join(td, "grid.png")
+            json_p = os.path.join(td, "report.json")
+            cv2.imwrite(inp, img)
+            with open(svg_p, "w", encoding="utf-8") as f:
+                f.write(svg)
+
+            rep = audit_svg_pair(inp, svg_p, out_grid=grid_p, out_json=json_p, top_k=3, zoom=10)
+            self.assertTrue(os.path.isfile(grid_p))
+            self.assertTrue(os.path.isfile(json_p))
+            self.assertGreaterEqual(len(rep["hotspots"]), 1)
+            top = rep["hotspots"][0]
+            # Top hotspot window must overlap injected defect around x=100, y=54
+            self.assertLessEqual(top["x0"], 104)
+            self.assertGreaterEqual(top["x1"], 96)
+            self.assertLessEqual(top["y0"], 58)
+            self.assertGreaterEqual(top["y1"], 50)
+
 
 if __name__ == "__main__":
     unittest.main()
