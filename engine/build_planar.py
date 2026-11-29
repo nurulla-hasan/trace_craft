@@ -9,12 +9,13 @@ Auto-routes between:
      & thin-filament guards) + Continuous Sub-Pixel Shared-Edge Refinement + Global MDL DP + G2 Fairing
      + CIE Lab palette consolidation across ALL foreground components on the canvas (icons + text).
 """
-import os, sys, re, threading, cv2, numpy as np, io
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from PIL import Image
+import os, sys, re, threading, cv2, numpy as np
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from . import planar
 from . import segment as SEG
 from . import monochrome as MONO
+from . import _jit_kernels as JK
 
 
 def split_grid_masked(img_bgr, bg_thresh=12, skip_top=0, cols=10, rows=5, dilate=5, grow=7):
@@ -29,6 +30,10 @@ def split_grid_masked(img_bgr, bg_thresh=12, skip_top=0, cols=10, rows=5, dilate
     n, lab, stats, cent = cv2.connectedComponentsWithStats(merged)
     comps = [i for i in range(1, n) if stats[i][4] > 12]
     big = [i for i in comps if stats[i][4] > 1500]
+    if len(big) < max(cols, rows):
+        big = comps
+    if len(big) < max(cols, rows) or not big:
+        return partition_canvas_components(img_bgr, grow=grow)
 
     def _centers(vals, k):
         v = np.array(vals, np.float32).reshape(-1, 1)
@@ -47,10 +52,14 @@ def split_grid_masked(img_bgr, bg_thresh=12, skip_top=0, cols=10, rows=5, dilate
     for r in range(rows):
         for c in range(cols):
             ids = cells.get((r, c), [])
+            if not ids:
+                continue
             m = np.isin(lab, ids)
             m = cv2.dilate(m.astype(np.uint8), np.ones((grow, grow), np.uint8)).astype(bool)
             own = np.isin(lab, ids) & (fg > 0)
             ys, xs = np.where(own)
+            if len(xs) == 0:
+                continue
             x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
             crop = img_bgr[y0:y1, x0:x1].copy()
             crop[~m[y0:y1, x0:x1]] = 255
@@ -131,31 +140,37 @@ def consolidate_colors_tol(svg, regions, tol=10.0, dark_tol=5.0, neutral_ch=16.0
 
 def consolidate_colors(svg, regions, K, iters=25):
     """Sheet-level palette: area-weighted k-means over every region colour (Lab); each fill -> its cluster's area-weighted mean."""
-    import re
     agg = {}
     for h, a in regions: agg[h] = agg.get(h, 0) + a
     hexes = list(agg); w = np.array([agg[h] for h in hexes], float)
     rgb = np.array([[int(h[i:i + 2], 16) for i in (1, 3, 5)] for h in hexes], np.float32)
-    if len(hexes) <= K: return svg
+    if len(hexes) <= K or K <= 0:
+        return svg
     lab = cv2.cvtColor(rgb.reshape(-1, 1, 3).astype(np.uint8), cv2.COLOR_RGB2LAB).reshape(-1, 3).astype(np.float32)
     rng = np.random.RandomState(0)
-    C = [lab[rng.choice(len(lab), p=w / w.sum())]]
+    w_sum = float(w.sum())
+    p0 = (w / w_sum) if w_sum > 0 else np.full(len(lab), 1.0 / len(lab))
+    C = [lab[rng.choice(len(lab), p=p0)]]
     for _ in range(K - 1):                                    # k-means++ seeding (area weighted)
         d = np.min(((lab[:, None, :] - np.array(C)[None]) ** 2).sum(2), axis=1) * w
-        C.append(lab[rng.choice(len(lab), p=d / d.sum())])
+        d_sum = float(d.sum())
+        p_c = (d / d_sum) if (d_sum > 0.0 and np.isfinite(d_sum)) else np.full(len(lab), 1.0 / len(lab))
+        C.append(lab[rng.choice(len(lab), p=p_c)])
     C = np.array(C)
     for _ in range(iters):
         asg = ((lab[:, None, :] - C[None]) ** 2).sum(2).argmin(1)
         for k in range(K):
             m = asg == k
-            if m.any(): C[k] = (lab[m] * w[m, None]).sum(0) / w[m].sum()
+            if m.any() and w[m].sum() > 0:
+                C[k] = (lab[m] * w[m, None]).sum(0) / w[m].sum()
     asg = ((lab[:, None, :] - C[None]) ** 2).sum(2).argmin(1)
     cmap = {}
     for k in range(K):
         m = asg == k
-        if m.any():
+        if m.any() and w[m].sum() > 0:
             c = (rgb[m] * w[m, None]).sum(0) / w[m].sum()
-            for h in np.array(hexes)[m]: cmap[h] = '#%02x%02x%02x' % tuple(int(round(v)) for v in c)
+            for h in np.array(hexes)[m]:
+                cmap[h] = '#%02x%02x%02x' % tuple(int(round(min(255.0, max(0.0, float(v))))) for v in c)
     return re.sub(r'fill="(#[0-9a-fA-F]{6})"', lambda mm: f'fill="{cmap.get(mm.group(1).lower(), mm.group(1))}"', svg)
 
 def _resolve_seam_tokens(svg, cmap=None):
@@ -299,9 +314,6 @@ def partition_canvas_components(img_bgr, bg_thresh=8, dilate=5, grow=7, min_spec
 def _solve_component_v2(task):
     """Top-level multiprocessing worker for one isolated colored component."""
     idx, box, crop, up_crop, cfg = task
-    planar.LINE_TOL = cfg['line_tol']
-    planar.ARC_TOL = cfg['arc_tol']
-    planar.QUAD_TOL = cfg['quad_tol']
     L, pal, den, (w, h) = SEG.segment_sticker(crop, up_4x=up_crop, **cfg['override'])
     critic_stats = {}
     g, _, regs = planar.planar_group(
@@ -311,6 +323,7 @@ def _solve_component_v2(task):
         prim_tol=cfg['prim_tol'], halo_clean=cfg['halo_clean'], seam_tokens=True,
         clip_id=f'cp-{idx:02d}', subpixel=cfg['subpixel'], mdl_solver=cfg['mdl_solver'],
         raw_crop=crop, pad=8, critic_stats_out=critic_stats,
+        line_tol=cfg['line_tol'], arc_tol=cfg['arc_tol'], quad_tol=cfg['quad_tol'],
     )
     x0, y0, x1, y1 = box
     return idx, f'<g id="icon-{idx:02d}" transform="translate({x0-8},{y0-8})">{g}</g>', regs, critic_stats
@@ -318,7 +331,6 @@ def _solve_component_v2(task):
 
 def vectorize_array(img, segmenter='v2', ai_upscale=True, ai_model='auto', err=0.95, smooth=24, fill_tol=0, ink_tol=0, seeds=(1, 2, 3), rows=5, cols=10, palette_k=0, palette_tol=0.0, palette_de=8.5, regions_out=None, snap_tol=16.0, merge_tol=12.0, simplify=50e3, line_tol=0.08, arc_tol=0.12, quad_tol=0.16, max_dev=1.4, max_dc=70.0, prim_tol=0.32, halo_clean=True, pre_path=None, auto_mono=True, force_mono=False, universal_split=True, subpixel=True, mdl_solver=True, workers=0, up_sheet_cache=None, include_bg=True, **override):
     """Vectorize an in-memory BGR uint8 ndarray -> `(svg_str, meta_dict)`."""
-    planar.LINE_TOL, planar.ARC_TOL, planar.QUAD_TOL = line_tol, arc_tol, quad_tol
     H, W = img.shape[:2]
 
     # Auto-detect (or force) pure monochrome / 2-color line-art & typography (0% AI!)
@@ -367,6 +379,7 @@ def vectorize_array(img, segmenter='v2', ai_upscale=True, ai_model='auto', err=0
                 m4 = cv2.resize(masked_out.astype(np.uint8), (up_crop.shape[1], up_crop.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
                 up_crop[m4] = 255
         tasks.append((i, (x0, y0, x1, y1), crop, up_crop, cfg))
+    up_sheet = None
 
     main_file = getattr(sys.modules.get('__main__'), '__file__', '') or ''
     is_main_thread = threading.current_thread() is threading.main_thread()
@@ -377,14 +390,25 @@ def vectorize_array(img, segmenter='v2', ai_upscale=True, ai_model='auto', err=0
         and 'uvicorn' not in main_file.lower()
         and not os.environ.get('RUN_MAIN')
     )
+    tasks.sort(key=lambda t: -(t[2].shape[0] * t[2].shape[1]))
     eff_workers = workers if workers > 0 else (min(8, max(1, (os.cpu_count() or 2) - 1)) if len(tasks) >= 4 else 1)
+    results = None
     if eff_workers > 1 and can_mp:
-        with ProcessPoolExecutor(max_workers=eff_workers) as ex:
+        try:
+            ex = JK.get_process_pool(eff_workers)
             results = list(ex.map(_solve_component_v2, tasks))
-    elif eff_workers > 1:
-        with ThreadPoolExecutor(max_workers=eff_workers) as ex:
-            results = list(ex.map(_solve_component_v2, tasks))
-    else:
+        except BrokenProcessPool:
+            JK.evict_process_pool(eff_workers)
+            results = None
+    if results is None and eff_workers > 1:
+        old_cv_threads = cv2.getNumThreads()
+        cv2.setNumThreads(1)
+        try:
+            with ThreadPoolExecutor(max_workers=eff_workers) as ex:
+                results = list(ex.map(_solve_component_v2, tasks))
+        finally:
+            cv2.setNumThreads(old_cv_threads)
+    elif results is None:
         results = [_solve_component_v2(t) for t in tasks]
     critic_totals = {'dropout_px_4x': 0, 'color_fixes': 0}
     for _, g_part, regs, c_st in sorted(results, key=lambda r: r[0]):
@@ -398,7 +422,11 @@ def vectorize_array(img, segmenter='v2', ai_upscale=True, ai_model='auto', err=0
            f'{bg_rect}' + '\n'.join(parts) + '\n</svg>\n')
     if regions_out is not None: regions_out.extend(all_regions)
     if pre_path:
-        import json; open(pre_path, 'w', encoding='utf-8').write(_resolve_seam_tokens(out)); json.dump(all_regions, open(pre_path + '.regions.json', 'w'))
+        import json
+        with open(pre_path, 'w', encoding='utf-8') as f_pre:
+            f_pre.write(_resolve_seam_tokens(out))
+        with open(pre_path + '.regions.json', 'w', encoding='utf-8') as f_reg:
+            json.dump(all_regions, f_reg)
     if palette_de:
         out, _ = consolidate_colors_lab(out, all_regions, de_tol=palette_de)
     else:
@@ -418,9 +446,22 @@ def vectorize_array(img, segmenter='v2', ai_upscale=True, ai_model='auto', err=0
 
 
 def build(src_path, dst_path, **kwargs):
-    img = cv2.imdecode(np.fromfile(src_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+    data = np.fromfile(src_path, dtype=np.uint8)
+    raw = cv2.imdecode(data, cv2.IMREAD_UNCHANGED) if data.size > 0 else None
+    if raw is None:
+        raise FileNotFoundError(f"Could not read image: {src_path}")
+    if raw.dtype == np.uint16:
+        raw = (raw >> 8).astype(np.uint8)
+    if raw.ndim == 2:
+        img = cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR)
+    elif raw.shape[2] == 4:
+        a = raw[:, :, 3:4].astype(np.float32) / 255.0
+        img = np.clip(raw[:, :, :3].astype(np.float32) * a + 255.0 * (1.0 - a), 0, 255).astype(np.uint8)
+    else:
+        img = raw[:, :, :3]
     out, _ = vectorize_array(img, **kwargs)
-    open(dst_path, 'w', encoding='utf-8').write(out)
+    with open(dst_path, 'w', encoding='utf-8') as f_out:
+        f_out.write(out)
     return out
 
 

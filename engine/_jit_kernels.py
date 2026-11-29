@@ -7,15 +7,28 @@ keeps forward/reverse shared-edge bit-symmetry intact.
 
 from __future__ import annotations
 
+import atexit
 import math
+import multiprocessing
+import os
+import threading
+from concurrent.futures import ProcessPoolExecutor
 import numpy as np
+
+try:
+    import tracecraft_core as _TC
+
+    HAS_RUST = True
+except ImportError:
+    _TC = None
+    HAS_RUST = False
 
 try:
     from numba import njit
 
-    HAS_NUMBA = True
+    _HAS_REAL_NUMBA = True
 except ImportError:
-    HAS_NUMBA = False
+    _HAS_REAL_NUMBA = False
 
     def njit(*args, **kwargs):  # type: ignore[no-redef]
         if args and callable(args[0]) and len(args) == 1 and not kwargs:
@@ -25,6 +38,8 @@ except ImportError:
             return fn
 
         return _decorator
+
+HAS_NUMBA = bool(HAS_RUST or _HAS_REAL_NUMBA)
 
 
 @njit(nogil=True, cache=True)
@@ -963,3 +978,152 @@ def jit_arc_turning_angles(
                 ang_macro[i] = ang
 
     return ang_fine, ang_macro
+
+
+if HAS_RUST:
+    _numba_scan_straight_runs = jit_scan_straight_runs
+    _numba_fit_mdl_dp = jit_fit_mdl_dp
+    _numba_g2_residuals = jit_g2_residuals
+    _numba_arc_turning_angles = jit_arc_turning_angles
+
+    def jit_scan_straight_runs(Pw_ext: np.ndarray, lt: float, min_len: float):  # type: ignore[no-redef]
+        return _TC.scan_straight_runs_rs(
+            np.ascontiguousarray(Pw_ext, dtype=np.float64), float(lt), float(min_len)
+        )
+
+    def jit_fit_mdl_dp(  # type: ignore[no-redef]
+        Q: np.ndarray,
+        T: np.ndarray,
+        nodes: np.ndarray,
+        err: float,
+        S: float,
+        allow_arcs: bool,
+        line_tol: float,
+        arc_tol: float,
+    ):
+        return _TC.fit_mdl_dp_rs(
+            np.ascontiguousarray(Q, dtype=np.float64),
+            np.ascontiguousarray(T, dtype=np.float64),
+            np.ascontiguousarray(nodes, dtype=np.int32),
+            float(err),
+            float(S),
+            bool(allow_arcs),
+            float(line_tol),
+            float(arc_tol),
+        )
+
+    def jit_g2_residuals(  # type: ignore[no-redef]
+        x: np.ndarray,
+        M: int,
+        node0: np.ndarray,
+        node_last: np.ndarray,
+        t_start: np.ndarray,
+        t_end: np.ndarray,
+        base_pts: np.ndarray,
+        base_th: np.ndarray,
+        base_n: np.ndarray,
+        flat_subs: np.ndarray,
+        flat_us: np.ndarray,
+        sub_offsets: np.ndarray,
+        S: float,
+        w_g2: float,
+        w_fair: float,
+    ) -> np.ndarray:
+        return _TC.g2_residuals_rs(
+            np.ascontiguousarray(x, dtype=np.float64),
+            int(M),
+            np.ascontiguousarray(node0, dtype=np.float64),
+            np.ascontiguousarray(node_last, dtype=np.float64),
+            np.ascontiguousarray(t_start, dtype=np.float64),
+            np.ascontiguousarray(t_end, dtype=np.float64),
+            np.ascontiguousarray(base_pts, dtype=np.float64),
+            np.ascontiguousarray(base_th, dtype=np.float64),
+            np.ascontiguousarray(base_n, dtype=np.float64),
+            np.ascontiguousarray(flat_subs, dtype=np.float64),
+            np.ascontiguousarray(flat_us, dtype=np.float64),
+            np.ascontiguousarray(sub_offsets, dtype=np.int32),
+            float(S),
+            float(w_g2),
+            float(w_fair),
+        )
+
+    def jit_arc_turning_angles(  # type: ignore[no-redef]
+        Ps: np.ndarray,
+        cum: np.ndarray,
+        seg_lens: np.ndarray,
+        per: float,
+        d_fine: float,
+        d_macro: float,
+    ):
+        return _TC.arc_turning_angles_rs(
+            np.ascontiguousarray(Ps, dtype=np.float64),
+            np.ascontiguousarray(cum, dtype=np.float64),
+            np.ascontiguousarray(seg_lens, dtype=np.float64),
+            float(per),
+            float(d_fine),
+            float(d_macro),
+        )
+
+
+def _init_cv_worker():
+    import cv2
+
+    cv2.setNumThreads(1)
+
+
+_PROC_POOLS: dict[int, ProcessPoolExecutor] = {}
+_PROC_POOL_LOCK = threading.Lock()
+_MAX_POOLS = 2
+
+
+def _shutdown_pool(pool: ProcessPoolExecutor, wait: bool = False) -> None:
+    try:
+        pool.shutdown(wait=wait, cancel_futures=not wait)
+    except Exception:
+        pass
+
+
+def _shutdown_process_pools():
+    with _PROC_POOL_LOCK:
+        pools = list(_PROC_POOLS.values())
+        _PROC_POOLS.clear()
+    for pool in pools:
+        _shutdown_pool(pool, wait=True)
+
+
+atexit.register(_shutdown_process_pools)
+
+
+def _get_mp_context():
+    if os.name == "nt":
+        return multiprocessing.get_context("spawn")
+    try:
+        return multiprocessing.get_context("forkserver")
+    except ValueError:
+        return multiprocessing.get_context("spawn")
+
+
+def evict_process_pool(max_workers: int) -> None:
+    n = max(1, int(max_workers))
+    with _PROC_POOL_LOCK:
+        pool = _PROC_POOLS.pop(n, None)
+    if pool is not None:
+        _shutdown_pool(pool, wait=False)
+
+
+def get_process_pool(max_workers: int) -> ProcessPoolExecutor:
+    n = max(1, int(max_workers))
+    with _PROC_POOL_LOCK:
+        pool = _PROC_POOLS.get(n)
+        if pool is not None and not getattr(pool, "_broken", False) and not getattr(pool, "_shutdown_thread", False):
+            return pool
+        if pool is not None:
+            _PROC_POOLS.pop(n, None)
+            _shutdown_pool(pool, wait=False)
+        while len(_PROC_POOLS) >= _MAX_POOLS:
+            old_n = next(iter(_PROC_POOLS))
+            old_p = _PROC_POOLS.pop(old_n)
+            _shutdown_pool(old_p, wait=False)
+        pool = ProcessPoolExecutor(max_workers=n, mp_context=_get_mp_context(), initializer=_init_cv_worker)
+        _PROC_POOLS[n] = pool
+        return pool

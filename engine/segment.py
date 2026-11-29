@@ -9,7 +9,9 @@ like maroon rings on Devil, peach eye halos on Pumpkin, and gray bands on Party 
   4. Vectorized local-neighbor sub-pixel AA unmixing (every edge pixel unmixed strictly between its
      local adjacent seed colors A and B at alpha=0.5 -> 3rd-color AA halos mathematically impossible)
 """
+import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,7 +21,50 @@ from scipy import ndimage as ndi
 
 from . import restorer_onnx as ONNX_R
 
+try:
+    import tracecraft_core as _TC
+except ImportError:
+    _TC = None
+
 SCALE = 4
+
+
+def _edt(mask, return_indices=False):
+    if _TC is not None:
+        m_u8 = np.ascontiguousarray(mask != 0, dtype=np.uint8)
+        if return_indices:
+            d, iy, ix = _TC.edt_2d_with_indices(m_u8)
+            return d, (iy, ix)
+        return _TC.edt_2d(m_u8)
+    from scipy.ndimage import distance_transform_edt as _scipy_edt
+    return _scipy_edt(mask, return_indices=return_indices)
+
+
+def _lut_mask(cc, n_labels, keep_ids):
+    lut = np.zeros(n_labels, dtype=bool)
+    if len(keep_ids):
+        lut[list(keep_ids)] = True
+    return lut[cc]
+
+
+def _u8_median_gt(arr_int, thr=14):
+    hist = np.bincount(arr_int.ravel(), minlength=256)
+    hist[:thr + 1] = 0
+    total = int(hist.sum())
+    if total == 0:
+        return 0.0
+    cdf = np.cumsum(hist)
+    if total & 1:
+        return float(np.searchsorted(cdf, (total + 1) // 2))
+    lo = int(np.searchsorted(cdf, total // 2))
+    hi = int(np.searchsorted(cdf, total // 2 + 1))
+    return 0.5 * (lo + hi)
+
+
+def _bgr_luma_u8(arr):
+    if _TC is not None:
+        return _TC.bgr_luma_u8_rs(np.ascontiguousarray(arr, dtype=np.uint8))
+    return 0.114 * arr[:, :, 0].astype(np.float32) + 0.587 * arr[:, :, 1].astype(np.float32) + 0.299 * arr[:, :, 2].astype(np.float32)
 
 
 def find_realesrgan():
@@ -63,18 +108,29 @@ def ai_upscale_sheet(img_bgr, model='auto', scale=SCALE):
             return None
 
     esrgan_model = 'realesrgan-x4plus-anime' if m_low in ('auto', 'onnx', 'vector-clean') else m_str
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', esrgan_model):
+        return None
     exe, models = find_realesrgan()
     if exe is None:
         return None
+    timeout_sec = int(os.environ.get('TRACECRAFT_UPSCALER_TIMEOUT', '120'))
     with tempfile.TemporaryDirectory() as td:
         inp = os.path.join(td, 'in.png')
         out = os.path.join(td, 'out.png')
-        cv2.imwrite(inp, img_bgr)
+        ok_enc, buf = cv2.imencode('.png', img_bgr)
+        if not ok_enc:
+            return None
+        with open(inp, 'wb') as f_in:
+            f_in.write(buf.tobytes())
         cmd = [exe, '-i', inp, '-o', out, '-s', str(scale), '-m', models, '-n', esrgan_model, '-f', 'png']
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
         if res.returncode != 0 or not os.path.isfile(out):
             return None
-        up = cv2.imread(out, cv2.IMREAD_COLOR)
+        out_bytes = np.fromfile(out, dtype=np.uint8)
+        up = cv2.imdecode(out_bytes, cv2.IMREAD_COLOR) if out_bytes.size > 0 else None
         if up is None:
             return None
         th, tw = img_bgr.shape[0] * scale, img_bgr.shape[1] * scale
@@ -108,8 +164,8 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
         up = np.minimum(np.maximum(up, mn), mx)
         den = up.copy() if bil is None else cv2.bilateralFilter(up, *bil)
 
-    diff = np.abs(den.astype(int) - 255).max(axis=2)
-    med = np.median(diff[diff > 14]) if (diff > 14).any() else 0
+    diff = (255 - den.min(axis=2)).astype(np.int32)
+    med = _u8_median_gt(diff, 14)
 
     # Raw-1x Thin-Filament Rescue (before bg mask!):
     # Anime upscalers occasionally erase ultra-thin 0.8-1px filaments (e.g. shrimp antennae/whiskers,
@@ -121,25 +177,29 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
     if up_4x is not None:
         raw_lin = cv2.resize(crop, (den.shape[1], den.shape[0]), interpolation=cv2.INTER_LINEAR)
         raw_cub = cv2.resize(crop, (den.shape[1], den.shape[0]), interpolation=cv2.INTER_CUBIC).astype(np.float32)
-        raw_diff_c = np.abs(raw_cub - 255.0).max(axis=2)
+        if _TC is not None:
+            raw_diff_c, Y_raw_c = _TC.raw_diff_and_luma_rs(np.ascontiguousarray(raw_cub, dtype=np.float32))
+        else:
+            raw_diff_c = np.abs(raw_cub - 255.0).max(axis=2)
+            Y_raw_c = None
         ai_fg_rough = diff >= 24
-        d_ai_fg = ndi.distance_transform_edt(~ai_fg_rough)
+        d_ai_fg = _edt(~ai_fg_rough)
         fil_seed_raw = (raw_diff_c > 34.0) & (diff < 22) & (d_ai_fg >= 6.5)
         n_fs, cc_fs, st_fs, _ = cv2.connectedComponentsWithStats(fil_seed_raw.astype(np.uint8), connectivity=8)
         keep_fs = [j for j in range(1, n_fs) if st_fs[j, 4] >= 36]
         if keep_fs:
-            fil_seed = np.isin(cc_fs, keep_fs)
+            fil_seed = _lut_mask(cc_fs, n_fs, keep_fs)
             fil_cand = fil_seed | ((raw_diff_c > 28.0) & (diff < 24) & (d_ai_fg >= 2.0))
-            _, cc_fc = cv2.connectedComponents(fil_cand.astype(np.uint8), connectivity=8)
+            n_fc, cc_fc = cv2.connectedComponents(fil_cand.astype(np.uint8), connectivity=8)
             touch_fc = np.unique(cc_fc[fil_seed])
             touch_fc = touch_fc[touch_fc > 0]
-            erased_fil = np.isin(cc_fc, touch_fc)
+            erased_fil = _lut_mask(cc_fc, n_fc, touch_fc)
             fil_zone = (cv2.dilate(erased_fil.astype(np.uint8), _el(3)) > 0) & (raw_diff_c > 24.0) & (diff < 26)
             # Inherit pure color from nearest solid AI foreground pixel when within 28px (avoids pale AA grey tips
             # on rescued sea-urchin spines & shrimp whiskers!), falling back to contrast-boosted raw_cub if isolated.
             solid_ai = diff >= 85
             if solid_ai.any():
-                d_sol, (iy_s, ix_s) = ndi.distance_transform_edt(~solid_ai, return_indices=True)
+                d_sol, (iy_s, ix_s) = _edt(~solid_ai, return_indices=True)
                 near_sol = fil_zone & (d_sol <= 28.0)
                 far_sol = fil_zone & ~near_sol
                 if near_sol.any():
@@ -153,21 +213,30 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
                 rescued_px = np.clip(np.round(raw_cub[fil_zone]), 0, 255).astype(np.uint8)
                 den[fil_zone] = rescued_px
                 up[fil_zone] = rescued_px
-            diff = np.abs(den.astype(int) - 255).max(axis=2)
-        med = np.median(diff[diff > 14]) if (diff > 14).any() else 0
+            diff = (255 - den.min(axis=2)).astype(np.int32)
+        med = _u8_median_gt(diff, 14)
 
         # AI Pastel-Bleach Rescue: normalized vector-coverage rescue for faint pastel bridges bleached white
         # by the anime upscaler, using d_jump guard so light body fills never leak into darker tips.
         if med < 65:
             valid_p = (diff >= 22) & (diff <= 95)
             if valid_p.any():
-                _, (iy_b, ix_b) = ndi.distance_transform_edt(~valid_p, return_indices=True)
-                cref_p = den[iy_b, ix_b].astype(np.float32)
-                u_p = 255.0 - cref_p
-                uu_p = (u_p * u_p).sum(2)
-                v_r = 255.0 - raw_cub
-                alpha_raw_p = np.clip((v_r * u_p).sum(2) / (uu_p + 1e-6), 0.0, 1.0)
-                alpha_raw_p[uu_p < 400.0] = 0.0
+                _, (iy_b, ix_b) = _edt(~valid_p, return_indices=True)
+                if _TC is not None:
+                    alpha_raw_p = _TC.compute_pastel_alpha_rs(
+                        np.ascontiguousarray(den, dtype=np.uint8),
+                        np.ascontiguousarray(raw_cub, dtype=np.float32),
+                        np.ascontiguousarray(iy_b, dtype=np.int32),
+                        np.ascontiguousarray(ix_b, dtype=np.int32),
+                        400.0,
+                    )
+                else:
+                    cref_p = den[iy_b, ix_b].astype(np.float32)
+                    u_p = 255.0 - cref_p
+                    uu_p = (u_p * u_p).sum(2)
+                    v_r = 255.0 - raw_cub
+                    alpha_raw_p = np.clip((v_r * u_p).sum(2) / (uu_p + 1e-6), 0.0, 1.0)
+                    alpha_raw_p[uu_p < 400.0] = 0.0
                 raw_p_core = cv2.erode((alpha_raw_p >= 0.48).astype(np.uint8), _el(1)) > 0
                 bleach_cand = raw_p_core & (
                     ((alpha_raw_p >= 0.52) & (diff < 12))
@@ -175,63 +244,74 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
                 )
                 n_bl, cc_bl, st_bl, _ = cv2.connectedComponentsWithStats(bleach_cand.astype(np.uint8), connectivity=8)
                 fg_near = cv2.dilate((diff >= 16).astype(np.uint8), _el(2)) > 0
-                keep_bl = [j for j in range(1, n_bl) if st_bl[j, 4] >= 16 and fg_near[cc_bl == j].any()]
+                touch_bl = set(np.unique(cc_bl[fg_near]).tolist()) - {0}
+                keep_bl = [j for j in touch_bl if st_bl[j, 4] >= 16]
                 if keep_bl:
-                    bleach = np.isin(cc_bl, keep_bl)
-                    rep_near = cref_p[bleach]
+                    bleach = _lut_mask(cc_bl, n_bl, keep_bl)
+                    rep_near = den[iy_b[bleach], ix_b[bleach]].astype(np.float32)
                     raw_at_b = np.clip(raw_cub[bleach], 0.0, 255.0)
                     d_jump_b = np.linalg.norm(rep_near - raw_at_b, axis=1)
                     rep_blend = 0.65 * rep_near + 0.35 * raw_at_b
                     rep = np.clip(np.round(np.where((d_jump_b > 18.0)[:, None], raw_at_b, rep_blend)), 0, 255).astype(np.uint8)
                     den[bleach] = rep
                     up[bleach] = rep
-                    diff = np.abs(den.astype(int) - 255).max(axis=2)
-                    med = np.median(diff[diff > 14]) if (diff > 14).any() else 0
+                    diff = (255 - den.min(axis=2)).astype(np.int32)
+                    med = _u8_median_gt(diff, 14)
         else:
             # Two-tone icon pastel-fill bleach rescue (e.g. Shark #06 light-blue belly on dark-teal back)
             valid_p = (diff >= 28) & (diff <= 105)
             if valid_p.any():
-                _, (iy_b, ix_b) = ndi.distance_transform_edt(~valid_p, return_indices=True)
-                cref_p = den[iy_b, ix_b].astype(np.float32)
-                u_p = 255.0 - cref_p
-                uu_p = (u_p * u_p).sum(2)
-                v_r = 255.0 - raw_cub
-                alpha_raw_p = np.clip((v_r * u_p).sum(2) / (uu_p + 1e-6), 0.0, 1.0)
-                alpha_raw_p[uu_p < 900.0] = 0.0
-                Y_raw_c = 0.114 * raw_cub[:, :, 0] + 0.587 * raw_cub[:, :, 1] + 0.299 * raw_cub[:, :, 2]
+                _, (iy_b, ix_b) = _edt(~valid_p, return_indices=True)
+                if _TC is not None:
+                    alpha_raw_p = _TC.compute_pastel_alpha_rs(
+                        np.ascontiguousarray(den, dtype=np.uint8),
+                        np.ascontiguousarray(raw_cub, dtype=np.float32),
+                        np.ascontiguousarray(iy_b, dtype=np.int32),
+                        np.ascontiguousarray(ix_b, dtype=np.int32),
+                        900.0,
+                    )
+                else:
+                    cref_p = den[iy_b, ix_b].astype(np.float32)
+                    u_p = 255.0 - cref_p
+                    uu_p = (u_p * u_p).sum(2)
+                    v_r = 255.0 - raw_cub
+                    alpha_raw_p = np.clip((v_r * u_p).sum(2) / (uu_p + 1e-6), 0.0, 1.0)
+                    alpha_raw_p[uu_p < 900.0] = 0.0
+                    Y_raw_c = 0.114 * raw_cub[:, :, 0] + 0.587 * raw_cub[:, :, 1] + 0.299 * raw_cub[:, :, 2]
                 raw_p_core = cv2.erode(((raw_diff_c >= 34.0) & ((255.0 - Y_raw_c) >= 18.0)).astype(np.uint8), _el(1)) > 0
                 bleach_cand = raw_p_core & (raw_diff_c >= 38.0) & ((255.0 - Y_raw_c) >= 20.0) & (diff < 16) & (alpha_raw_p >= 0.62)
                 n_bl, cc_bl, st_bl, _ = cv2.connectedComponentsWithStats(bleach_cand.astype(np.uint8), connectivity=8)
                 fg_near = cv2.dilate((diff >= 24).astype(np.uint8), _el(2)) > 0
-                keep_bl = [j for j in range(1, n_bl) if st_bl[j, 4] >= 24 and fg_near[cc_bl == j].any()]
+                touch_bl = set(np.unique(cc_bl[fg_near]).tolist()) - {0}
+                keep_bl = [j for j in touch_bl if st_bl[j, 4] >= 24]
                 if keep_bl:
-                    bleach = np.isin(cc_bl, keep_bl)
-                    rep_near = cref_p[bleach]
+                    bleach = _lut_mask(cc_bl, n_bl, keep_bl)
+                    rep_near = den[iy_b[bleach], ix_b[bleach]].astype(np.float32)
                     raw_at_b = np.clip(raw_cub[bleach], 0.0, 255.0)
                     d_jump_b = np.linalg.norm(rep_near - raw_at_b, axis=1)
                     rep_blend = 0.65 * rep_near + 0.35 * raw_at_b
                     rep = np.clip(np.round(np.where((d_jump_b > 22.0)[:, None], raw_at_b, rep_blend)), 0, 255).astype(np.uint8)
                     den[bleach] = rep
                     up[bleach] = rep
-                    diff = np.abs(den.astype(int) - 255).max(axis=2)
+                    diff = (255 - den.min(axis=2)).astype(np.int32)
 
     bg_thr = 10 if med < 60 else 14
-    _, lab_cc = cv2.connectedComponents((diff < bg_thr).astype(np.uint8))
+    n_bg1, lab_cc = cv2.connectedComponents((diff < bg_thr).astype(np.uint8))
     border = set(np.unique(np.concatenate([lab_cc[0], lab_cc[-1], lab_cc[:, 0], lab_cc[:, -1]]))) - {0}
-    bg = np.isin(lab_cc, list(border))
+    bg = _lut_mask(lab_cc, n_bg1, border)
     if med >= 60:
-        _, lab2 = cv2.connectedComponents((diff < 28).astype(np.uint8))
+        n_bg2, lab2 = cv2.connectedComponents((diff < 28).astype(np.uint8))
         b2 = set(np.unique(np.concatenate([lab2[0], lab2[-1], lab2[:, 0], lab2[:, -1]]))) - {0}
-        wide = np.isin(lab2, list(b2))
-        bg = bg | (wide & (ndi.distance_transform_edt(~bg) <= glow_px))
+        wide = _lut_mask(lab2, n_bg2, b2)
+        bg = bg | (wide & (_edt(~bg) <= glow_px))
     if med >= 65:
-        Y_bg0 = 0.114 * den[:, :, 0].astype(np.float32) + 0.587 * den[:, :, 1].astype(np.float32) + 0.299 * den[:, :, 2].astype(np.float32)
+        Y_bg0 = _bgr_luma_u8(den)
         bay_cand = (bg | (((255.0 - Y_bg0) < 23.0) & (den.max(axis=2) >= 246) & (diff < 40))).astype(np.uint8)
         wide_bay = cv2.morphologyEx((bay_cand > 0).astype(np.uint8) & (~bg).astype(np.uint8), cv2.MORPH_OPEN, _el(7)) > 0
         bay_narrow = (bay_cand > 0) & (~wide_bay | bg)
-        _, lab_bay = cv2.connectedComponents(bay_narrow.astype(np.uint8), connectivity=8)
+        n_bay, lab_bay = cv2.connectedComponents(bay_narrow.astype(np.uint8), connectivity=8)
         b_bay = set(np.unique(np.concatenate([lab_bay[0], lab_bay[-1], lab_bay[:, 0], lab_bay[:, -1]]))) - {0}
-        bg = bg | (np.isin(lab_bay, list(b_bay)) & (ndi.distance_transform_edt(~bg) <= 28))
+        bg = bg | (_lut_mask(lab_bay, n_bay, b_bay) & (_edt(~bg) <= 28))
 
     # Enclosed pure-white background holes (e.g. inside pumpkin vine loop, basket handle, between legs):
     # Pure white at deepest core (min_diff < 14, low chroma < 6), separated from exterior bg by a thin stroke/limb
@@ -240,8 +320,8 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
         enc_cand = ((diff < 32) & ~bg).astype(np.uint8)
         ne, ecc = cv2.connectedComponents(enc_cand, connectivity=4)
         if ne > 1:
-            d_ext = ndi.distance_transform_edt(~bg)
-            d_enc = ndi.distance_transform_edt(enc_cand)
+            d_ext = _edt(~bg)
+            d_enc = _edt(enc_cand)
             lab_tmp = bgr_to_lab_f32(den)
             chroma_tmp = np.hypot(lab_tmp[:, :, 1], lab_tmp[:, :, 2])
             for i, sl in enumerate(ndi.find_objects(ecc), 1):
@@ -278,16 +358,16 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
     # (e.g. green curly vines) AND interior flat-color step edges (e.g. un-outlined sea clam pearl/rim)
     # where the raw 1x source has NO dark pixels and NO dark valley (blackhat < 16).
     if up_4x is not None:
-        near_bg_ai = (~bg) & (ndi.distance_transform_edt(~bg) <= 10.0)
-        Y_ai = 0.114 * den[:, :, 0].astype(np.float32) + 0.587 * den[:, :, 1].astype(np.float32) + 0.299 * den[:, :, 2].astype(np.float32)
+        near_bg_ai = (~bg) & (_edt(~bg) <= 10.0)
+        Y_ai = _bgr_luma_u8(den)
         if raw_lin is None:
             raw_lin = cv2.resize(crop, (den.shape[1], den.shape[0]), interpolation=cv2.INTER_LINEAR)
-        Y_raw4 = 0.114 * raw_lin[:, :, 0].astype(np.float32) + 0.587 * raw_lin[:, :, 1].astype(np.float32) + 0.299 * raw_lin[:, :, 2].astype(np.float32)
+        Y_raw4 = _bgr_luma_u8(raw_lin)
         min_Y_raw3 = cv2.erode(Y_raw4, _el(3))
 
         # Check if this icon is inherently un-outlined in raw 1x (< 0.5% dark pixels with Y < 45)
-        Y_c1 = 0.114 * crop[:, :, 0].astype(np.float32) + 0.587 * crop[:, :, 1].astype(np.float32) + 0.299 * crop[:, :, 2].astype(np.float32)
-        fg_c1 = np.abs(crop.astype(int) - 255).max(axis=2) > 12
+        Y_c1 = _bgr_luma_u8(crop)
+        fg_c1 = (255 - crop.min(axis=2)) > 12
         icon_unoutlined = bool(fg_c1.any() and float((Y_c1[fg_c1] < 45.0).mean()) < 0.005)
 
         # (A) Exterior rim hallucination seed (existing hysteresis guard for vines on outlined/un-outlined icons)
@@ -311,7 +391,7 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
         n_hc, cc_hc, st_hc, _ = cv2.connectedComponentsWithStats(hall_core.astype(np.uint8), connectivity=8)
         keep_hc = [j for j in range(1, n_hc) if st_hc[j, 4] >= (20 if icon_unoutlined else 32)]
         if keep_hc:
-            hall_seed = np.isin(cc_hc, keep_hc)
+            hall_seed = _lut_mask(cc_hc, n_hc, keep_hc)
             min_Y_raw1 = cv2.erode(Y_raw4, _el(1))
             if icon_unoutlined:
                 pastel_y_grow = 188.0 if med < 65 else 178.0
@@ -323,16 +403,16 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
                 )
             else:
                 hall_cand = hall_seed | (near_bg_ai & (Y_ai < 92.0) & (min_Y_raw1 > 88.0)) | ((~bg) & (Y_ai < 82.0) & (min_Y_raw1 > 86.0) & (bhat_max < 18.0))
-            _, cc_cand = cv2.connectedComponents(hall_cand.astype(np.uint8), connectivity=8)
+            n_cand, cc_cand = cv2.connectedComponents(hall_cand.astype(np.uint8), connectivity=8)
             touch_ids = np.unique(cc_cand[hall_seed])
             touch_ids = touch_ids[touch_ids > 0]
-            hall = np.isin(cc_cand, touch_ids)
+            hall = _lut_mask(cc_cand, n_cand, touch_ids)
             hall_grow_ok = (
                 ((Y_ai < 92.0) & (Y_raw4 > 72.0) & ((Y_raw4 - Y_ai) > 25.0))
                 | ((Y_ai < (188.0 if med < 65 else 178.0)) & (Y_raw4 > 172.0) & ((Y_raw4 - Y_ai) > (18.0 if med < 65 else 25.0)))
             ) if icon_unoutlined else ((Y_ai < 92.0) & (Y_raw4 > 96.0) & ((Y_raw4 - Y_ai) > 25.0))
             hall |= (cv2.dilate(hall.astype(np.uint8), _el(2)) > 0) & (~bg) & hall_grow_ok
-            raw_diff = np.abs(raw_lin.astype(int) - 255).max(axis=2)
+            raw_diff = 255 - raw_lin.min(axis=2)
             hall_bg = hall & near_bg_ai & (raw_diff < 55)
             hall_fg = hall & ~hall_bg
             if hall_bg.any():
@@ -347,7 +427,7 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
                 # (closest in raw 1x color) or nearest valid_fg pixel so the crisp flat-color step stays exact!
                 if icon_unoutlined and raw_cub is not None:
                     # Dilate valid colors into hall_fg guided by raw_cub: pick nearest valid_fg pixel
-                    _, (iy_h, ix_h) = ndi.distance_transform_edt(~valid_fg, return_indices=True)
+                    _, (iy_h, ix_h) = _edt(~valid_fg, return_indices=True)
                     rep_den = den[iy_h[hall_fg], ix_h[hall_fg]].astype(np.float32)
                     raw_at = np.clip(raw_cub[hall_fg], 0.0, 255.0)
                     # Blend 50/50 if nearest valid_fg jumped across the color boundary, else use clean flat rep_den
@@ -358,11 +438,11 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
                     den[hall_fg] = final_u8
                     up[hall_fg] = final_u8
                 else:
-                    _, (iy_h, ix_h) = ndi.distance_transform_edt(~valid_fg, return_indices=True)
+                    _, (iy_h, ix_h) = _edt(~valid_fg, return_indices=True)
                     den[hall_fg] = den[iy_h[hall_fg], ix_h[hall_fg]]
                     up[hall_fg] = up[iy_h[hall_fg], ix_h[hall_fg]]
-                diff = np.abs(den.astype(int) - 255).max(axis=2)
-                Y_ai = 0.114 * den[:, :, 0].astype(np.float32) + 0.587 * den[:, :, 1].astype(np.float32) + 0.299 * den[:, :, 2].astype(np.float32)
+                diff = (255 - den.min(axis=2)).astype(np.int32)
+                Y_ai = _bgr_luma_u8(den)
 
         # Interior AI bright-bubble guard: catches Real-ESRGAN white/cream overshoot holes inside saturated strokes
         max_Y_raw1 = cv2.dilate(Y_raw4, _el(1))
@@ -370,28 +450,37 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
         n_bh, cc_bh, st_bh, _ = cv2.connectedComponentsWithStats(bhall_core.astype(np.uint8), connectivity=8)
         keep_bh = [j for j in range(1, n_bh) if 8 <= st_bh[j, 4] <= 400]
         if keep_bh and raw_cub is not None:
-            bhall = cv2.dilate(np.isin(cc_bh, keep_bh).astype(np.uint8), _el(1)) > 0
+            bhall = cv2.dilate(_lut_mask(cc_bh, n_bh, keep_bh).astype(np.uint8), _el(1)) > 0
             bhall &= (~bg) & ((Y_ai - Y_raw4) > 18.0) & (max_Y_raw1 < 210.0)
             rep_b = np.clip(np.round(raw_cub[bhall]), 0, 255).astype(np.uint8)
             den[bhall] = rep_b
             up[bhall] = rep_b
-            diff = np.abs(den.astype(int) - 255).max(axis=2)
+            diff = (255 - den.min(axis=2)).astype(np.int32)
 
         # Interior AI dark-chroma hallucination guard (e.g. maroon spot invented inside tiny dark-brown nose)
         if raw_cub is not None:
-            raw_c_clip = np.clip(raw_cub, 0.0, 255.0)
-            d_rgb_ai = np.linalg.norm(den.astype(np.float32) - raw_c_clip, axis=2)
-            ch_ai_rgb = den.max(axis=2).astype(np.float32) - den.min(axis=2).astype(np.float32)
-            ch_raw_rgb = raw_c_clip.max(axis=2) - raw_c_clip.min(axis=2)
-            chall_core = (~bg) & (Y_raw4 < 85.0) & (max_Y_raw1 < 105.0) & (d_rgb_ai > 34.0) & ((ch_ai_rgb - ch_raw_rgb) > 22.0)
-            n_ch, cc_ch, st_ch, _ = cv2.connectedComponentsWithStats(chall_core.astype(np.uint8), connectivity=8)
-            keep_ch = [j for j in range(1, n_ch) if 8 <= st_ch[j, 4] <= 350]
-            if keep_ch:
-                chall = cv2.dilate(np.isin(cc_ch, keep_ch).astype(np.uint8), _el(1)) > 0
-                chall &= (~bg) & (Y_raw4 < 90.0) & (d_rgb_ai > 22.0)
-                rep_c = np.clip(np.round(raw_c_clip[chall]), 0, 255).astype(np.uint8)
-                den[chall] = rep_c
-                up[chall] = rep_c
+            cand_dark = (~bg) & (Y_raw4 < 90.0)
+            if cand_dark.any():
+                den_d = den[cand_dark].astype(np.float32)
+                raw_d = np.clip(raw_cub[cand_dark], 0.0, 255.0)
+                d_rgb_d = np.linalg.norm(den_d - raw_d, axis=1)
+                ch_ai_d = den_d.max(axis=1) - den_d.min(axis=1)
+                ch_raw_d = raw_d.max(axis=1) - raw_d.min(axis=1)
+                chall_sub = (Y_raw4[cand_dark] < 85.0) & (max_Y_raw1[cand_dark] < 105.0) & (d_rgb_d > 34.0) & ((ch_ai_d - ch_raw_d) > 22.0)
+                if chall_sub.any():
+                    d_rgb_ai = np.zeros(Y_raw4.shape, np.float32)
+                    d_rgb_ai[cand_dark] = d_rgb_d
+                    cy_d, cx_d = np.where(cand_dark)
+                    chall_core = np.zeros(Y_raw4.shape, np.uint8)
+                    chall_core[cy_d[chall_sub], cx_d[chall_sub]] = 1
+                    n_ch, cc_ch, st_ch, _ = cv2.connectedComponentsWithStats(chall_core, connectivity=8)
+                    keep_ch = [j for j in range(1, n_ch) if 8 <= st_ch[j, 4] <= 350]
+                    if keep_ch:
+                        chall = cv2.dilate(_lut_mask(cc_ch, n_ch, keep_ch).astype(np.uint8), _el(1)) > 0
+                        chall &= cand_dark & (d_rgb_ai > 22.0)
+                        rep_c = np.clip(np.round(raw_cub[chall]), 0, 255).astype(np.uint8)
+                        den[chall] = rep_c
+                        up[chall] = rep_c
 
     if up_4x is not None:
         # Speck-only cleanup instead of MORPH_OPEN(3x3) so ultra-thin 2px whisker/antenna bridges NEVER snap into dots!
@@ -404,7 +493,7 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
             max_fg_a = int(areas_f[main_idx - 1])
             d_main = None
             if max_fg_a >= 2000 and any(10 <= int(st_f[j, 4]) < 40 for j in range(1, n_f)):
-                d_main = ndi.distance_transform_edt(cc_f != main_idx)
+                d_main = _edt(cc_f != main_idx)
             for j in range(1, n_f):
                 aj = int(st_f[j, 4])
                 if aj < 10:
@@ -416,7 +505,7 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
         fg0 = cv2.morphologyEx((~bg).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     # Glow removal on non-pastel subjects (med >= 65); protects pale-pastel icons (e.g. Beluga #05 med=39)!
     if med >= 65:
-        D = np.abs(den.astype(int) - 255).max(axis=2).astype(np.uint8)
+        D = 255 - den.min(axis=2)
         Dm = cv2.dilate(np.where(fg0 > 0, D, 0).astype(np.uint8), _el(10))
         if up_4x is not None:
             pale = ((fg0 > 0) & (D < pale_ratio * Dm) & (D < 46) & (raw_diff_c < 36.0)).astype(np.uint8)
@@ -424,12 +513,12 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
             pale = ((fg0 > 0) & (D < pale_ratio * Dm) & (D < 68)).astype(np.uint8)
         wide = cv2.morphologyEx(pale, cv2.MORPH_OPEN, _el(8)) > 0
         tp = ((pale > 0) & ~wide).astype(np.uint8)
-        _, cc_tp = cv2.connectedComponents(tp, connectivity=8)
+        n_tp, cc_tp = cv2.connectedComponents(tp, connectivity=8)
         bgd = cv2.dilate(bg.astype(np.uint8), _el(2)) > 0
         touch = np.unique(cc_tp[bgd & (tp > 0)])
         touch = touch[touch > 0]
-        tp = np.isin(cc_tp, touch).astype(np.uint8)
-        near_bg = ndi.distance_transform_edt(fg0 > 0) <= 16
+        tp = _lut_mask(cc_tp, n_tp, touch).astype(np.uint8)
+        near_bg = _edt(fg0 > 0) <= 16
         glow = (tp > 0) & near_bg
     else:
         glow = np.zeros_like(fg0, dtype=bool)
@@ -441,48 +530,60 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
     core_fg = cv2.erode(fg0, _el(3)) > 0
     if core_fg.sum() < 200:
         core_fg = fg0 > 0
-    core_fg |= (fg0 > 0) & (ndi.distance_transform_edt(~core_fg) > 6)
-    _, (iy, ix) = ndi.distance_transform_edt(~core_fg, return_indices=True)
+    core_fg |= (fg0 > 0) & (_edt(~core_fg) > 6)
+    _, (iy, ix) = _edt(~core_fg, return_indices=True)
 
-    cref = den[iy, ix].astype(np.float32)
-    v = 255.0 - den.astype(np.float32)
-    u = 255.0 - cref
-    uu = (u * u).sum(2)
-    alpha = np.clip((v * u).sum(2) / (uu + 1e-6), 0.0, 1.0)
-    alpha[uu < 900] = 1.0
-    alpha[core_fg] = 1.0
-    alpha[fg0 == 0] = 0.0
-    if up_4x is not None:
-        # Guard against AI-hallucinated exterior fuzz/whiskers (e.g. translucent gummy bear cheek spikes) or
-        # small edge bites: compute true normalized raw-1x alpha using the same reference color `cref`!
-        if raw_cub is None:
-            raw_cub = cv2.resize(crop, (den.shape[1], den.shape[0]), interpolation=cv2.INTER_CUBIC).astype(np.float32)
-        v_raw = 255.0 - raw_cub
-        alpha_raw = np.clip((v_raw * u).sum(2) / (uu + 1e-6), 0.0, 1.0)
-        alpha_raw[uu < 900] = 1.0
-        disagree = np.abs(alpha - alpha_raw) > 0.42
-        if disagree.any():
-            alpha = np.where(disagree, 0.40 * alpha + 0.60 * alpha_raw, alpha)
-        # Luminance-consistent clamp on 1-channel chroma-bled white clefts (e.g. Parrotfish mouth slit)
-        Y_den = 0.114 * den[:, :, 0].astype(np.float32) + 0.587 * den[:, :, 1].astype(np.float32) + 0.299 * den[:, :, 2].astype(np.float32)
-        Y_cref = 0.114 * cref[:, :, 0] + 0.587 * cref[:, :, 1] + 0.299 * cref[:, :, 2]
-        Y_raw = 0.114 * raw_cub[:, :, 0] + 0.587 * raw_cub[:, :, 1] + 0.299 * raw_cub[:, :, 2]
-        mid_raw = np.sort(raw_cub, axis=2)[:, :, 1]
-        cleft_bleed = ((255.0 - Y_cref) > 75.0) & (mid_raw >= 238.0) & (Y_raw >= 208.0) & (~core_fg)
-        if cleft_bleed.any():
-            lum_alpha = np.clip((255.0 - 0.4 * Y_den - 0.6 * Y_raw) / (255.0 - Y_cref + 1e-6), 0.0, 1.0)
-            alpha = np.where(cleft_bleed, np.minimum(alpha, lum_alpha), alpha)
-        if med < 65:
-            pastel_rim = (fg0 > 0) & (alpha_raw >= 0.54)
-            if pastel_rim.any():
-                alpha = np.where(pastel_rim, np.maximum(alpha, alpha_raw), alpha)
+    if up_4x is not None and raw_cub is None:
+        raw_cub = cv2.resize(crop, (den.shape[1], den.shape[0]), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+    if _TC is not None:
+        alpha, uu_ok = _TC.compute_soft_alpha_rs(
+            np.ascontiguousarray(den, dtype=np.uint8),
+            np.ascontiguousarray(raw_cub, dtype=np.float32) if (up_4x is not None and raw_cub is not None) else None,
+            np.ascontiguousarray(core_fg, dtype=np.uint8),
+            np.ascontiguousarray(fg0 > 0, dtype=np.uint8),
+            np.ascontiguousarray(iy, dtype=np.int32),
+            np.ascontiguousarray(ix, dtype=np.int32),
+            float(med),
+        )
+    else:
+        cref = den[iy, ix].astype(np.float32)
+        v = 255.0 - den.astype(np.float32)
+        u = 255.0 - cref
+        uu = (u * u).sum(2)
+        alpha = np.clip((v * u).sum(2) / (uu + 1e-6), 0.0, 1.0)
+        uu_ok = uu >= 900
+        alpha[~uu_ok] = 1.0
+        alpha[core_fg] = 1.0
+        alpha[fg0 == 0] = 0.0
+        if up_4x is not None:
+            # Guard against AI-hallucinated exterior fuzz/whiskers (e.g. translucent gummy bear cheek spikes) or
+            # small edge bites: compute true normalized raw-1x alpha using the same reference color `cref`!
+            v_raw = 255.0 - raw_cub
+            alpha_raw = np.clip((v_raw * u).sum(2) / (uu + 1e-6), 0.0, 1.0)
+            alpha_raw[~uu_ok] = 1.0
+            disagree = np.abs(alpha - alpha_raw) > 0.42
+            if disagree.any():
+                alpha = np.where(disagree, 0.40 * alpha + 0.60 * alpha_raw, alpha)
+            # Luminance-consistent clamp on 1-channel chroma-bled white clefts (e.g. Parrotfish mouth slit)
+            Y_den = 0.114 * den[:, :, 0].astype(np.float32) + 0.587 * den[:, :, 1].astype(np.float32) + 0.299 * den[:, :, 2].astype(np.float32)
+            Y_cref = 0.114 * cref[:, :, 0] + 0.587 * cref[:, :, 1] + 0.299 * cref[:, :, 2]
+            Y_raw = 0.114 * raw_cub[:, :, 0] + 0.587 * raw_cub[:, :, 1] + 0.299 * raw_cub[:, :, 2]
+            mid_raw = np.sort(raw_cub, axis=2)[:, :, 1]
+            cleft_bleed = ((255.0 - Y_cref) > 75.0) & (mid_raw >= 238.0) & (Y_raw >= 208.0) & (~core_fg)
+            if cleft_bleed.any():
+                lum_alpha = np.clip((255.0 - 0.4 * Y_den - 0.6 * Y_raw) / (255.0 - Y_cref + 1e-6), 0.0, 1.0)
+                alpha = np.where(cleft_bleed, np.minimum(alpha, lum_alpha), alpha)
+            if med < 65:
+                pastel_rim = (fg0 > 0) & (alpha_raw >= 0.54)
+                if pastel_rim.any():
+                    alpha = np.where(pastel_rim, np.maximum(alpha, alpha_raw), alpha)
     mask = cv2.GaussianBlur(alpha, (0, 0), mask_sigma) > 0.50
     mask &= cv2.dilate(fg0, _el(2)) > 0
     if up_4x is not None:
         # If raw-1x silhouette filled a tiny AI white bite on the outline, give it the true outline colour `cref`
-        filled_bite = mask & (diff < 60) & (uu >= 900)
+        filled_bite = mask & (diff < 60) & (uu_ok != 0)
         if filled_bite.any():
-            den[filled_bite] = np.clip(np.round(cref[filled_bite]), 0, 255).astype(np.uint8)
+            den[filled_bite] = den[iy[filled_bite], ix[filled_bite]]
     return up, den, mask, (crop.shape[1], crop.shape[0])
 
 
@@ -542,60 +643,65 @@ def detect_flat_and_ridges(den, lab, mask, flat_grad=2.6, flat_span=10.0, ridge_
 
     rgb = den.astype(np.float32)
     H, W = mask.shape
-    is_aa = np.zeros((H, W), bool)
-    best_crest = np.zeros((H, W), bool)
+    if _TC is not None:
+        aa_u8, crest_u8 = _TC.detect_aa_and_ridges_rs(
+            np.ascontiguousarray(den, dtype=np.uint8),
+            np.ascontiguousarray(mask, dtype=np.uint8),
+            np.ascontiguousarray(inner_mask, dtype=np.uint8),
+            bool(is_ai),
+            float(ridge_rgb),
+        )
+        is_aa = aa_u8.astype(bool)
+        best_crest = crest_u8.astype(bool)
+    else:
+        is_aa = np.zeros((H, W), bool)
+        best_crest = np.zeros((H, W), bool)
 
-    d_list = (3, 6) if is_ai else (5, 8)
-    aa_d_list = (2,) if is_ai else d_list
-    for d in d_list:
-        for dy, dx in ((0, d), (d, 0), (d, d), (d, -d)):
-            ys_lo = abs(dy); ys_hi = H - abs(dy)
-            xs_lo = abs(dx); xs_hi = W - abs(dx)
-            if ys_hi <= ys_lo or xs_hi <= xs_lo:
-                continue
-            c = rgb[ys_lo:ys_hi, xs_lo:xs_hi]
-            m1 = mask[ys_lo - dy:ys_hi - dy, xs_lo - dx:xs_hi - dx]
-            m2 = mask[ys_lo + dy:ys_hi + dy, xs_lo + dx:xs_hi + dx]
-            a = rgb[ys_lo - dy:ys_hi - dy, xs_lo - dx:xs_hi - dx]
-            b = rgb[ys_lo + dy:ys_hi + dy, xs_lo + dx:xs_hi + dx]
-            sd, al, ab_len = _seg_eval_rgb(c, a, b)
-
-            # Linear RGB AA transition check (for non-AI wide cubic ramps; AI uses tight aa_d_list below)
-            if d in aa_d_list:
-                aa_local = (ab_len > 42.0) & (al > 0.12) & (al < 0.88) & (sd < 22.0)
-                is_aa[ys_lo:ys_hi, xs_lo:xs_hi] |= aa_local
-
-            # Ridge crest check: allow outer outlines (flanked by white ~mask on one side!) as long as
-            # c is dark/distinct from BOTH flanks (e.g. black outline between white bg and orange fill sticks
-            # 250+ RGB off [White, Orange]!). Only require at least one flank in mask + center in inner_mask.
-            valid = (m1 | m2) & inner_mask[ys_lo:ys_hi, xs_lo:xs_hi]
-            sd_v = np.where(valid, sd, 0.0)
-            sdy, sdx = int(np.sign(dy)), int(np.sign(dx))
-            sd_full = np.zeros((H, W), np.float32)
-            sd_full[ys_lo:ys_hi, xs_lo:xs_hi] = sd_v
-            sd_m = np.roll(np.roll(sd_full, sdy, axis=0), sdx, axis=1)
-            sd_p = np.roll(np.roll(sd_full, -sdy, axis=0), -sdx, axis=1)
-            sd_m2 = np.roll(np.roll(sd_full, 2 * sdy, axis=0), 2 * sdx, axis=1)
-            sd_p2 = np.roll(np.roll(sd_full, -2 * sdy, axis=0), -2 * sdx, axis=1)
-            loc_max = np.maximum.reduce([sd_full, sd_m, sd_p, sd_m2, sd_p2])
-            crest = (sd_full > ridge_rgb) & (sd_full >= 0.85 * loc_max)
-            best_crest |= crest
-
-    # Tight d=2 AA edge probe for AI-restored 4x images: catches 1-2px AA transitions without ever
-    # falsely erasing genuine 3-8px flat strips (e.g. bat ear purple border, spider gap, hair tips)!
-    if is_ai:
-        for d in aa_d_list:
+        d_list = (3, 6) if is_ai else (5, 8)
+        aa_d_list = (2,) if is_ai else d_list
+        for d in d_list:
             for dy, dx in ((0, d), (d, 0), (d, d), (d, -d)):
                 ys_lo = abs(dy); ys_hi = H - abs(dy)
                 xs_lo = abs(dx); xs_hi = W - abs(dx)
                 if ys_hi <= ys_lo or xs_hi <= xs_lo:
                     continue
                 c = rgb[ys_lo:ys_hi, xs_lo:xs_hi]
+                m1 = mask[ys_lo - dy:ys_hi - dy, xs_lo - dx:xs_hi - dx]
+                m2 = mask[ys_lo + dy:ys_hi + dy, xs_lo + dx:xs_hi + dx]
                 a = rgb[ys_lo - dy:ys_hi - dy, xs_lo - dx:xs_hi - dx]
                 b = rgb[ys_lo + dy:ys_hi + dy, xs_lo + dx:xs_hi + dx]
                 sd, al, ab_len = _seg_eval_rgb(c, a, b)
-                aa_local = (ab_len > 42.0) & (al > 0.12) & (al < 0.88) & (sd < 22.0)
-                is_aa[ys_lo:ys_hi, xs_lo:xs_hi] |= aa_local
+
+                if d in aa_d_list:
+                    aa_local = (ab_len > 42.0) & (al > 0.12) & (al < 0.88) & (sd < 22.0)
+                    is_aa[ys_lo:ys_hi, xs_lo:xs_hi] |= aa_local
+
+                valid = (m1 | m2) & inner_mask[ys_lo:ys_hi, xs_lo:xs_hi]
+                sd_v = np.where(valid, sd, 0.0)
+                sdy, sdx = int(np.sign(dy)), int(np.sign(dx))
+                sd_full = np.zeros((H, W), np.float32)
+                sd_full[ys_lo:ys_hi, xs_lo:xs_hi] = sd_v
+                sd_m = np.roll(np.roll(sd_full, sdy, axis=0), sdx, axis=1)
+                sd_p = np.roll(np.roll(sd_full, -sdy, axis=0), -sdx, axis=1)
+                sd_m2 = np.roll(np.roll(sd_full, 2 * sdy, axis=0), 2 * sdx, axis=1)
+                sd_p2 = np.roll(np.roll(sd_full, -2 * sdy, axis=0), -2 * sdx, axis=1)
+                loc_max = np.maximum.reduce([sd_full, sd_m, sd_p, sd_m2, sd_p2])
+                crest = (sd_full > ridge_rgb) & (sd_full >= 0.85 * loc_max)
+                best_crest |= crest
+
+        if is_ai:
+            for d in aa_d_list:
+                for dy, dx in ((0, d), (d, 0), (d, d), (d, -d)):
+                    ys_lo = abs(dy); ys_hi = H - abs(dy)
+                    xs_lo = abs(dx); xs_hi = W - abs(dx)
+                    if ys_hi <= ys_lo or xs_hi <= xs_lo:
+                        continue
+                    c = rgb[ys_lo:ys_hi, xs_lo:xs_hi]
+                    a = rgb[ys_lo - dy:ys_hi - dy, xs_lo - dx:xs_hi - dx]
+                    b = rgb[ys_lo + dy:ys_hi + dy, xs_lo + dx:xs_hi + dx]
+                    sd, al, ab_len = _seg_eval_rgb(c, a, b)
+                    aa_local = (ab_len > 42.0) & (al > 0.12) & (al < 0.88) & (sd < 22.0)
+                    is_aa[ys_lo:ys_hi, xs_lo:xs_hi] |= aa_local
 
     flat_core &= ~is_aa
     ridge = best_crest & ~is_aa & ~flat_core
@@ -603,7 +709,7 @@ def detect_flat_and_ridges(den, lab, mask, flat_grad=2.6, flat_span=10.0, ridge_
     opened = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, _el(5)) > 0
     thin_fg = mask & ~(cv2.dilate(opened.astype(np.uint8), _el(2)) > 0)
     if thin_fg.any():
-        d_tfg = ndi.distance_transform_edt(mask)
+        d_tfg = _edt(mask)
         loc_d = cv2.dilate(d_tfg.astype(np.float32), _el(2))
         thin_crest = thin_fg & (d_tfg >= 0.75 * loc_d) & (d_tfg >= 1.5)
         ridge |= (thin_crest & ~flat_core)
@@ -624,13 +730,18 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
     n_samp = min(len(pts), 45000)
     samp = pts[rng.choice(len(pts), n_samp, replace=False)].astype(np.float32)
 
-    cv2.setRNGSeed(42)
     k_init = min(28, max(2, len(pts) // 250))
-    _, klabels, centers = cv2.kmeans(
-        samp, k_init, None,
-        (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.2),
-        3, cv2.KMEANS_PP_CENTERS,
-    )
+    if _TC is not None:
+        klabels, centers = _TC.kmeans_lab_rs(
+            np.ascontiguousarray(samp, dtype=np.float32), int(k_init), 40, 3, 0.2, 42
+        )
+    else:
+        cv2.setRNGSeed(42)
+        _, klabels, centers = cv2.kmeans(
+            samp, k_init, None,
+            (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 40, 0.2),
+            3, cv2.KMEANS_PP_CENTERS,
+        )
     counts = np.bincount(klabels.ravel(), minlength=k_init).astype(np.float64)
     # Keep non-empty centers sorted largest-first
     order = np.argsort(-counts)
@@ -653,14 +764,24 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
             best = None
             n = len(C)
             for a in range(n):
-                la, aa, ba = C[a]
-                ca = float(np.hypot(aa, ba))
+                la, aa, ba = float(C[a][0]), float(C[a][1]), float(C[a][2])
+                ca = math.hypot(aa, ba)
                 da_ink = _is_dark_ink(C[a])
                 for b in range(a + 1, n):
-                    lb, ab, bb = C[b]
-                    cb = float(np.hypot(ab, bb))
+                    lb, ab, bb = float(C[b][0]), float(C[b][1]), float(C[b][2])
+                    cb = math.hypot(ab, bb)
                     db_ink = _is_dark_ink(C[b])
-                    de = float(delta_e94(C[a], C[b]))
+                    dL = la - lb
+                    da = aa - ab
+                    db = ba - bb
+                    dC = ca - cb
+                    dH2 = da * da + db * db - dC * dC
+                    if dH2 < 0.0:
+                        dH2 = 0.0
+                    Cm = math.sqrt(ca * cb)
+                    sC = 1.0 + 0.045 * Cm
+                    sH = 1.0 + 0.015 * Cm
+                    de = math.sqrt(dL * dL + (dC / sC) ** 2 + dH2 / (sH * sH))
                     is_dark = da_ink and db_ink
                     neutral_mismatch = ((ca < 9.0) != (cb < 9.0)) and (max(ca, cb) > 15.0)
                     if is_dark:
@@ -697,9 +818,13 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
     body_open = cv2.dilate(cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, _el(5)), _el(2)) > 0 if mask is not None else None
     ext_bg_near = cv2.dilate((~mask).astype(np.uint8), _el(3)) > 0 if mask is not None else None
     ys, xs = np.where(pure_seeds)
+    pts_seed_lab = np.ascontiguousarray(lab[ys, xs], dtype=np.float32) if _TC is not None else None
     has_dark_ink = any(_is_dark_ink(c) for c in C_arr)
     for _round in range(3):
-        dmin = delta_e94(lab[ys, xs][:, None, :], C_arr[None, :, :]).min(axis=1)
+        if _TC is not None:
+            dmin = _TC.min_delta_e94_rs(pts_seed_lab, np.ascontiguousarray(C_arr, dtype=np.float32))
+        else:
+            dmin = delta_e94(lab[ys, xs][:, None, :], C_arr[None, :, :]).min(axis=1)
         res = np.zeros(pure_seeds.shape, np.uint8)
         sel = dmin > comp_de
         if not sel.any():
@@ -906,92 +1031,106 @@ def unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.65, max_pair_dist=2
         return L
 
     # Clean tiny isolated seed specks (< 8 4x-px) so stray pixels don't act as fake local neighbors
-    clean_seed = seed_lbl.copy()
-    for l in range(K):
-        n_cc, cc, st, _ = cv2.connectedComponentsWithStats((clean_seed == l).astype(np.uint8), connectivity=8)
-        for j in range(1, n_cc):
-            if st[j, 4] < 8:
-                clean_seed[cc == j] = -1
-    # Guard: ensure every palette label still has >= 1 seed (else restore it)
-    for l in range(K):
-        if not (clean_seed == l).any():
-            clean_seed[seed_lbl == l] = l
+    if _TC is not None:
+        clean_seed = _TC.clean_seed_specks_rs(np.ascontiguousarray(seed_lbl, dtype=np.int32), int(K), 8)
+    else:
+        clean_seed = seed_lbl.copy()
+        for l in range(K):
+            n_cc, cc, st, _ = cv2.connectedComponentsWithStats((clean_seed == l).astype(np.uint8), connectivity=8)
+            lut = st[:, 4] < 8
+            lut[0] = False
+            if lut.any():
+                clean_seed[lut[cc]] = -1
+        # Guard: ensure every palette label still has >= 1 seed (else restore it)
+        for l in range(K):
+            if not (clean_seed == l).any():
+                clean_seed[seed_lbl == l] = l
 
-    # Per-label Euclidean distance transform from clean seeds
-    D = np.empty((K, H, W), np.float32)
-    for l in range(K):
-        m = clean_seed == l
-        if m.any():
-            D[l] = ndi.distance_transform_edt(~m).astype(np.float32)
-        else:
-            D[l] = 1e6
+    # Per-label Euclidean distance transform & 2/3-way AA unmixing (Rust native core)
+    if _TC is not None:
+        L = _TC.unmix_edges_rs(
+            np.ascontiguousarray(den, dtype=np.uint8),
+            np.ascontiguousarray(mask, dtype=np.uint8),
+            np.ascontiguousarray(clean_seed, dtype=np.int32),
+            np.ascontiguousarray(pal_bgr, dtype=np.float32),
+            float(max_pair_dist),
+        )
+    else:
+        D = np.empty((K, H, W), np.float32)
+        for l in range(K):
+            m = clean_seed == l
+            if m.any():
+                D[l] = _edt(~m).astype(np.float32)
+            else:
+                D[l] = 1e6
 
-    L = clean_seed.copy()
-    unk = mask & (clean_seed < 0)
-    ys, xs = np.where(unk)
-    if len(ys) > 0:
-        d_unk = D[:, ys, xs]  # (K, N)
-        k_top = min(3, K)
-        # Indices of up to 3 spatially nearest distinct seed labels per unknown pixel
-        part = np.argpartition(d_unk, k_top - 1, axis=0)[:k_top]  # (k_top, N)
-        # Sort those top k_top by actual distance
-        d_top = np.take_along_axis(d_unk, part, axis=0)
-        ord_top = np.argsort(d_top, axis=0)
-        top_lbl = np.take_along_axis(part, ord_top, axis=0)      # (k_top, N)
-        top_d = np.take_along_axis(d_top, ord_top, axis=0)       # (k_top, N)
+        L = clean_seed.copy()
+        unk = mask & (clean_seed < 0)
+        ys, xs = np.where(unk)
+        if len(ys) > 0:
+            d_unk = D[:, ys, xs]  # (K, N)
+            k_top = min(3, K)
+            part = np.argpartition(d_unk, k_top - 1, axis=0)[:k_top]  # (k_top, N)
+            d_top = np.take_along_axis(d_unk, part, axis=0)
+            ord_top = np.argsort(d_top, axis=0)
+            top_lbl = np.take_along_axis(part, ord_top, axis=0)      # (k_top, N)
+            top_d = np.take_along_axis(d_top, ord_top, axis=0)       # (k_top, N)
 
-        I_p = den[ys, xs].astype(np.float32)  # (N, 3) BGR
-        P = pal_bgr.astype(np.float32)        # (K, 3) BGR
-        PY = 0.114 * P[:, 0] + 0.587 * P[:, 1] + 0.299 * P[:, 2]
+            I_p = den[ys, xs].astype(np.float32)  # (N, 3) BGR
+            P = pal_bgr.astype(np.float32)        # (K, 3) BGR
+            PY = 0.114 * P[:, 0] + 0.587 * P[:, 1] + 0.299 * P[:, 2]
 
-        a = top_lbl[0]
-        b = top_lbl[1]
-        db = top_d[1]
+            a = top_lbl[0]
+            b = top_lbl[1]
+            db = top_d[1]
 
-        def _pair_eval(u_idx, w_idx):
-            Pu = P[u_idx]
-            Pw = P[w_idx]
-            v = Pu - Pw
-            vv = (v * v).sum(axis=1) + 1e-6
-            al = np.clip(((I_p - Pw) * v).sum(axis=1) / vv, 0.0, 1.0)
-            proj = Pw + al[:, None] * v
-            res2 = ((I_p - proj) ** 2).sum(axis=1)
-            # Perceptual gamma-aware midpoint for dark-ink <-> light-fill pairs:
-            # In sRGB, 50% physical/perceptual coverage of black on bright fill sits around alpha_dark ≈ 0.38..0.42
-            yu = PY[u_idx]; yw = PY[w_idx]
-            u_is_dark = (yu < 58.0) & (yw - yu > 55.0)
-            w_is_dark = (yw < 58.0) & (yu - yw > 55.0)
-            thr = np.where(u_is_dark, 0.52, np.where(w_is_dark, 0.48, 0.50))
-            pick = np.where(al >= thr, u_idx, w_idx)
-            return pick, res2
+            def _pair_eval(u_idx, w_idx):
+                Pu = P[u_idx]
+                Pw = P[w_idx]
+                v = Pu - Pw
+                vv = (v * v).sum(axis=1) + 1e-6
+                al = np.clip(((I_p - Pw) * v).sum(axis=1) / vv, 0.0, 1.0)
+                proj = Pw + al[:, None] * v
+                res2 = ((I_p - proj) ** 2).sum(axis=1)
+                yu = PY[u_idx]; yw = PY[w_idx]
+                u_is_dark = (yu < 58.0) & (yw - yu > 55.0)
+                w_is_dark = (yw < 58.0) & (yu - yw > 55.0)
+                thr = np.where(u_is_dark, 0.52, np.where(w_is_dark, 0.48, 0.50))
+                pick = np.where(al >= thr, u_idx, w_idx)
+                return pick, res2
 
-        pick_ab, res_ab = _pair_eval(a, b)
-        chosen = np.where(db <= max_pair_dist, pick_ab, a)
+            pick_ab, res_ab = _pair_eval(a, b)
+            chosen = np.where(db <= max_pair_dist, pick_ab, a)
 
-        # 3-way T-junction refinement: when a 3rd label c is nearly as close as b, test pairs (a,c) and (b,c)
-        if k_top == 3:
-            c = top_lbl[2]
-            dc = top_d[2]
-            tri = (dc <= max_pair_dist) & (dc <= db + 5.0)
-            if tri.any():
-                pick_ac, res_ac = _pair_eval(a, c)
-                pick_bc, res_bc = _pair_eval(b, c)
-                # Pick pair with minimum orthogonal projection error to I_p
-                best_res = res_ab.copy()
-                best_pick = pick_ab.copy()
-                m_ac = tri & (res_ac < best_res)
-                best_res = np.where(m_ac, res_ac, best_res)
-                best_pick = np.where(m_ac, pick_ac, best_pick)
-                m_bc = tri & (res_bc < best_res)
-                best_pick = np.where(m_bc, pick_bc, best_pick)
-                chosen = np.where(tri, best_pick, chosen)
+            if k_top == 3:
+                c = top_lbl[2]
+                dc = top_d[2]
+                tri = (dc <= max_pair_dist) & (dc <= db + 5.0)
+                if tri.any():
+                    pick_ac, res_ac = _pair_eval(a, c)
+                    pick_bc, res_bc = _pair_eval(b, c)
+                    best_res = res_ab.copy()
+                    best_pick = pick_ab.copy()
+                    m_ac = tri & (res_ac < best_res)
+                    best_res = np.where(m_ac, res_ac, best_res)
+                    best_pick = np.where(m_ac, pick_ac, best_pick)
+                    m_bc = tri & (res_bc < best_res)
+                    best_pick = np.where(m_bc, pick_bc, best_pick)
+                    chosen = np.where(tri, best_pick, chosen)
 
-        L[ys, xs] = chosen
+            L[ys, xs] = chosen
 
     # Ultra-gentle boundary polish (removes 4x pixel staircasing WITHOUT shrinking thin lines or needing dark_bias!)
-    if smooth_sigma > 0:
-        probs = np.stack([cv2.GaussianBlur(((L == l) & mask).astype(np.float32), (0, 0), smooth_sigma) for l in range(K)])
-        L = probs.argmax(axis=0).astype(np.int32)
+    if smooth_sigma > 0 and K > 0:
+        best_p = cv2.GaussianBlur(((L == 0) & mask).astype(np.float32), (0, 0), smooth_sigma)
+        best_l = np.zeros((H, W), dtype=np.int32)
+        for l in range(1, K):
+            p = cv2.GaussianBlur(((L == l) & mask).astype(np.float32), (0, 0), smooth_sigma)
+            better = p > best_p
+            if better.any():
+                best_p[better] = p[better]
+                best_l[better] = l
+        L = best_l
     L[~mask] = -1
     return L
 

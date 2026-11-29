@@ -10,6 +10,11 @@ from scipy.optimize import least_squares
 from . import bezier_fit as BF
 from . import _jit_kernels as JK
 
+try:
+    import tracecraft_core as _TC
+except ImportError:
+    _TC = None
+
 
 def _unit(v):
     n = float(np.hypot(v[0], v[1]))
@@ -719,6 +724,10 @@ def coalesce_smooth_segs(segs, S=4.0, err=0.95, line_tol=0.16, arc_tol=0.20):
     while checking error strictly against the original pre-coalesced reference geometry."""
     if len(segs) < 2:
         return segs
+    if _TC is not None:
+        arr = np.ascontiguousarray(np.asarray(segs, dtype=np.float64))
+        res = _TC.coalesce_smooth_segs_rs(arr, float(S), float(err), float(line_tol), float(arc_tol))
+        return [res[i] for i in range(len(res))]
     out = [c.copy() for c in segs]
     ts = np.linspace(0.0, 1.0, 9)[:, None]
     mt = 1.0 - ts

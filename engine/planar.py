@@ -7,46 +7,65 @@ Label map (HxW ints, -1 = transparent) -> regions that tile the plane without ov
   4. hairline strokes (mean colour of the two neighbours, non-scaling) are drawn first to hide anti-alias seams
   5. cubic segments that are straight or circular are written as L / A
 """
+import math
 import numpy as np, cv2
 from collections import defaultdict
 from scipy import ndimage as ndi
 from . import bezier_fit as BF
 from . import curve_solver as CS
 
+try:
+    import tracecraft_core as _TC
+except ImportError:
+    _TC = None
+
+
+def _edt(mask, return_indices=False):
+    if _TC is not None:
+        m_u8 = np.ascontiguousarray(mask != 0, dtype=np.uint8)
+        if return_indices:
+            d, iy, ix = _TC.edt_2d_with_indices(m_u8)
+            return d, (iy, ix)
+        return _TC.edt_2d(m_u8)
+    from scipy.ndimage import distance_transform_edt as _scipy_edt
+    return _scipy_edt(mask, return_indices=return_indices)
+
 
 def clean_labels(L, min_area=14):
     """Tiny connected components (single pixels, specks) are absorbed without tearing thin foreground filaments.
     Foreground patches `< min_area` only merge into valid foreground neighbours (never `-1` background)."""
+    if _TC is not None:
+        return _TC.clean_labels_rs(np.ascontiguousarray(L, dtype=np.int32), int(min_area))
     L = L.copy()
     fg = L >= 0
     if not fg.any():
         return L
     n_fg, cc_fg, st_fg, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=8)
-    for i in range(1, n_fg):
-        if st_fg[i, 4] < min_area:
-            L[cc_fg == i] = -1
+    lut_fg = st_fg[:, 4] < min_area
+    lut_fg[0] = False
+    L[lut_fg[cc_fg]] = -1
 
     small_fg = np.zeros(L.shape, bool)
     small_bg = np.zeros(L.shape, bool)
     for l in np.unique(L):
         n, cc, st, _ = cv2.connectedComponentsWithStats((L == l).astype(np.uint8), connectivity=4)
-        for i in range(1, n):
-            if st[i, 4] < min_area:
-                if l < 0:
-                    small_bg |= (cc == i)
-                else:
-                    small_fg |= (cc == i)
+        lut = st[:, 4] < min_area
+        lut[0] = False
+        if l < 0:
+            small_bg |= lut[cc]
+        else:
+            small_fg |= lut[cc]
 
     if small_bg.any() and not small_bg.all():
         valid_bg = (L >= 0) & ~small_fg
         if not valid_bg.any():
             valid_bg = ~small_bg
-        _, (iy, ix) = ndi.distance_transform_edt(~valid_bg, return_indices=True)
+        _, (iy, ix) = _edt(~valid_bg, return_indices=True)
         L = np.where(small_bg, L[iy, ix], L)
 
     valid_fg = (L >= 0) & ~small_fg
     if small_fg.any() and valid_fg.any():
-        _, (iy, ix) = ndi.distance_transform_edt(~valid_fg, return_indices=True)
+        _, (iy, ix) = _edt(~valid_fg, return_indices=True)
         L = np.where(small_fg, L[iy, ix], L)
     return L
 
@@ -58,8 +77,14 @@ def relabel_components(L):
         if l < 0:
             continue
         n, cc = cv2.connectedComponents((L == l).astype(np.uint8), connectivity=4)
-        for i in range(1, n):
-            out[cc == i] = nid; parent[nid] = int(l); nid += 1
+        if n <= 1:
+            continue
+        m = cc > 0
+        out[m] = cc[m] + (nid - 1)
+        li = int(l)
+        for i in range(n - 1):
+            parent[nid + i] = li
+        nid += (n - 1)
     return out, parent
 
 
@@ -394,7 +419,7 @@ def unify_thin_appendages(L, cols, S=4):
         bx1, by1 = min(W, x0 + bw + 4), min(H, y0 + bh + 4)
 
         sub_c = np.pad(cc_t[by0:by1, bx0:bx1] == j, 1, mode='constant', constant_values=False)
-        max_dt = float(ndi.distance_transform_edt(sub_c).max())
+        max_dt = float(_edt(sub_c).max())
         if max_dt > max_rad or (a4 / max(max_dt * max_dt, 1.0)) < 6.5:
             continue
 
@@ -512,7 +537,6 @@ def merge_similar(L, cols, tol):
     L2 = np.where(L >= 0, root[np.clip(L, 0, None)], -1)
     uniq = sorted(set(root[i] for i in ids))
     remap = {u: k for k, u in enumerate(uniq)}
-    L3 = np.where(L2 >= 0, np.vectorize(lambda v: remap.get(v, -1))(L2) if False else 0, -1)
     lut = np.full(N, -1, np.int64)
     for u in uniq: lut[u] = remap[u]
     L3 = np.where(L2 >= 0, lut[np.clip(L2, 0, None)], -1).astype(np.int32)
@@ -604,7 +628,7 @@ def simplify_regions(L, cols, lam, S=4, a_small=0.0, max_dc=75.0, min_protect_ar
     if deleted:
         gone = np.isin(L, list(deleted))
         if gone.any() and (~gone & (L >= 0)).any():
-            _, (iy, ix) = ndi.distance_transform_edt(gone, return_indices=True)
+            _, (iy, ix) = _edt(gone, return_indices=True)
             L2 = np.where(gone, L2[iy, ix], L2)
     return L2, {remap[u]: col[u] for u in uniq}
 
@@ -693,6 +717,8 @@ def self_critic_repair(L, cols, raw_crop_bgr, pad=8, S=4):
 
 
 def extract_chains(L):
+    if _TC is not None:
+        return _TC.extract_chains_rs(np.ascontiguousarray(L, dtype=np.int32))
     H, W = L.shape
     P = np.full((H + 2, W + 2), -1, np.int32); P[1:-1, 1:-1] = L
     Hp, Wp = P.shape; V = Wp + 1
@@ -864,6 +890,17 @@ def smooth_parallel_ribbon_chains(chains, L, S=4.0, max_shift=0.24):
     """
     if not chains or L is None:
         return chains
+    if _TC is not None:
+        pts_in = [np.ascontiguousarray(c['pts'], dtype=np.float64) for c in chains]
+        lefts = [int(c['left']) for c in chains]
+        rights = [int(c['right']) for c in chains]
+        closed_f = [bool(c['closed']) for c in chains]
+        updated = _TC.smooth_parallel_ribbon_rs(
+            pts_in, lefts, rights, closed_f, np.ascontiguousarray(L, dtype=np.int32), float(S), float(max_shift)
+        )
+        for c, pts_u in zip(chains, updated):
+            c['pts'] = pts_u
+        return chains
     from scipy.spatial import cKDTree
 
     pos_L = L[L >= 0]
@@ -962,7 +999,6 @@ def smooth_parallel_ribbon_chains(chains, L, S=4.0, max_shift=0.24):
             segs_len = np.hypot(*np.diff(Q, axis=0).T)
             step_est = float(np.median(segs_len)) if segs_len.size else 1.0
             step_est = max(0.5, step_est)
-            target_k = max(15, int(round(16.0 * S / step_est))) | 1
 
             hm = has_match[s0:s1]
             wr = w_est[s0:s1]
@@ -1001,20 +1037,6 @@ def smooth_parallel_ribbon_chains(chains, L, S=4.0, max_shift=0.24):
                     c['pts'] = Q_new
 
     return chains
-
-
-def _bilerp_grid(field2d, gx, gy):
-    """Bilinear sample of a 2D image array at grid-corner coordinates `(gx, gy)` where pixel `[r, c]`
-    has its center at `(c + 0.5, r + 0.5)`."""
-    H, W = field2d.shape
-    fx = np.clip(gx - 0.5, 0.0, W - 1.0001)
-    fy = np.clip(gy - 0.5, 0.0, H - 1.0001)
-    x0 = fx.astype(np.int32)
-    y0 = fy.astype(np.int32)
-    tx = fx - x0
-    ty = fy - y0
-    return ((1.0 - ty) * ((1.0 - tx) * field2d[y0, x0] + tx * field2d[y0, x0 + 1]) +
-            ty * ((1.0 - tx) * field2d[y0 + 1, x0] + tx * field2d[y0 + 1, x0 + 1]))
 
 
 def subpixel_refine_chains(chains, pal_rgb=None, den=None, max_shift=0.50, phi_sigma=0.0):
@@ -1057,7 +1079,9 @@ def _resample_open(P, step):
     return np.stack([np.interp(s, cum, P[:, 0]), np.interp(s, cum, P[:, 1])], 1), tot
 
 
-def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=58.0, win=3, max_dev=None, S=4, fair=False, mdl_solver=False):
+def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=58.0, win=3, max_dev=None, S=4, fair=False, mdl_solver=False, line_tol=None, arc_tol=None):
+    lt_eff = LINE_TOL if line_tol is None else line_tol
+    at_eff = ARC_TOL if arc_tol is None else arc_tol
     P = np.asarray(pts, float)
     R, tot = _resample_open(P, step)
     if len(R) < 4 or tot < 6:
@@ -1097,7 +1121,7 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=58.0, win=3, max_dev
         if chL > 1e-6:
             nn = np.array([-ch[1], ch[0]]) / chL
             # Snap straight walls, diagonal stripes, and geometric edges cleanly to exact straight lines
-            lt = (0.28 if chL >= 6.0 * S else max(LINE_TOL, 0.16)) * S
+            lt = (0.28 if chL >= 6.0 * S else max(lt_eff, 0.16)) * S
             if np.abs((Q - Q[0]) @ nn).max() < lt:
                 segs.append(np.array([Q[0], Q[0] + ch / 3, Q[0] + 2 * ch / 3, Q[-1]])); continue
         m_q = len(Q)
@@ -1114,15 +1138,17 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=58.0, win=3, max_dev
         if mdl_solver and len(Q) >= 8:
             fw = (0.24 if fair else 0.14) if m_q >= 14 else 0.08
             mns = (0.48 if fair else 0.36) if m_q >= 14 else 0.26
-            segs += CS.solve_smooth_span(Q, ta, tb, err=err_q, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.16), arc_tol=max(ARC_TOL, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+            segs += CS.solve_smooth_span(Q, ta, tb, err=err_q, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.16), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
         else:
             segs += BF.fit_hybrid(Q, ta, tb, err_q, S=S) if len(Q) >= 16 else BF.fit_cubic(Q, ta, tb, err_q)
     if mdl_solver and len(segs) >= 3:
-        segs = CS.snap_hv_open_segs(segs, S=S, angle_deg=1.3, min_len=4.0, line_tol=max(LINE_TOL, 0.14))
+        segs = CS.snap_hv_open_segs(segs, S=S, angle_deg=1.3, min_len=4.0, line_tol=max(lt_eff, 0.14))
     return segs
 
 
-def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False):
+def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, line_tol=None, arc_tol=None):
+    lt_eff = LINE_TOL if line_tol is None else line_tol
+    at_eff = ARC_TOL if arc_tol is None else arc_tol
     per = float(np.hypot(*np.diff(np.asarray(pts, float), axis=0).T).sum())
     # Small closed loops (eye highlights, blushes, teardrops): finer resampling (step=1.0) & high corner_deg=65
     # so ovals NEVER get chopped into pointy lemons and tiny dots NEVER become pentagons!
@@ -1146,7 +1172,7 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False):
             for i in cand:
                 lo = [(i + k) % n for k in range(-3, 4)]
                 if ang[i] >= ang[lo].max():
-                    if not corners or (i - corners[-1]) % n > 3:
+                    if not corners or ((i - corners[-1]) % n > 3 and (corners[0] - i) % n > 3):
                         corners.append(int(i))
             out = []
             if len(corners) == 0:
@@ -1163,7 +1189,7 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False):
                 t = BF._unit(Pr[2 % len(Pr)] - Pr[-2])
                 fw = (0.24 if fair else 0.14) if use_f else 0.06
                 mns = (0.48 if fair else 0.36) if use_f else 0.26
-                out = CS.solve_smooth_span(Q, t, -t, err=err_c, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.16), arc_tol=max(ARC_TOL, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+                out = CS.solve_smooth_span(Q, t, -t, err=err_c, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.16), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
             else:
                 for a, b in zip(corners, corners[1:] + [corners[0]]):
                     idx = [(a + k) % n for k in range(((b - a) % n or n) + 1)]
@@ -1183,7 +1209,7 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False):
                     if len(Q) >= 8:
                         fw = (0.24 if fair else 0.14) if use_f else 0.06
                         mns = (0.48 if fair else 0.36) if use_f else 0.26
-                        out += CS.solve_smooth_span(Q, ta, tb, err=err_c, S=S, allow_arcs=True, line_tol=max(LINE_TOL, 0.16), arc_tol=max(ARC_TOL, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+                        out += CS.solve_smooth_span(Q, ta, tb, err=err_c, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.16), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
                     else:
                         out += BF.fit_cubic(Q, ta, tb, err_c)
             if out:
@@ -1418,66 +1444,108 @@ ARC_TOL = 0.18
 QUAD_TOL = 0.22
 
 
+_ARC_BASIS = tuple(
+    ((1.0 - t) ** 3, 3.0 * (1.0 - t) ** 2 * t, 3.0 * (1.0 - t) * t ** 2, t ** 3)
+    for t in (0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875)
+)
+
+
 def seg_rel(c, S, ox, oy, cur, line_tol=None, arc_tol=None, quad_tol=None):
     """cubic -> relative 'l' (straight), 'a' (circular), 'q' (quadratic) or 'c'. Coordinates are rounded to 1/100 px FIRST
     and deltas are taken between rounded absolutes, so forward/reverse traversals of a shared boundary stay bit-identical."""
-    line_tol = LINE_TOL if line_tol is None else line_tol; arc_tol = ARC_TOL if arc_tol is None else arc_tol
+    line_tol = LINE_TOL if line_tol is None else line_tol
+    arc_tol = ARC_TOL if arc_tol is None else arc_tol
     quad_tol = QUAD_TOL if quad_tol is None else quad_tol
-    p0, p1, p2, p3 = c
-    ci = lambda p: (int(round((p[0] / S + ox) * 100)), int(round((p[1] / S + oy) * 100)))
-    e = ci(p3)
-    d = (e[0] - cur[0], e[1] - cur[1])
-    ch = p3 - p0; L = np.hypot(*ch)
-    if L < 1e-6 or (d[0] == 0 and d[1] == 0 and L < 1e-3):
-        return ('l' + _join([fnum(d[0]), fnum(d[1])]) if d != (0, 0) else ''), e
-    n = np.array([-ch[1], ch[0]]) / L
-    dev = max(abs((p1 - p0) @ n), abs((p2 - p0) @ n))
-    if dev < line_tol * S:
-        return 'l' + _join([fnum(d[0]), fnum(d[1])]), e
-    t = np.linspace(0, 1, 9)[1:-1][:, None]
-    pts = (1 - t) ** 3 * p0 + 3 * (1 - t) ** 2 * t * p1 + 3 * (1 - t) * t ** 2 * p2 + t ** 3 * p3
-    m = pts[3]
-    a = np.array([[p3[0] - p0[0], p3[1] - p0[1]], [m[0] - p0[0], m[1] - p0[1]]]) * 2
-    rhs = np.array([p3 @ p3 - p0 @ p0, m @ m - p0 @ p0])
-    try:
-        cen = np.linalg.solve(a, rhs)
-        r = np.hypot(*(p0 - cen))
-        if 0.5 * S < r < 400 * S and np.abs(np.hypot(*(pts - cen).T) - r).max() < arc_tol * S:
-            # Verify endpoint tangents match the circular arc within ~2.5 deg so arcs NEVER break G1 smoothness!
-            t0_c = p1 - p0; t1_c = p3 - p2
-            n0 = np.hypot(*t0_c); n1 = np.hypot(*t1_c)
-            if n0 > 1e-6 and n1 > 1e-6:
-                r0 = (p0 - cen) / r; r1 = (p3 - cen) / r
-                if abs((t0_c / n0) @ r0) < 0.045 and abs((t1_c / n1) @ r1) < 0.045:
-                    a0 = np.arctan2(*(p0 - cen)[::-1]); a1 = np.arctan2(*(p3 - cen)[::-1]); am = np.arctan2(*(m - cen)[::-1])
-                    d_m = (am - a0) % (2 * np.pi); d_1 = (a1 - a0) % (2 * np.pi)
-                    if d_m < d_1: sweep, span = 1, d_1
-                    else: sweep, span = 0, 2 * np.pi - d_1
-                    large = 1 if span > np.pi else 0
-                    rr = int(round(r / S * 100))
-                    return 'a' + _join([fnum(rr), fnum(rr), '0', str(large), str(sweep), fnum(d[0]), fnum(d[1])]), e
-    except np.linalg.LinAlgError:
-        pass
+    p0x, p0y = float(c[0][0]), float(c[0][1])
+    p1x, p1y = float(c[1][0]), float(c[1][1])
+    p2x, p2y = float(c[2][0]), float(c[2][1])
+    p3x, p3y = float(c[3][0]), float(c[3][1])
+    inv_s = 1.0 / S
+    e0 = int(round((p3x * inv_s + ox) * 100.0))
+    e1 = int(round((p3y * inv_s + oy) * 100.0))
+    e = (e0, e1)
+    d0 = e0 - cur[0]
+    d1 = e1 - cur[1]
+    chx = p3x - p0x
+    chy = p3y - p0y
+    L = math.hypot(chx, chy)
+    if L < 1e-6 or (d0 == 0 and d1 == 0 and L < 1e-3):
+        return ('l' + _join([fnum(d0), fnum(d1)]) if (d0 != 0 or d1 != 0) else ''), e
+    nx = -chy / L
+    ny = chx / L
+    dev1 = abs((p1x - p0x) * nx + (p1y - p0y) * ny)
+    dev2 = abs((p2x - p0x) * nx + (p2y - p0y) * ny)
+    if (dev1 if dev1 > dev2 else dev2) < line_tol * S:
+        return 'l' + _join([fnum(d0), fnum(d1)]), e
+    pts = [
+        (b0 * p0x + b1 * p1x + b2 * p2x + b3 * p3x, b0 * p0y + b1 * p1y + b2 * p2y + b3 * p3y)
+        for b0, b1, b2, b3 in _ARC_BASIS
+    ]
+    mx, my = pts[3]
+    a00 = 2.0 * chx
+    a01 = 2.0 * chy
+    a10 = 2.0 * (mx - p0x)
+    a11 = 2.0 * (my - p0y)
+    det = a00 * a11 - a01 * a10
+    if abs(det) > 1e-12:
+        p0_2 = p0x * p0x + p0y * p0y
+        r0 = (p3x * p3x + p3y * p3y) - p0_2
+        r1 = (mx * mx + my * my) - p0_2
+        cx = (r0 * a11 - a01 * r1) / det
+        cy = (a00 * r1 - r0 * a10) / det
+        r = math.hypot(p0x - cx, p0y - cy)
+        if 0.5 * S < r < 400.0 * S:
+            arc_err = max(abs(math.hypot(px - cx, py - cy) - r) for px, py in pts)
+            if arc_err < arc_tol * S:
+                # Verify endpoint tangents match the circular arc within ~2.5 deg so arcs NEVER break G1 smoothness!
+                t0x = p1x - p0x; t0y = p1y - p0y
+                t1x = p3x - p2x; t1y = p3y - p2y
+                n0 = math.hypot(t0x, t0y)
+                n1 = math.hypot(t1x, t1y)
+                if n0 > 1e-6 and n1 > 1e-6:
+                    r0x = (p0x - cx) / r; r0y = (p0y - cy) / r
+                    r1x = (p3x - cx) / r; r1y = (p3y - cy) / r
+                    if abs((t0x * r0x + t0y * r0y) / n0) < 0.045 and abs((t1x * r1x + t1y * r1y) / n1) < 0.045:
+                        two_pi = 2.0 * math.pi
+                        a0 = math.atan2(p0y - cy, p0x - cx)
+                        a1 = math.atan2(p3y - cy, p3x - cx)
+                        am = math.atan2(my - cy, mx - cx)
+                        d_m = (am - a0) % two_pi
+                        d_1 = (a1 - a0) % two_pi
+                        if d_m < d_1:
+                            sweep, span = 1, d_1
+                        else:
+                            sweep, span = 0, two_pi - d_1
+                        large = 1 if span > math.pi else 0
+                        rr = int(round(r * inv_s * 100.0))
+                        return 'a' + _join([fnum(rr), fnum(rr), '0', str(large), str(sweep), fnum(d0), fnum(d1)]), e
     # Quadratic Bezier check (symmetric under reversal p0<->p3, p1<->p2 -> bit-identical shared boundaries).
     # STRICT G1 guard: only emit 'q' if BOTH endpoint tangents stay within ~3 deg (dot > 0.9985),
     # preventing 10-18 deg faceted polygon kinks on smooth curved silhouettes (like Gummy Bear's ears)!
     if quad_tol > 0:
-        d3 = np.hypot(*(p3 - 3.0 * p2 + 3.0 * p1 - p0))
+        d3 = math.hypot(p3x - 3.0 * p2x + 3.0 * p1x - p0x, p3y - 3.0 * p2y + 3.0 * p1y - p0y)
         if d3 / 20.7846097 < quad_tol * S:
-            q1 = 0.75 * (p1 + p2) - 0.25 * (p0 + p3)
-            t0_c = p1 - p0; t1_c = p3 - p2
-            t0_q = q1 - p0; t1_q = p3 - q1
-            n0c, n1c = np.hypot(*t0_c), np.hypot(*t1_c)
-            n0q, n1q = np.hypot(*t0_q), np.hypot(*t1_q)
+            q1x = 0.75 * (p1x + p2x) - 0.25 * (p0x + p3x)
+            q1y = 0.75 * (p1y + p2y) - 0.25 * (p0y + p3y)
+            t0x = p1x - p0x; t0y = p1y - p0y
+            t1x = p3x - p2x; t1y = p3y - p2y
+            tq0x = q1x - p0x; tq0y = q1y - p0y
+            tq1x = p3x - q1x; tq1y = p3y - q1y
+            n0c = math.hypot(t0x, t0y); n1c = math.hypot(t1x, t1y)
+            n0q = math.hypot(tq0x, tq0y); n1q = math.hypot(tq1x, tq1y)
             if n0c > 1e-6 and n1c > 1e-6 and n0q > 1e-6 and n1q > 1e-6:
-                if ((t0_c / n0c) @ (t0_q / n0q)) > 0.9985 and ((t1_c / n1c) @ (t1_q / n1q)) > 0.9985:
-                    qi = ci(q1)
-                    return 'q' + _join([fnum(qi[0] - cur[0]), fnum(qi[1] - cur[1]), fnum(d[0]), fnum(d[1])]), e
-    q1 = ci(p1); q2 = ci(p2)
-    return 'c' + _join([fnum(q1[0] - cur[0]), fnum(q1[1] - cur[1]), fnum(q2[0] - cur[0]), fnum(q2[1] - cur[1]), fnum(d[0]), fnum(d[1])]), e
+                if ((t0x * tq0x + t0y * tq0y) / (n0c * n0q)) > 0.9985 and ((t1x * tq1x + t1y * tq1y) / (n1c * n1q)) > 0.9985:
+                    qix = int(round((q1x * inv_s + ox) * 100.0))
+                    qiy = int(round((q1y * inv_s + oy) * 100.0))
+                    return 'q' + _join([fnum(qix - cur[0]), fnum(qiy - cur[1]), fnum(d0), fnum(d1)]), e
+    q10 = int(round((p1x * inv_s + ox) * 100.0))
+    q11 = int(round((p1y * inv_s + oy) * 100.0))
+    q20 = int(round((p2x * inv_s + ox) * 100.0))
+    q21 = int(round((p2y * inv_s + oy) * 100.0))
+    return 'c' + _join([fnum(q10 - cur[0]), fnum(q11 - cur[1]), fnum(q20 - cur[0]), fnum(q21 - cur[1]), fnum(d0), fnum(d1)]), e
 
 
-def chain_d(segs, S, ox, oy, move=True, cur=None):
+def chain_d(segs, S, ox, oy, move=True, cur=None, line_tol=None, arc_tol=None, quad_tol=None):
     """returns (path string, last absolute point in centi-units)."""
     ci = lambda p: (int(round((p[0] / S + ox) * 100)), int(round((p[1] / S + oy) * 100)))
     start = ci(segs[0][0])
@@ -1485,7 +1553,7 @@ def chain_d(segs, S, ox, oy, move=True, cur=None):
     if move:
         out.append('M' + _join([fnum(start[0]), fnum(start[1])])); cur = start
     for c in segs:
-        t, cur = seg_rel(c, S, ox, oy, cur)
+        t, cur = seg_rel(c, S, ox, oy, cur, line_tol=line_tol, arc_tol=arc_tol, quad_tol=quad_tol)
         out.append(t)
     return ''.join(out), cur
 
@@ -1494,7 +1562,11 @@ def _rev(segs):
     return [c[::-1].copy() for c in segs[::-1]]
 
 
-def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=14, seams=True, den=None, snap_tol=0.0, thin_mean=False, return_regions=False, merge_tol=0.0, simplify=0.0, max_dev=None, max_dc=75.0, prim_tol=0.0, halo_clean=False, seam_tokens=False, clip_id=None, subpixel=True, mdl_solver=False, raw_crop=None, pad=8, critic_stats_out=None):
+def _rgb_hex(rgb):
+    return '#%02x%02x%02x' % tuple(int(round(min(255.0, max(0.0, float(v))))) for v in rgb)
+
+
+def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=14, seams=True, den=None, snap_tol=0.0, thin_mean=False, return_regions=False, merge_tol=0.0, simplify=0.0, max_dev=None, max_dc=75.0, prim_tol=0.0, halo_clean=False, seam_tokens=False, clip_id=None, subpixel=True, mdl_solver=False, raw_crop=None, pad=8, critic_stats_out=None, line_tol=None, arc_tol=None, quad_tol=None):
     L = clean_labels(L, min_area)
     if den is not None:
         L, parent = relabel_components(L)
@@ -1503,7 +1575,8 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
             L, cols = absorb_halos(L, cols, den, S=S)
             L = clean_labels(L, min_area)
             L, cols = unify_thin_appendages(L, cols, S=S)
-            cols = {k: v for k, v in cols.items() if (L == k).any()}
+            present = set(np.unique(L[L >= 0]).tolist())
+            cols = {k: v for k, v in cols.items() if k in present}
             uniq = sorted(cols); remap = {u: i for i, u in enumerate(uniq)}
             lut = np.full(max(uniq) + 1 if uniq else 1, -1, np.int32)
             for u, i in remap.items(): lut[u] = i
@@ -1566,9 +1639,9 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
             is_ext = (c['left'] < 0 or c['right'] < 0)
             if c['closed']:
                 pts_l = CS.snap_bilateral_symmetry(c['pts'], S=S) if (ep_count[c['v'][0]] == 2) else c['pts']
-                fits.append(fit_loop(pts_l, err, smooth, max_dev=max_dev, fair=is_ext, S=S, mdl_solver=mdl_solver))
+                fits.append(fit_loop(pts_l, err, smooth, max_dev=max_dev, fair=is_ext, S=S, mdl_solver=mdl_solver, line_tol=line_tol, arc_tol=arc_tol))
             else:
-                fits.append(fit_chain(c['pts'], err, smooth, max_dev=max_dev, S=S, fair=is_ext, mdl_solver=mdl_solver))
+                fits.append(fit_chain(c['pts'], err, smooth, max_dev=max_dev, S=S, fair=is_ext, mdl_solver=mdl_solver, line_tol=line_tol, arc_tol=arc_tol))
 
     def _walk_loops(pool):
         loops = []
@@ -1591,15 +1664,17 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
             parts = []; cur = None
             for (ci, rev) in loop:
                 segs = _rev(fits[ci]) if rev else fits[ci]
-                txt, cur = chain_d(segs, S, ox, oy, move=(len(parts) == 0), cur=cur)
+                txt, cur = chain_d(segs, S, ox, oy, move=(len(parts) == 0), cur=cur, line_tol=line_tol, arc_tol=arc_tol, quad_tol=quad_tol)
                 parts.append(txt)
             d.append(''.join(parts) + 'z')
         return ''.join(d)
 
-    fills = []; areas = {l: int((L == l).sum()) for l in starts}
+    pos_l = L[L >= 0]
+    counts = np.bincount(pos_l) if pos_l.size else np.zeros(0, dtype=np.int64)
+    fills = []; areas = {l: (int(counts[l]) if l < len(counts) else 0) for l in starts}
     for l in sorted(starts, key=lambda k: -areas[k]):
         loops = _walk_loops(starts[l])
-        hexc = '#%02x%02x%02x' % tuple(int(v) for v in pal_rgb[l])
+        hexc = _rgb_hex(pal_rgb[l])
         if len(loops) == 1 and len(loops[0]) == 1 and loops[0][0][0] in prims:
             fills.append(prim_element(prims[loops[0][0][0]], hexc, S, ox, oy))
             continue
@@ -1610,14 +1685,14 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
     if seams:
         for ci, c in enumerate(chains):
             if c['left'] >= 0 and c['right'] >= 0:
-                d_s = prim_loop_d(prims[ci], S, ox, oy, rev=False) if ci in prims else chain_d(fits[ci], S, ox, oy)[0]
+                d_s = prim_loop_d(prims[ci], S, ox, oy, rev=False) if ci in prims else chain_d(fits[ci], S, ox, oy, line_tol=line_tol, arc_tol=arc_tol, quad_tol=quad_tol)[0]
                 if seam_tokens:
-                    hl = '#%02x%02x%02x' % tuple(int(v) for v in pal_rgb[c['left']])
-                    hr = '#%02x%02x%02x' % tuple(int(v) for v in pal_rgb[c['right']])
+                    hl = _rgb_hex(pal_rgb[c['left']])
+                    hr = _rgb_hex(pal_rgb[c['right']])
                     strokes.append(f'<path stroke="SEAM:{hl}:{hr}" vector-effect="non-scaling-stroke" d="{d_s}"/>')
                 else:
                     m = (np.asarray(pal_rgb[c['left']], float) + np.asarray(pal_rgb[c['right']], float)) / 2
-                    strokes.append(f'<path stroke="#%02x%02x%02x" vector-effect="non-scaling-stroke" d="{d_s}"/>' % tuple(int(round(v)) for v in m))
+                    strokes.append(f'<path stroke="{_rgb_hex(m)}" vector-effect="non-scaling-stroke" d="{d_s}"/>')
     g = ''
     if strokes:
         clip_attr = ''
@@ -1629,5 +1704,5 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
         g += f'<g{clip_attr} stroke-width="1.50" fill="none" stroke-linecap="round">' + ''.join(strokes) + '</g>'
     out = g + ''.join(fills)
     if return_regions:
-        return out, len(chains), [('#%02x%02x%02x' % tuple(int(v) for v in pal_rgb[l]), areas[l]) for l in sorted(starts, key=lambda k: -areas[k])]
+        return out, len(chains), [(_rgb_hex(pal_rgb[l]), areas[l]) for l in sorted(starts, key=lambda k: -areas[k])]
     return out, len(chains)

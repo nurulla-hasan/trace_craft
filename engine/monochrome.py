@@ -8,7 +8,8 @@ continuous sub-pixel coverage using:
   3. Global MDL Dynamic Programming (L / A / C) + G2 Curvature-Energy Polishing + H/V Axis Snapping
   4. Pure single-ink evenodd compound SVG paths (zero fake white fills, zero AI hallucinations)
 """
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import os, sys, threading
 import numpy as np
 import cv2
@@ -22,6 +23,11 @@ from . import planar
 def _fit_loop_worker(args):
     P, err, prim_tol, polish_g2 = args
     return fit_subpixel_loop(P, err=err, prim_tol=prim_tol, polish_g2=polish_g2)
+
+
+def _fit_loop_indexed_worker(args):
+    idx, P, err, prim_tol, polish_g2 = args
+    return idx, fit_subpixel_loop(P, err=err, prim_tol=prim_tol, polish_g2=polish_g2)
 
 
 def detect_monochrome(img_bgr, chroma_tol=6.0, single_ink_de=12.0):
@@ -364,20 +370,36 @@ def vectorize_monochrome(img_bgr, ink_bgr=None, ink_hex=None, iso=0.50, err=0.24
         and not os.environ.get('RUN_MAIN')
     )
     eff_workers = workers if workers > 0 else (min(8, max(1, (os.cpu_count() or 2) - 1)) if len(loops) >= 40 else 1)
-    if eff_workers > 1 and JK.HAS_NUMBA:
-        # Warm up Numba JIT kernels once on main thread before parallel nogil execution
-        first_res = fit_subpixel_loop(loops[0], err=err, prim_tol=prim_tol, polish_g2=polish_g2)
-        tasks = [(P, err, prim_tol, polish_g2) for P in loops[1:]]
-        with ThreadPoolExecutor(max_workers=eff_workers) as ex:
-            results = [first_res] + list(ex.map(_fit_loop_worker, tasks))
-    elif eff_workers > 1 and can_mp:
-        tasks = [(P, err, prim_tol, polish_g2) for P in loops]
-        with ProcessPoolExecutor(max_workers=eff_workers) as ex:
-            results = list(ex.map(_fit_loop_worker, tasks, chunksize=8))
-    elif eff_workers > 1:
-        tasks = [(P, err, prim_tol, polish_g2) for P in loops]
-        with ThreadPoolExecutor(max_workers=eff_workers) as ex:
-            results = list(ex.map(_fit_loop_worker, tasks))
+    if eff_workers > 1 and len(loops) > 1:
+        results = None
+        if can_mp:
+            try:
+                indexed_tasks = sorted(
+                    ((idx, P, err, prim_tol, polish_g2) for idx, P in enumerate(loops)),
+                    key=lambda t: -len(t[1]),
+                )
+                ex = JK.get_process_pool(eff_workers)
+                indexed_res = list(ex.map(_fit_loop_indexed_worker, indexed_tasks, chunksize=8))
+                results = [r for _, r in sorted(indexed_res, key=lambda x: x[0])]
+            except BrokenProcessPool:
+                JK.evict_process_pool(eff_workers)
+                results = None
+        if results is None:
+            old_cv_threads = cv2.getNumThreads()
+            cv2.setNumThreads(1)
+            try:
+                if (not JK.HAS_RUST) and JK.HAS_NUMBA:
+                    # Warm up Numba JIT kernels once on main thread before parallel nogil execution
+                    first_res = fit_subpixel_loop(loops[0], err=err, prim_tol=prim_tol, polish_g2=polish_g2)
+                    tasks = [(P, err, prim_tol, polish_g2) for P in loops[1:]]
+                    with ThreadPoolExecutor(max_workers=eff_workers) as ex:
+                        results = [first_res] + list(ex.map(_fit_loop_worker, tasks))
+                else:
+                    tasks = [(P, err, prim_tol, polish_g2) for P in loops]
+                    with ThreadPoolExecutor(max_workers=eff_workers) as ex:
+                        results = list(ex.map(_fit_loop_worker, tasks))
+            finally:
+                cv2.setNumThreads(old_cv_threads)
     else:
         results = [fit_subpixel_loop(P, err=err, prim_tol=prim_tol, polish_g2=polish_g2) for P in loops]
 
@@ -411,26 +433,21 @@ def vectorize_monochrome(img_bgr, ink_bgr=None, ink_hex=None, iso=0.50, err=0.24
 
     parts = []
     # Use tight tolerances for seg_rel at S=1.0
-    old_tols = (planar.LINE_TOL, planar.ARC_TOL, planar.QUAD_TOL)
-    planar.LINE_TOL, planar.ARC_TOL, planar.QUAD_TOL = 0.08, 0.14, 0.14
-    try:
-        for gi, cid in enumerate(sorted(groups, key=lambda k: _group_pos(groups[k])), 1):
-            items = groups[cid]
-            d_chunks = []
-            # If a group is a single standalone circle/ellipse/rect primitive with no holes, emit native primitive!
-            if len(items) == 1 and items[0][0] == 'PRIM':
-                parts.append(f'<g id="item-{gi:03d}">{planar.prim_element(items[0][1], ink_hex, 1.0, 0.0, 0.0)}</g>')
-                continue
-            for kind, val in items:
-                if kind == 'PRIM':
-                    d_chunks.append(planar.prim_loop_d(val, 1.0, 0.0, 0.0, rev=False))
-                else:
-                    txt, _ = planar.chain_d(val, 1.0, 0.0, 0.0, move=True)
-                    d_chunks.append(txt + 'z')
-            if d_chunks:
-                parts.append(f'<g id="item-{gi:03d}"><path fill="{ink_hex}" fill-rule="evenodd" d="{"".join(d_chunks)}"/></g>')
-    finally:
-        planar.LINE_TOL, planar.ARC_TOL, planar.QUAD_TOL = old_tols
+    for gi, cid in enumerate(sorted(groups, key=lambda k: _group_pos(groups[k])), 1):
+        items = groups[cid]
+        d_chunks = []
+        # If a group is a single standalone circle/ellipse/rect primitive with no holes, emit native primitive!
+        if len(items) == 1 and items[0][0] == 'PRIM':
+            parts.append(f'<g id="item-{gi:03d}">{planar.prim_element(items[0][1], ink_hex, 1.0, 0.0, 0.0)}</g>')
+            continue
+        for kind, val in items:
+            if kind == 'PRIM':
+                d_chunks.append(planar.prim_loop_d(val, 1.0, 0.0, 0.0, rev=False))
+            else:
+                txt, _ = planar.chain_d(val, 1.0, 0.0, 0.0, move=True, line_tol=0.08, arc_tol=0.14, quad_tol=0.14)
+                d_chunks.append(txt + 'z')
+        if d_chunks:
+            parts.append(f'<g id="item-{gi:03d}"><path fill="{ink_hex}" fill-rule="evenodd" d="{"".join(d_chunks)}"/></g>')
 
     bg_rect = f'<rect id="background" width="{W}" height="{H}" fill="#ffffff"/>\n' if include_bg else ''
     svg = (

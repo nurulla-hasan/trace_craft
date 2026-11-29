@@ -6,6 +6,11 @@ Pipeline per closed contour:  uniform arc-length resampling -> corner detection 
 import re
 import numpy as np
 
+try:
+    import tracecraft_core as _TC
+except ImportError:
+    _TC = None
+
 _num = re.compile(r'-?\d+(?:\.\d+)?')
 
 
@@ -216,6 +221,15 @@ def taubin(Q, iters, closed, lam=0.5, mu=-0.53, max_dev=None):
     staircasing/noise is removed without drifting boundaries or introducing Gibbs wobble on straight walls."""
     if iters <= 0 or len(Q) < 5:
         return Q
+    if _TC is not None:
+        return _TC.taubin_rs(
+            np.ascontiguousarray(Q, dtype=np.float64),
+            int(iters),
+            bool(closed),
+            float(lam),
+            float(mu),
+            -1.0 if max_dev is None else float(max_dev),
+        )
     Q0 = Q.copy()
     Q = Q.copy()
     for _ in range(iters):
@@ -252,7 +266,7 @@ def fit_contour(pts, err=1.3, step=2.0, corner_deg=48.0, win=3, smooth=0, max_de
     for i in cand:                                  # non-maximum suppression: one corner per cluster
         lo = [(i + k) % n for k in range(-win, win + 1)]
         if ang[i] >= ang[lo].max():
-            if not corners or (i - corners[-1]) % n > win:
+            if not corners or ((i - corners[-1]) % n > win and (corners[0] - i) % n > win):
                 corners.append(int(i))
     segs = []
     if len(corners) == 0:
