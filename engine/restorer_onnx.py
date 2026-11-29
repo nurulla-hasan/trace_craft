@@ -1,6 +1,6 @@
 """Drop-in ONNX Runtime 4x vector restorer backend (Phase 2).
 
-Provides tiled, overlap-blended, white-tile-skipping 4x inference using
+Provides tiled, overlap-cropped, white-tile-skipping 4x inference using
 `onnxruntime`, replacing `realesrgan-x4plus-anime` once trained weights are
 available (`engine/models/vector_restorer_x4.onnx` or `TRACECRAFT_RESTORER_ONNX`).
 Zero PyTorch dependency in production runtime.
@@ -8,6 +8,7 @@ Zero PyTorch dependency in production runtime.
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -15,9 +16,11 @@ from typing import Any
 
 import numpy as np
 
+logger = logging.getLogger(__name__)
 
 _SESSION_LOCK = threading.Lock()
 _SESSION_CACHE: dict[tuple[str, float], tuple[Any, str, str]] = {}
+_MAX_CACHED_SESSIONS = 4
 
 
 def is_available() -> bool:
@@ -74,14 +77,19 @@ def _get_session(path: str) -> tuple[Any, str, str]:
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.intra_op_num_threads = min(8, os.cpu_count() or 4)
+        opts.inter_op_num_threads = 1
 
         sess = ort.InferenceSession(abs_p, sess_options=opts, providers=preferred)
         inp_name = sess.get_inputs()[0].name
         out_name = sess.get_outputs()[0].name
 
-        # Evict older mtime entries for the same file path
+        # Evict older mtime entries for the same file path & cap cache size
         for old_k in [k for k in _SESSION_CACHE if k[0] == abs_p and k != key]:
             _SESSION_CACHE.pop(old_k, None)
+        while len(_SESSION_CACHE) >= _MAX_CACHED_SESSIONS:
+            oldest_k = next(iter(_SESSION_CACHE))
+            _SESSION_CACHE.pop(oldest_k, None)
 
         _SESSION_CACHE[key] = (sess, inp_name, out_name)
         return sess, inp_name, out_name
@@ -98,9 +106,11 @@ def onnx_upscale_sheet(
 ) -> np.ndarray | None:
     """Upscale `(H, W, 3)` uint8 BGR image by `scale` using tiled ONNX inference.
 
-    Returns `(H*scale, W*scale, 3)` uint8 BGR array, or `None` if `onnxruntime`
-    or the `.onnx` model file is unavailable.
+    Returns `(H*scale, W*scale, 3)` uint8 BGR array, or `None` if `onnxruntime`,
+    the `.onnx` model file, or inference fails (allowing clean fallback).
     """
+    if scale <= 0 or tile <= 0 or overlap < 0:
+        return None
     if not is_available():
         return None
     resolved = find_onnx_restorer(model_path)
@@ -109,46 +119,63 @@ def onnx_upscale_sheet(
 
     t0 = time.perf_counter()
     H, W = img_bgr.shape[:2]
+    if H == 0 or W == 0:
+        return None
+
+    try:
+        sess, inp_name, out_name = _get_session(resolved)
+    except Exception as exc:
+        logger.warning("Failed to load ONNX restorer %s: %s", resolved, exc)
+        return None
+
     out_bgr = np.empty((H * scale, W * scale, 3), dtype=np.uint8)
-
-    sess, inp_name, out_name = _get_session(resolved)
-
     tiles_total = 0
     tiles_skipped = 0
     tiles_inferred = 0
 
-    for y0 in range(0, H, tile):
-        y1 = min(H, y0 + tile)
-        py0 = max(0, y0 - overlap)
-        py1 = min(H, y1 + overlap)
-        oy0 = (y0 - py0) * scale
-        oy1 = (y1 - py0) * scale
+    try:
+        for y0 in range(0, H, tile):
+            y1 = min(H, y0 + tile)
+            py0 = max(0, y0 - overlap)
+            py1 = min(H, y1 + overlap)
+            oy0 = (y0 - py0) * scale
+            oy1 = (y1 - py0) * scale
 
-        for x0 in range(0, W, tile):
-            x1 = min(W, x0 + tile)
-            px0 = max(0, x0 - overlap)
-            px1 = min(W, x1 + overlap)
-            ox0 = (x0 - px0) * scale
-            ox1 = (x1 - px0) * scale
+            for x0 in range(0, W, tile):
+                x1 = min(W, x0 + tile)
+                px0 = max(0, x0 - overlap)
+                px1 = min(W, x1 + overlap)
+                ox0 = (x0 - px0) * scale
+                ox1 = (x1 - px0) * scale
 
-            tiles_total += 1
-            ctx_bgr = img_bgr[py0:py1, px0:px1]
+                tiles_total += 1
+                ctx_bgr = img_bgr[py0:py1, px0:px1]
 
-            if white_skip and bool((ctx_bgr >= 254).all()):
-                out_bgr[y0 * scale:y1 * scale, x0 * scale:x1 * scale] = 255
-                tiles_skipped += 1
-                continue
+                if white_skip and bool((ctx_bgr >= 254).all()):
+                    out_bgr[y0 * scale:y1 * scale, x0 * scale:x1 * scale] = 255
+                    tiles_skipped += 1
+                    continue
 
-            # BGR uint8 -> RGB float32 [0, 1] NCHW
-            ctx_rgb = ctx_bgr[:, :, ::-1].astype(np.float32) * (1.0 / 255.0)
-            inp = np.ascontiguousarray(ctx_rgb.transpose(2, 0, 1)[None, ...])
+                # BGR uint8 -> RGB float32 [0, 1] NCHW
+                ctx_rgb = ctx_bgr[:, :, ::-1].astype(np.float32) * (1.0 / 255.0)
+                inp = np.ascontiguousarray(ctx_rgb.transpose(2, 0, 1)[None, ...])
 
-            pred = sess.run([out_name], {inp_name: inp})[0]
-            pred_rgb = np.clip(pred[0].transpose(1, 2, 0) * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
-            pred_bgr = pred_rgb[:, :, ::-1]
+                pred = sess.run([out_name], {inp_name: inp})[0]
+                if pred.ndim != 4 or pred.shape[1] != 3:
+                    return None
+                exp_h = (py1 - py0) * scale
+                exp_w = (px1 - px0) * scale
+                if pred.shape[2] != exp_h or pred.shape[3] != exp_w:
+                    return None
 
-            out_bgr[y0 * scale:y1 * scale, x0 * scale:x1 * scale] = pred_bgr[oy0:oy1, ox0:ox1]
-            tiles_inferred += 1
+                pred_rgb = np.clip(pred[0].transpose(1, 2, 0) * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+                pred_bgr = pred_rgb[:, :, ::-1]
+
+                out_bgr[y0 * scale:y1 * scale, x0 * scale:x1 * scale] = pred_bgr[oy0:oy1, ox0:ox1]
+                tiles_inferred += 1
+    except Exception as exc:
+        logger.warning("ONNX restorer inference failed (%s); falling back: %s", resolved, exc)
+        return None
 
     if stats_out is not None:
         stats_out.update(

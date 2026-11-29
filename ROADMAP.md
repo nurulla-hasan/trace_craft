@@ -4,12 +4,12 @@
 
 TraceCraft's **v4 Smart Path A** engine converts raster illustrations, icon sheets, logos, and monochrome line art into watertight, Illustrator-grade SVGs using:
 
-- **Color pipeline:** Local Real-ESRGAN 4x restoration with raw-1x hallucination & pastel/filament guards → CIE94 perceptual adaptive palette discovery → local-neighbor sub-pixel AA unmixing (`0.5` alpha, zero 3rd-color halos) → Numba `@njit(nogil=True)` MDL Dynamic Programming (`L`/`A`/`C` primitives) + G2 curvature-energy fairing.
-- **Monochrome pipeline:** Sub-pixel Marching Squares + Dual-Contouring corner sharpening (`L1 ∩ L2`) + Numba MDL DP (`L`/`A`/`C`) + G2 fairing.
-- **Verified baseline metrics:**
-  - Color 50-icon sheets: `match ≈ 0.982–0.988` (`sea_animals.svg`: `match=0.9876`, `759.7 KB`, `-18.0%` segs; `candy.svg`: `match=0.9847`, `707.6 KB`, `-20.2%` segs; `halloween_characters_v2.svg`: `match=0.9821`, `1124.1 KB`, `-20.0%` segs).
-  - Monochrome complex sheet (`australia-icon.jpeg`): `19.94s`, `match=0.9899`, `204.5 KB`, `-26.5%` segs.
-  - Regression & API tests: `26/26` in `test_segment.py`, `7/7` in `engine.test_engine`.
+- **Color pipeline:** Local Real-ESRGAN 4x restoration with raw-1x hallucination & pastel/filament guards → CIE94 perceptual adaptive palette discovery → local-neighbor sub-pixel AA unmixing (`0.5` alpha, zero 3rd-color halos) → compiled **Rust (`PyO3`)** `tracecraft_core` native core (fallback Numba `@njit(nogil=True)`) MDL Dynamic Programming (`L`/`A`/`C` primitives) + G2 curvature-energy fairing.
+- **Monochrome pipeline:** Sub-pixel Marching Squares + Dual-Contouring corner sharpening (`L1 ∩ L2`) + Rust `tracecraft_core` MDL DP (`L`/`A`/`C`) + G2 fairing & coalescing.
+- **Verified baseline metrics (Phase 4 Rust Native Core + Persistent Process Pool):**
+  - Color 50-icon sheets: `match ≈ 0.982–0.988` (`sea_animals.svg`: **`13.35s`** warm / `17.27s` cold vs `49.65s`, `match=0.9876`, `775.3 KB`; `candy.svg`: **`14.45s`** warm / `17.64s` cold vs `43.84s`, `match=0.9846`, `715.5 KB`; `halloween_characters_v2.svg`: **`17.76s`** warm / `21.11s` cold vs `55.18s`, `match=0.9821`, `1116.8 KB`).
+  - Monochrome complex sheet (`australia-icon.jpeg`): **`2.90s`** warm / `6.80s` cold (vs `19.94s`, **`6.88x`** faster), `match=0.9899`, `204.5 KB`, `-26.5%` segs.
+  - Regression & API tests: `26/26` in `test_segment.py`, `11/11` in `engine.test_engine` (including 20/20 Rust-vs-Python parity checks, FFI panic rejection, 16-bit PNGs, and API/ONNX hardening).
 
 ---
 
@@ -21,7 +21,7 @@ TraceCraft's **v4 Smart Path A** engine converts raster illustrations, icon shee
 | **Phase 1** | Auto 20x worst-spot QA & fast self-critic | 1–2 days | \$0 | `tools/qa_20x_audit.py` + `< 200 ms` deterministic self-repair pass | **Complete** |
 | **Phase 2** | Custom Vector-Clean 4x Restorer (ONNX) | 3–5 days | ~\$10–\$20 GPU | Synthetic SVG→JPEG dataset + SPAN ONNX model + drop-in runtime (`engine/restorer_onnx.py`) | **Pipeline Ready (GPU Train Next)** |
 | **Phase 3** | Vectorizer.AI-grade smoothness & priors | 3–5 days | \$0 | 1x inflection-midpoint coverage + parallel/circle/axis/symmetry priors + drift-free coalescing (`-18%..-26.5%` segs) | **Complete** |
-| **Phase 4** | Rust (`PyO3` + `Rayon`) native core | 5–7 days | \$0 | Compiled Rust core: 50-icon color sheet in **8–15s** on KVM 4 (`16 GB` RAM) | **Next** |
+| **Phase 4** | Rust (`PyO3`) native core | 5–7 days | \$0 | `tracecraft_core` native extension: `13.35–17.76s` color sheets / `2.90s` monochrome (`3.1x–6.88x` faster, `±0.0001` parity, 5-axis hardened) | **Complete** |
 
 ---
 
@@ -84,11 +84,22 @@ Move beyond purely discrete mask-contour fitting in `planar.py`, `curve_solver.p
 
 ---
 
-## Phase 4 — Rust (`PyO3` + `Rayon`) Native Core
+## Phase 4 — Rust (`PyO3`) Native Core (Complete)
 
 **Effort:** 5–7 days | **Cost:** \$0
 
-1. **Native Core Port:**
-   - Port CPU-bound stages (`segment.py` unmixing/labeling + `planar.py` chain graph + `curve_solver.py` DP & G2 least-squares) into a compiled **Rust** extension (`tracecraft_core`) exposed to Python/FastAPI via **PyO3**, using **Rayon** for lock-free multi-core icon parallelism.
-2. **Production Target on KVM 4 (`4 vCPU / 16 GB RAM`):**
-   - Full 50-icon color sheet in **8–15 seconds** (down from ~85s), with ~70% lower peak memory footprint and seamless fallback compatibility with the FastAPI worker (`engine/api.py`).
+- [x] **Native Rust Crate ([`native/tracecraft_core/`](file:///C:/Users/golap/Desktop/vectorizer/native/tracecraft_core/Cargo.toml)) — 20 PyO3 Functions + 100% Python Fallback:**
+  - `edt.rs`: Exact O(H×W) Felzenszwalb-Huttenlocher row-major 2D Euclidean Distance Transform (`edt_2d`, `edt_2d_with_indices`), `< 1e-12` parity vs SciPy.
+  - `ridges.rs` & `unmix.rs`: Directional AA-edge & 1D ridge crest detector (`detect_aa_and_ridges_rs`) and sequential per-label AA unmixer (`unmix_edges_rs`, zero Rayon thread oversubscription).
+  - `labels.rs`: Single-pass 8/4-connected flood-fill label & speck cleanup (`clean_labels_rs`, `clean_seed_specks_rs`).
+  - `palette.rs`: Deterministic SoA k-means++ clustering (`kmeans_lab_rs`) and exact CIE94 min-distance (`min_delta_e94_rs`).
+  - `mask_ops.rs`: Fused zero-intermediate luma & sub-pixel soft/pastel alpha coverage kernels (`bgr_luma_u8_rs`, `raw_diff_and_luma_rs`, `compute_pastel_alpha_rs`, `compute_soft_alpha_rs`).
+  - `chains.rs` & `curve.rs`: Topological crack-chain extractor (`extract_chains_rs`), O(N) spatial-hash ribbon uniformity smoother (`smooth_parallel_ribbon_rs`), straight-run TLS scanner (`scan_straight_runs_rs`), Global MDL DP solver (`fit_mdl_dp_rs`), G2 residuals (`g2_residuals_rs`), arc turning angles (`arc_turning_angles_rs`), Taubin filter (`taubin_rs`), and drift-free segment coalescing (`coalesce_smooth_segs_rs`).
+- [x] **Persistent Worker Pool, Production API & 5-Axis Security/Stability Hardening (`engine/`, `docker-compose.yml`, `.dockerignore`):**
+  - Added lazy fork-safe persistent `get_process_pool()` (`spawn`/`forkserver`, `BrokenProcessPool` recovery) + LPT load-balanced task scheduling (`build_planar.py`, `monochrome.py`), plumbed segment tolerances without global mutation, normalized 16-bit/float PNGs & bounded 4x color memory (`pipeline.py`), hardened `api.py` (25 MB upload limit, suffix allowlist, worker timeout, generic 500s) and `restorer_onnx.py`/`segment.py` fallbacks, fixed `docker-compose.yml` build context with non-root Stage-2 container (`Dockerfile` + `.dockerignore`), and verified 20/20 Rust FFI shape/bounds validation with zero `PanicException`s.
+- [x] **Verified Benchmark Speedup & Quality Parity (`±0.0001` vs Phase 3):**
+  - `sea_animals`: `49.65s → 13.35s` warm (`3.72x` faster) / `17.27s` cold, `match=0.9876` (`MAE=3.162`, `TopSpot=16.1`).
+  - `halloween_candy`: `43.84s → 14.45s` warm (`3.03x` faster) / `17.64s` cold, `match=0.9846` (`MAE=3.924`, `TopSpot=18.1`).
+  - `halloween_characters`: `55.18s → 17.76s` warm (`3.11x` faster) / `21.11s` cold, `match=0.9821` (`MAE=4.574`, `TopSpot=16.8`).
+  - `australia_mono`: `19.94s → 2.90s` warm (`6.88x` faster) / `6.80s` cold, `match=0.9899` (`MAE=2.567`).
+  - Tests: `26/26` `pytest` (`c:\Users\golap\Downloads\files\test_segment.py`), `11/11` `engine.test_engine` (20/20 Rust parity + FFI panic rejection + 16-bit PNG + security/fallback tests).

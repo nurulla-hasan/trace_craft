@@ -29,8 +29,8 @@ services:
 
   engine:
     build:
-      context: ./engine
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: engine/Dockerfile
     container_name: tracecraft-engine
     restart: unless-stopped
     ports:

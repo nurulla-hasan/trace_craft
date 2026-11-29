@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+node_modules
+frontend
+backend
+training
+engine/.venv
+engine/tools/realesrgan
+**/__pycache__
+native/tracecraft_core/target
+*.pyc
+*.pyd
+*.pyo

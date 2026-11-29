@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -15,15 +16,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
 
 from .segment import get_ai_upscaler_backend
+from . import _jit_kernels as JK
+
+logger = logging.getLogger(__name__)
 
 _ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_PARENT_DIR = os.path.dirname(_ENGINE_DIR)
+_ALLOWED_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+_MAX_UPLOAD_BYTES = int(os.environ.get("TRACECRAFT_MAX_UPLOAD_MB", "25")) * 1024 * 1024
+_WORKER_TIMEOUT_SEC = int(os.environ.get("TRACECRAFT_WORKER_TIMEOUT", "180"))
+
+_cors_env = os.environ.get("TRACECRAFT_CORS_ORIGINS", "*").strip()
+_cors_origins = [o.strip() for o in _cors_env.split(",") if o.strip()] if _cors_env != "*" else ["*"]
 
 app = FastAPI(title="TraceCraft Vectorization Engine", version="4.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -76,6 +86,7 @@ def _run_vectorize_worker(
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=_WORKER_TIMEOUT_SEC,
         check=False,
     )
 
@@ -95,6 +106,7 @@ def health() -> dict:
         "engine": "tracecraft-v4-smart-a-subpixel-mdl",
         "aiUpscaler": backend != "none",
         "aiUpscalerBackend": backend,
+        "nativeRustCore": bool(JK.HAS_RUST),
         "multiCoreWorker": True,
     }
 
@@ -105,11 +117,17 @@ async def vectorize_endpoint(
     mode: Literal["auto", "binary", "color"] = Form("auto"),
     include_bg: bool = Form(True),
 ) -> dict:
-    raw = await file.read()
+    raw = await file.read(_MAX_UPLOAD_BYTES + 1)
     if not raw:
         raise HTTPException(status_code=400, detail="Empty file uploaded")
+    if len(raw) > _MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded file exceeds maximum allowed size ({_MAX_UPLOAD_BYTES // (1024 * 1024)} MB)",
+        )
 
-    suffix = os.path.splitext(file.filename or "input.png")[1] or ".png"
+    raw_ext = os.path.splitext(file.filename or "input.png")[1].lower()
+    suffix = raw_ext if raw_ext in _ALLOWED_SUFFIXES else ".png"
     in_path = None
     out_path = None
     stats_path = None
@@ -137,9 +155,12 @@ async def vectorize_endpoint(
         }
     except HTTPException:
         raise
+    except subprocess.TimeoutExpired as exc:
+        logger.warning("Vectorization worker timed out after %ss", _WORKER_TIMEOUT_SEC)
+        raise HTTPException(status_code=504, detail="Vectorization timed out") from exc
     except Exception as exc:
-        detail = str(exc) or type(exc).__name__
-        raise HTTPException(status_code=500, detail=detail) from exc
+        logger.exception("Vectorization request failed")
+        raise HTTPException(status_code=500, detail="Vectorization failed") from exc
     finally:
         for p in (in_path, out_path, stats_path):
             if p and os.path.exists(p):

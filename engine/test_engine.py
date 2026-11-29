@@ -230,6 +230,399 @@ class TestTraceCraftEngineV4(unittest.TestCase):
             assert up2 is not None
             self.assertTrue(np.array_equal(up2, expected))
 
+    def test_rust_native_core_parity_with_python(self) -> None:
+        import tracecraft_core as tc
+        from scipy.ndimage import distance_transform_edt as scipy_edt
+        from . import _jit_kernels as JK
+        from . import bezier_fit as BF
+        from . import planar as PL
+        from . import segment as SEG
+
+        h = health()
+        self.assertTrue(h.get("nativeRustCore"), f"Expected nativeRustCore=True, got {h}")
+        self.assertTrue(JK.HAS_RUST)
+
+        rng = np.random.default_rng(123)
+
+        # 1. 2D EDT & EDT with indices exact parity
+        mask = (rng.random((64, 80)) > 0.25).astype(np.uint8)
+        mask[10:20, 15:25] = 0
+        d_py, (iy_py, ix_py) = scipy_edt(mask, return_indices=True)
+        d_rs = tc.edt_2d(mask)
+        d_rs2, iy_rs, ix_rs = tc.edt_2d_with_indices(mask)
+        self.assertLess(float(np.max(np.abs(d_rs - d_py))), 1e-12)
+        self.assertLess(float(np.max(np.abs(d_rs2 - d_py))), 1e-12)
+        dist_from_idx = np.hypot(np.arange(64)[:, None] - iy_rs, np.arange(80)[None, :] - ix_rs)
+        self.assertLess(float(np.max(np.abs(dist_from_idx - d_py))), 1e-12)
+        self.assertTrue(np.all(mask[iy_rs, ix_rs] == 0))
+
+        # 2. detect_aa_and_ridges_rs parity
+        den = np.full((64, 64, 3), 255, np.uint8)
+        cv2.circle(den, (32, 32), 20, (30, 120, 220), -1, cv2.LINE_AA)
+        cv2.line(den, (16, 32), (48, 32), (20, 20, 20), 2, cv2.LINE_AA)
+        m_fg = np.abs(den.astype(int) - 255).max(axis=2) > 8
+        lab = SEG.bgr_to_lab_f32(den)
+        fc_rs, rg_rs = SEG.detect_flat_and_ridges(den, lab, m_fg, is_ai=True)
+        old_tc_seg = SEG._TC
+        try:
+            SEG._TC = None
+            fc_py, rg_py = SEG.detect_flat_and_ridges(den, lab, m_fg, is_ai=True)
+        finally:
+            SEG._TC = old_tc_seg
+        self.assertTrue(np.array_equal(fc_rs, fc_py))
+        self.assertTrue(np.array_equal(rg_rs, rg_py))
+
+        # 3. clean_labels_rs parity
+        l_map = rng.choice([-1, 0, 1, 2], size=(48, 56), p=[0.2, 0.3, 0.3, 0.2]).astype(np.int32)
+        l_map[10:25, 10:25] = 0
+        l_map[25:40, 25:42] = 1
+        cl_rs = PL.clean_labels(l_map, min_area=12)
+        old_tc_pl = PL._TC
+        try:
+            PL._TC = None
+            cl_py = PL.clean_labels(l_map, min_area=12)
+        finally:
+            PL._TC = old_tc_pl
+        self.assertTrue(np.array_equal(cl_rs, cl_py))
+
+        # 4. clean_seed_specks_rs parity
+        seed_lbl = np.full((40, 48), -1, np.int32)
+        seed_lbl[5:15, 5:15] = 0
+        seed_lbl[20:30, 20:30] = 1
+        seed_lbl[2, 2:4] = 0
+        seed_lbl[3, 40:42] = 2
+        cs_rs = tc.clean_seed_specks_rs(seed_lbl, 3, 8)
+        cs_py = seed_lbl.copy()
+        for lbl_i in range(3):
+            n_cc, cc, st, _ = cv2.connectedComponentsWithStats((cs_py == lbl_i).astype(np.uint8), connectivity=8)
+            lut = st[:, 4] < 8
+            lut[0] = False
+            if lut.any():
+                cs_py[lut[cc]] = -1
+        for lbl_i in range(3):
+            if not (cs_py == lbl_i).any():
+                cs_py[seed_lbl == lbl_i] = lbl_i
+        self.assertTrue(np.array_equal(cs_rs, cs_py))
+
+        # 5. min_delta_e94_rs parity
+        pts_lab = (rng.random((200, 3)) * np.array([100.0, 80.0, 80.0]) - np.array([0.0, 40.0, 40.0])).astype(np.float32)
+        cen_lab = (rng.random((7, 3)) * np.array([100.0, 80.0, 80.0]) - np.array([0.0, 40.0, 40.0])).astype(np.float32)
+        de_rs = tc.min_delta_e94_rs(pts_lab, cen_lab)
+        de_py = SEG.delta_e94(pts_lab[:, None, :], cen_lab[None, :, :]).min(axis=1)
+        self.assertLess(float(np.max(np.abs(de_rs - de_py))), 1e-5)
+
+        # 6. extract_chains_rs parity
+        ch_rs = PL.extract_chains(cl_rs)
+        old_tc_pl = PL._TC
+        try:
+            PL._TC = None
+            ch_py = PL.extract_chains(cl_rs)
+        finally:
+            PL._TC = old_tc_pl
+        self.assertEqual(len(ch_rs), len(ch_py))
+        for cr, cp in zip(ch_rs, ch_py):
+            self.assertEqual(cr["left"], cp["left"])
+            self.assertEqual(cr["right"], cp["right"])
+            self.assertEqual(cr["closed"], cp["closed"])
+            self.assertTrue(np.array_equal(cr["pts"], cp["pts"]))
+
+        # 7. taubin_rs parity (open & closed, with & without max_dev)
+        poly = np.column_stack([np.linspace(0, 50, 25), np.sin(np.linspace(0, 3.14, 25)) * 10.0])
+        for closed_flag in (False, True):
+            for max_d in (None, 0.35):
+                t_rs = BF.taubin(poly, 4, closed_flag, max_dev=max_d)
+                old_tc_bf = BF._TC
+                try:
+                    BF._TC = None
+                    t_py = BF.taubin(poly, 4, closed_flag, max_dev=max_d)
+                finally:
+                    BF._TC = old_tc_bf
+                self.assertLess(float(np.max(np.abs(t_rs - t_py))), 1e-12)
+
+        # 8. fit_mdl_dp_rs parity
+        th = np.linspace(0, np.pi, 32)
+        q_pts = np.column_stack([np.cos(th) * 40.0, np.sin(th) * 40.0]).astype(np.float64)
+        tan_pts = np.column_stack([-np.sin(th), np.cos(th)]).astype(np.float64)
+        nodes = np.array([0, 8, 16, 24, 31], dtype=np.int32)
+        dp_rs, pa_rs, pk_rs, pc_rs = JK.jit_fit_mdl_dp(q_pts, tan_pts, nodes, 0.95, 4.0, True, 0.08, 0.12)
+        dp_py, pa_py, pk_py, pc_py = JK._numba_fit_mdl_dp(q_pts, tan_pts, nodes, 0.95, 4.0, True, 0.08, 0.12)
+        self.assertLess(float(np.max(np.abs(dp_rs - dp_py))), 1e-9)
+        self.assertTrue(np.array_equal(pa_rs, pa_py))
+        self.assertTrue(np.array_equal(pk_rs, pk_py))
+        self.assertLess(float(np.max(np.abs(pc_rs - pc_py))), 1e-9)
+
+        # 9. compute_pastel_alpha_rs & compute_soft_alpha_rs parity
+        from . import curve_solver as CS
+        den_s = np.clip(den.astype(np.int32) + rng.integers(-8, 9, size=den.shape), 0, 255).astype(np.uint8)
+        raw_s = (den_s.astype(np.float32) * 0.98 + rng.uniform(-2.0, 2.0, size=den.shape)).astype(np.float32)
+        fg0_s = (m_fg).astype(np.uint8)
+        core_s = cv2.erode(fg0_s, np.ones((3, 3), np.uint8)) > 0
+        _, (iy_s, ix_s) = scipy_edt(~core_s, return_indices=True)
+        iy_s = iy_s.astype(np.int32)
+        ix_s = ix_s.astype(np.int32)
+
+        pa_rs2 = tc.compute_pastel_alpha_rs(den_s, raw_s, iy_s, ix_s, 400.0)
+        cref_p = den_s[iy_s, ix_s].astype(np.float32)
+        u_p = 255.0 - cref_p
+        uu_p = (u_p * u_p).sum(2)
+        pa_py2 = np.clip(((255.0 - raw_s) * u_p).sum(2) / (uu_p + 1e-6), 0.0, 1.0)
+        pa_py2[uu_p < 400.0] = 0.0
+        self.assertLess(float(np.max(np.abs(pa_rs2 - pa_py2))), 1e-5)
+
+        for med_val in (40.0, 100.0):
+            sa_rs, uu_rs = tc.compute_soft_alpha_rs(den_s, raw_s, core_s.astype(np.uint8), fg0_s, iy_s, ix_s, med_val)
+            uu_py = uu_p >= 900.0
+            a_py = np.clip(((255.0 - den_s.astype(np.float32)) * u_p).sum(2) / (uu_p + 1e-6), 0.0, 1.0)
+            a_py[~uu_py] = 1.0
+            a_py[core_s] = 1.0
+            a_py[fg0_s == 0] = 0.0
+            ar_py = np.clip(((255.0 - raw_s) * u_p).sum(2) / (uu_p + 1e-6), 0.0, 1.0)
+            ar_py[~uu_py] = 1.0
+            dis = np.abs(a_py - ar_py) > 0.42
+            a_py = np.where(dis, 0.40 * a_py + 0.60 * ar_py, a_py)
+            y_d = 0.114 * den_s[:, :, 0].astype(np.float32) + 0.587 * den_s[:, :, 1].astype(np.float32) + 0.299 * den_s[:, :, 2].astype(np.float32)
+            y_c = 0.114 * cref_p[:, :, 0] + 0.587 * cref_p[:, :, 1] + 0.299 * cref_p[:, :, 2]
+            y_r = 0.114 * raw_s[:, :, 0] + 0.587 * raw_s[:, :, 1] + 0.299 * raw_s[:, :, 2]
+            mid_r = np.sort(raw_s, axis=2)[:, :, 1]
+            cleft_b = ((255.0 - y_c) > 75.0) & (mid_r >= 238.0) & (y_r >= 208.0) & (~core_s)
+            if cleft_b.any():
+                lum_a = np.clip((255.0 - 0.4 * y_d - 0.6 * y_r) / (255.0 - y_c + 1e-6), 0.0, 1.0)
+                a_py = np.where(cleft_b, np.minimum(a_py, lum_a), a_py)
+            if med_val < 65.0:
+                pr_m = (fg0_s > 0) & (ar_py >= 0.54)
+                a_py = np.where(pr_m, np.maximum(a_py, ar_py), a_py)
+            self.assertTrue(np.array_equal(uu_rs != 0, uu_py))
+            self.assertLess(float(np.max(np.abs(sa_rs - a_py))), 1e-5)
+
+        # 10. coalesce_smooth_segs_rs parity
+        segs_in = [
+            np.array([[0.0, 0.0], [10.0, 0.2], [20.0, 0.4], [30.0, 0.0]], dtype=np.float64),
+            np.array([[30.0, 0.0], [40.0, -0.4], [50.0, -0.2], [60.0, 0.0]], dtype=np.float64),
+            np.array([[60.0, 0.0], [70.0, 8.0], [80.0, 18.0], [85.0, 30.0]], dtype=np.float64),
+            np.array([[85.0, 30.0], [90.0, 42.0], [92.0, 56.0], [90.0, 70.0]], dtype=np.float64),
+        ]
+        coal_rs = CS.coalesce_smooth_segs(segs_in, S=4.0, err=0.95, line_tol=0.16, arc_tol=0.20)
+        old_tc_cs = CS._TC
+        try:
+            CS._TC = None
+            coal_py = CS.coalesce_smooth_segs(segs_in, S=4.0, err=0.95, line_tol=0.16, arc_tol=0.20)
+        finally:
+            CS._TC = old_tc_cs
+        self.assertEqual(len(coal_rs), len(coal_py))
+        for sr, sp in zip(coal_rs, coal_py):
+            self.assertLess(float(np.max(np.abs(sr - sp))), 1e-9)
+
+        # 11. unmix_edges_rs parity
+        seed_u = np.full((32, 32), -1, np.int32)
+        seed_u[4:16, 4:14] = 0
+        seed_u[4:16, 18:28] = 1
+        mask_u = np.zeros((32, 32), bool)
+        mask_u[4:16, 4:28] = True
+        den_u = np.full((32, 32, 3), 255, np.uint8)
+        den_u[:, :16] = (20, 40, 200)
+        den_u[:, 16:] = (200, 120, 20)
+        den_u[:, 14:18] = (110, 80, 110)
+        pal_u = np.array([[20, 40, 200], [200, 120, 20]], dtype=np.float32)
+        unmix_rs = SEG.unmix_edges(den_u, mask_u, seed_u, pal_u, smooth_sigma=0.65)
+        old_tc_seg = SEG._TC
+        try:
+            SEG._TC = None
+            unmix_py = SEG.unmix_edges(den_u, mask_u, seed_u, pal_u, smooth_sigma=0.65)
+        finally:
+            SEG._TC = old_tc_seg
+        self.assertTrue(np.array_equal(unmix_rs, unmix_py))
+
+        # 12. smooth_parallel_ribbon_rs parity (elongated thin ribbon: 120<=area<=12000, isoperim>=34)
+        l_rib = np.full((40, 160), -1, np.int32)
+        l_rib[14:22, 10:150] = 0  # area=1120, perim~296, area/perim~3.78 <= 2.8*4, p^2/a~78 >= 34
+        ch_base = PL.extract_chains(l_rib)
+        ch_rs_in = [dict(c, pts=c["pts"].copy()) for c in ch_base]
+        ch_py_in = [dict(c, pts=c["pts"].copy()) for c in ch_base]
+        PL.smooth_parallel_ribbon_chains(ch_rs_in, l_rib, S=4.0, max_shift=0.24)
+        old_tc_pl = PL._TC
+        try:
+            PL._TC = None
+            PL.smooth_parallel_ribbon_chains(ch_py_in, l_rib, S=4.0, max_shift=0.24)
+        finally:
+            PL._TC = old_tc_pl
+        for cr, cp in zip(ch_rs_in, ch_py_in):
+            self.assertLess(float(np.max(np.abs(cr["pts"] - cp["pts"]))), 1e-9)
+
+        # 13. scan_straight_runs_rs parity
+        pw = np.vstack([
+            np.column_stack([np.linspace(0, 30, 16), np.zeros(16)]),
+            np.column_stack([np.linspace(32, 48, 9), np.linspace(2, 26, 9)]),
+        ]).astype(np.float64)
+        sr_rs = JK.jit_scan_straight_runs(pw, 0.35, 3.0)
+        sr_py = JK._numba_scan_straight_runs(pw, 0.35, 3.0)
+        for a, b in zip(sr_rs, sr_py):
+            self.assertTrue(np.allclose(a, b, atol=1e-12))
+
+        # 14. g2_residuals_rs parity
+        x_g2 = np.array([0.1, -0.1, 0.05, -0.05, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0], dtype=np.float64)
+        g2_rs = JK.jit_g2_residuals(
+            x_g2, 3,
+            np.array([0.0, 0.0]), np.array([60.0, 0.0]),
+            np.array([1.0, 0.0]), np.array([1.0, 0.0]),
+            np.array([[20.0, 0.0], [40.0, 0.0]]),
+            np.array([0.0, 0.0]),
+            np.array([[0.0, 1.0], [0.0, 1.0]]),
+            np.column_stack([np.linspace(0, 60, 12), np.zeros(12)]),
+            np.tile(np.array([0.0, 0.33, 0.66, 1.0]), 3),
+            np.array([0, 4, 8, 12], dtype=np.int32),
+            4.0, 0.32, 0.06,
+        )
+        g2_py = JK._numba_g2_residuals(
+            x_g2, 3,
+            np.array([0.0, 0.0]), np.array([60.0, 0.0]),
+            np.array([1.0, 0.0]), np.array([1.0, 0.0]),
+            np.array([[20.0, 0.0], [40.0, 0.0]]),
+            np.array([0.0, 0.0]),
+            np.array([[0.0, 1.0], [0.0, 1.0]]),
+            np.column_stack([np.linspace(0, 60, 12), np.zeros(12)]),
+            np.tile(np.array([0.0, 0.33, 0.66, 1.0]), 3),
+            np.array([0, 4, 8, 12], dtype=np.int32),
+            4.0, 0.32, 0.06,
+        )
+        self.assertLess(float(np.max(np.abs(g2_rs - g2_py))), 1e-12)
+
+        # 15. arc_turning_angles_rs parity
+        ps_a = np.column_stack([np.cos(np.linspace(0, 2 * np.pi, 24, endpoint=False)) * 12.0,
+                                np.sin(np.linspace(0, 2 * np.pi, 24, endpoint=False)) * 12.0]).astype(np.float64)
+        seg_l = np.hypot(*np.diff(np.vstack([ps_a, ps_a[:1]]), axis=0).T)
+        cum_a = np.concatenate([[0.0], np.cumsum(seg_l)])
+        per_a = float(cum_a[-1])
+        af_rs, am_rs = JK.jit_arc_turning_angles(ps_a, cum_a, seg_l, per_a, 1.3, 2.8)
+        af_py, am_py = JK._numba_arc_turning_angles(ps_a, cum_a, seg_l, per_a, 1.3, 2.8)
+        self.assertLess(float(np.max(np.abs(af_rs - af_py))), 1e-11)
+        self.assertLess(float(np.max(np.abs(am_rs - am_py))), 1e-11)
+
+        # 16. kmeans_lab_rs determinism & cluster recovery
+        samp_km = np.vstack([
+            rng.normal([20.0, 0.0, 0.0], 1.0, (40, 3)),
+            rng.normal([75.0, 40.0, -30.0], 1.0, (40, 3)),
+            rng.normal([85.0, -35.0, 45.0], 1.0, (40, 3)),
+        ]).astype(np.float32)
+        km_l1, km_c1 = tc.kmeans_lab_rs(samp_km, 3, 40, 3, 0.2, 42)
+        km_l2, km_c2 = tc.kmeans_lab_rs(samp_km, 3, 40, 3, 0.2, 42)
+        self.assertTrue(np.array_equal(km_l1, km_l2))
+        self.assertTrue(np.array_equal(km_c1, km_c2))
+        self.assertEqual(km_c1.shape, (3, 3))
+        sse_km = float(np.sum((samp_km - km_c1[km_l1]) ** 2))
+        self.assertLess(sse_km, 600.0)
+
+        # 17. bgr_luma_u8_rs & raw_diff_and_luma_rs parity
+        lum_rs = tc.bgr_luma_u8_rs(den_s)
+        lum_py = (0.114 * den_s[:, :, 0].astype(np.float32)
+                  + 0.587 * den_s[:, :, 1].astype(np.float32)
+                  + 0.299 * den_s[:, :, 2].astype(np.float32))
+        self.assertLess(float(np.max(np.abs(lum_rs - lum_py))), 1e-4)
+
+        rd_rs, yr_rs = tc.raw_diff_and_luma_rs(raw_s)
+        rd_py = np.abs(raw_s - 255.0).max(axis=2)
+        yr_py = 0.114 * raw_s[:, :, 0] + 0.587 * raw_s[:, :, 1] + 0.299 * raw_s[:, :, 2]
+        self.assertLess(float(np.max(np.abs(rd_rs - rd_py))), 1e-4)
+        self.assertLess(float(np.max(np.abs(yr_rs - yr_py))), 1e-4)
+
+    def test_rust_ffi_rejects_malformed_inputs_without_panic(self) -> None:
+        import tracecraft_core as tc
+
+        # 4-channel image instead of 3-channel
+        bgra = np.zeros((8, 8, 4), np.uint8)
+        m = np.zeros((8, 8), np.uint8)
+        with self.assertRaises(ValueError):
+            tc.bgr_luma_u8_rs(bgra)
+        with self.assertRaises(ValueError):
+            tc.detect_aa_and_ridges_rs(bgra, m, m, True, 28.0)
+
+        # Out-of-bounds / negative iy/ix indices (would panic or wrap in unsafe indexing)
+        bgr = np.zeros((8, 8, 3), np.uint8)
+        raw = np.zeros((8, 8, 3), np.float32)
+        bad_iy = np.full((8, 8), -1, np.int32)
+        good_ix = np.zeros((8, 8), np.int32)
+        with self.assertRaises(ValueError):
+            tc.compute_pastel_alpha_rs(bgr, raw, bad_iy, good_ix, 400.0)
+        with self.assertRaises(ValueError):
+            tc.compute_soft_alpha_rs(bgr, raw, m, m, bad_iy, good_ix, 50.0)
+
+        # Empty nodes / negative max_shift / k=0 on non-empty k-means / invalid m in g2
+        with self.assertRaises(ValueError):
+            tc.fit_mdl_dp_rs(np.zeros((5, 2)), np.zeros((5, 2)), np.array([2], np.int32), 0.9, 4.0, True, 0.1, 0.1)
+        with self.assertRaises(ValueError):
+            tc.kmeans_lab_rs(np.zeros((10, 3), np.float32), 0, 10, 1, 0.1, 42)
+        with self.assertRaises(ValueError):
+            tc.smooth_parallel_ribbon_rs([np.zeros((4, 2))], [0], [-1], [True], np.zeros((4, 4), np.int32), 4.0, -0.1)
+        with self.assertRaises(ValueError):
+            tc.coalesce_smooth_segs_rs(np.zeros((2, 4, 2)), 0.0, 0.9, 0.1, 0.1)
+
+    def test_16bit_png_and_degenerate_images(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 16-bit 3-ch & 4-ch RGBA PNGs through load_image + vectorize_image
+            img16_3 = np.full((32, 32, 3), 65535, np.uint16)
+            img16_3[8:24, 8:24] = (8000, 16000, 50000)
+            p16_3 = os.path.join(td, "u16_rgb.png")
+            cv2.imwrite(p16_3, img16_3)
+            loaded3 = load_image(p16_3)
+            self.assertEqual(loaded3.dtype, np.uint8)
+            st16 = vectorize_image(p16_3, os.path.join(td, "u16_rgb.svg"), mode="color")
+            self.assertGreater(st16["paths"], 0)
+
+            img16_4 = np.zeros((32, 32, 4), np.uint16)
+            img16_4[:, :, 3] = 32768  # 50% alpha
+            p16_4 = os.path.join(td, "u16_rgba.png")
+            cv2.imwrite(p16_4, img16_4)
+            loaded4 = load_image(p16_4)
+            self.assertEqual(loaded4.dtype, np.uint8)
+            self.assertLess(int(loaded4[16, 16].mean()), 180)
+
+            # Degenerate 1x1 & blank-white in binary mode with workers=4 (previously IndexError on empty loops)
+            for name, arr, mode in (
+                ("tiny1x1.png", np.full((1, 1, 3), 255, np.uint8), "auto"),
+                ("black16.png", np.zeros((16, 16, 3), np.uint8), "binary"),
+                ("white32.png", np.full((32, 32, 3), 255, np.uint8), "binary"),
+            ):
+                p_deg = os.path.join(td, name)
+                o_deg = os.path.join(td, name + ".svg")
+                cv2.imwrite(p_deg, arr)
+                st_d = vectorize_image(p_deg, o_deg, mode=mode)
+                self.assertTrue(os.path.isfile(o_deg))
+                with open(o_deg, encoding="utf-8") as f:
+                    ET.fromstring(f.read())
+                self.assertIn("paths", st_d)
+
+            from . import monochrome as MONO
+            svg_empty, st_empty = MONO.vectorize_monochrome(np.full((32, 32, 3), 255, np.uint8), workers=4)
+            ET.fromstring(svg_empty)
+            self.assertEqual(st_empty["loops"], 0)
+
+    def test_api_security_hardening_and_onnx_fallback(self) -> None:
+        from fastapi import HTTPException
+        from .restorer_onnx import onnx_upscale_sheet
+
+        # Corrupt .onnx weights must fall back cleanly to None (not crash)
+        with tempfile.TemporaryDirectory() as td:
+            bad_onnx = os.path.join(td, "corrupt.onnx")
+            with open(bad_onnx, "wb") as f:
+                f.write(b"not-an-onnx-protobuf")
+            img = np.full((16, 16, 3), 128, np.uint8)
+            self.assertIsNone(onnx_upscale_sheet(img, model_path=bad_onnx, scale=4))
+            self.assertIsNone(onnx_upscale_sheet(img, model_path=bad_onnx, tile=0))
+
+        # Oversized upload rejected with HTTP 413 cleanly
+        async def _call_big() -> None:
+            from . import api as API
+            old_cap = API._MAX_UPLOAD_BYTES
+            try:
+                API._MAX_UPLOAD_BYTES = 32
+                up = UploadFile(filename="../../evil.exe", file=io.BytesIO(b"X" * 64))
+                await vectorize_endpoint(file=up, mode="auto", include_bg=True)
+            finally:
+                API._MAX_UPLOAD_BYTES = old_cap
+
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(_call_big())
+        self.assertEqual(ctx.exception.status_code, 413)
+
 
 if __name__ == "__main__":
     unittest.main()

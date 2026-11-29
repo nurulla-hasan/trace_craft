@@ -21,14 +21,22 @@ from . import segment as SEG
 
 SCALE = SEG.SCALE
 MAX_IMAGE_PIXELS = 36_000_000  # 36 Megapixels safeguard against decompression bombs
+MAX_COLOR_PIXELS = 8_000_000   # 8 MP cap before 4x upscale (~128 MP 4x) to bound container RAM
 
 
 def load_image(path: str) -> np.ndarray:
-    """Load an image as BGR uint8 (Unicode-safe, 36 MP guard, alpha composited over white)."""
+    """Load an image as BGR uint8 (Unicode-safe, 16-bit/float normalized, 36 MP guard, alpha composited over white)."""
     data = np.fromfile(path, dtype=np.uint8)
     raw = cv2.imdecode(data, cv2.IMREAD_UNCHANGED) if data.size > 0 else None
     if raw is None:
         raise FileNotFoundError(f"Could not read image: {path}")
+
+    if raw.dtype == np.uint16:
+        raw = (raw >> 8).astype(np.uint8)
+    elif np.issubdtype(raw.dtype, np.floating):
+        raw = np.clip(raw * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+    elif raw.dtype != np.uint8:
+        raw = np.clip(raw, 0, 255).astype(np.uint8)
 
     h_raw, w_raw = raw.shape[:2]
     total_px = h_raw * w_raw
@@ -44,7 +52,7 @@ def load_image(path: str) -> np.ndarray:
         bgr = raw[:, :, :3].astype(np.float32)
         comp = bgr * alpha + 255.0 * (1.0 - alpha)
         return np.clip(comp, 0, 255).astype(np.uint8)
-    return raw
+    return raw[:, :, :3] if raw.shape[2] > 3 else raw
 
 
 def detect_mode(img_bgr: np.ndarray) -> str:
@@ -75,6 +83,16 @@ def vectorize_image(
         auto_mono, force_mono = False, False
     else:
         auto_mono, force_mono = True, False
+
+    if not force_mono:
+        is_m, _, _ = MONO.detect_monochrome(img_bgr) if auto_mono else (False, None, None)
+        if not is_m:
+            h_c, w_c = img_bgr.shape[:2]
+            if h_c * w_c > MAX_COLOR_PIXELS:
+                s_c = (MAX_COLOR_PIXELS / (h_c * w_c)) ** 0.5
+                img_bgr = cv2.resize(
+                    img_bgr, (max(1, int(w_c * s_c)), max(1, int(h_c * s_c))), interpolation=cv2.INTER_AREA
+                )
 
     svg, stats = BP.vectorize_array(
         img_bgr,
