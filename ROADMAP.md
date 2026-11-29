@@ -1,0 +1,91 @@
+# TraceCraft V5 — Engineering Roadmap
+
+## Overview & Current Baseline
+
+TraceCraft's **v4 Smart Path A** engine converts raster illustrations, icon sheets, logos, and monochrome line art into watertight, Illustrator-grade SVGs using:
+
+- **Color pipeline:** Local Real-ESRGAN 4x restoration with raw-1x hallucination & pastel/filament guards → CIE94 perceptual adaptive palette discovery → local-neighbor sub-pixel AA unmixing (`0.5` alpha, zero 3rd-color halos) → Numba `@njit(nogil=True)` MDL Dynamic Programming (`L`/`A`/`C` primitives) + G2 curvature-energy fairing.
+- **Monochrome pipeline:** Sub-pixel Marching Squares + Dual-Contouring corner sharpening (`L1 ∩ L2`) + Numba MDL DP (`L`/`A`/`C`) + G2 fairing.
+- **Verified baseline metrics:**
+  - Color 50-icon sheets: `match ≈ 0.985–0.988` (`sea_animals.svg`: `match=0.9879`, `825.3 KB`; `candy.svg`: `match=0.9854`, `785.5 KB`).
+  - Monochrome complex sheet (`australia-icon.jpeg`): `13.96s`, `match=0.9904`, `240.6 KB`.
+  - Regression & API tests: `22/22` in `test_segment.py`, `5/5` in `engine.test_engine`.
+
+---
+
+## Roadmap Summary
+
+| Phase | Goal | Effort | External Cost | Key Deliverable | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Phase 0** | Lock quality fixes & regression suite | 30 min | \$0 | Beluga/Shark/Shrimp/Candy fixes, `ROADMAP.md`, 22 regression tests | **Complete** |
+| **Phase 1** | Auto 20x worst-spot QA & fast self-critic | 1–2 days | \$0 | `tools/qa_20x_audit.py` + `< 200 ms` deterministic self-repair pass | **Next** |
+| **Phase 2** | Custom Vector-Clean 4x Restorer (ONNX) | 3–5 days | ~\$10–\$20 GPU | Synthetic SVG→JPEG dataset + NAFNet/SPAN ONNX model replacing anime GAN | Planned |
+| **Phase 3** | Vectorizer.AI-grade smoothness & priors | 3–5 days | \$0 | 1x pixel-edge Bezier loss + parallel/arc/ellipse/symmetry snapping (`30–40%` fewer nodes) | Planned |
+| **Phase 4** | Rust (`PyO3` + `Rayon`) native core | 5–7 days | \$0 | Compiled Rust core: 50-icon color sheet in **8–15s** on KVM 4 (`16 GB` RAM) | Planned |
+
+---
+
+## Phase 0 — Quality Hardening & Regression Lock (Complete)
+
+- [x] **Pale-pastel fidelity (`#05 Beluga`):** Normalized vector-coverage `alpha_raw_p` bleach rescue (`med < 65`), `d_jump` color guard, pastel-aware CIE94 clustering (`eff_merge_de=5.2`), and large-shading protection in `simplify_regions` (keeps chest shadow separate from rear flipper and eliminates V-cleft sawtooth fangs).
+- [x] **Thin-appendage unification (`#24 Prawn` & `#25 Shrimp`):** Foreground-safe `clean_labels`, thin-stroke palette preservation in `region_colors`, narrow bright-bay opening (`bay_narrow`), bright-bubble overshoot repair (`bhall_core`), and two-pass `unify_thin_appendages`.
+- [x] **Two-tone pastel belly & high-contrast AA slivers (`#06 Shark`):** Two-tone pastel-fill bleach rescue (`raw_diff_c >= 38`, `alpha_raw_p >= 0.62`), `raw_diff_c < 36` `glow` guard, and `32.0` high-contrast AA tolerance in `absorb_halos`.
+- [x] **Warm dark-chocolate outline vs dark-brown fill (`Candy #43` & `#50`):** Area-weighted dark-ink cluster merging under AI mode (`p35` eroded interior), eliminating black-outline label flips and jagged spikes; interior dark-chroma hallucination guard removing phantom maroon nose spots.
+- [x] **Mouth cleft & curve smoothness (`#45 Parrotfish` + all chains):** Luminance-consistent `cleft_bleed` clamp and unified `fit_chain`/`fit_loop` curve fairing (`de_notch` + G2 energy weight) on both interior and exterior boundaries.
+- [x] **Studio UI polish:** Crisp native-resolution zoomed `<svg>` rendering, z-index layering (`CanvasLoupe` `z-10` under HUD `z-20`), `clientLeft`/`clientTop` border offset fix, and post-zoom loupe sync.
+- [x] **Regression lock:** Added automated unit tests in `test_segment.py` and synced production + standalone repositories.
+
+---
+
+## Phase 1 — Automated 20x Worst-Spot QA & Fast Algorithmic Self-Critic (Next)
+
+**Effort:** 1–2 days | **Cost:** \$0
+
+1. **Automated 20x Worst-Spot Audit (`tools/qa_20x_audit.py`):**
+   - Renders every vectorized test sheet via `resvg_py`, computes per-pixel `|Rendered SVG - Original|` error maps, automatically crops the worst 6–10 high-error regions across all icons, and stitches a **20x side-by-side Raw 1x vs SVG comparison sheet**.
+   - Enables rapid visual root-cause sweeps without manual hunting.
+2. **In-Engine Deterministic Self-Critic (`< 200 ms`, no LLM):**
+   - Lightweight local raster check inside `build_planar.py` after component vectorization to flag and locally repair sudden solid-foreground dropouts, orphaned micro-slivers, or high local MAE patches before final SVG assembly.
+3. **Golden Benchmark Corpus:**
+   - Curated multi-category test suite covering flat icon sheets, pastel illustrations, thick dark-outlined stickers, clean logos, and sharp typography with automated CI metrics tracking (`MAE`, path count, file bytes, elapsed ms).
+
+---
+
+## Phase 2 — Purpose-Built Vector-Clean 4x Restorer ONNX
+
+**Effort:** 3–5 days | **Cost:** ~\$10–\$20 (rented training GPU)
+
+Replacing `realesrgan-x4plus-anime` eliminates the root cause of ~80–90% of vectorization artifacts (hallucinated outlines, pastel bleaching, dark-chroma spots, swallowed 1px filaments):
+
+1. **Synthetic Vector Training Pipeline:**
+   - Render `30,000–100,000` clean open-source SVGs (Twemoji, OpenMoji, Noto Emoji, Iconify, Wikimedia flat SVGs) into crisp 4x flat ground-truth targets.
+   - Generate realistic degraded 1x inputs via downscaling + random JPEG compression (`Q=55..95`) + 4:2:0 chroma subsampling + subtle anti-aliasing/blur.
+2. **Compact Restorer Architecture & ONNX Deployment:**
+   - Train a lightweight **NAFNet / SPAN** super-resolution & de-JPEG model in PyTorch specifically for flat vector edges, hard corners, thin filaments, and clean solid interiors.
+   - Export to **ONNX Runtime** (int8/fp16/fp32 CPU/GPU fast path) as a drop-in replacement for `ai_upscale_sheet` in `engine/segment.py`.
+
+---
+
+## Phase 3 — Vectorizer.AI-Grade Curve Smoothness & Geometric Priors
+
+**Effort:** 3–5 days | **Cost:** \$0
+
+Move beyond purely discrete mask-contour fitting in `planar.py` and `curve_solver.py`:
+
+1. **Direct 1x Analytical Raster-Coverage Optimization:**
+   - Refine Bezier/Arc control points against sub-pixel anti-aliased edge coverage from the original 1x image, rather than locking tightly to 4x discrete pixel-crack polylines.
+2. **Geometric Priors & Shape Snapping:**
+   - Parallel stroke thickness uniformity (e.g., uniform basket handles and ribbons).
+   - Rounded-rectangle, circle, ellipse, and symmetric lobe fitting across shared regions.
+   - Global G2 curvature-energy minimization targeting `30–40%` fewer Bezier nodes with cleaner Illustrator edits.
+
+---
+
+## Phase 4 — Rust (`PyO3` + `Rayon`) Native Core
+
+**Effort:** 5–7 days | **Cost:** \$0
+
+1. **Native Core Port:**
+   - Port CPU-bound stages (`segment.py` unmixing/labeling + `planar.py` chain graph + `curve_solver.py` DP & G2 least-squares) into a compiled **Rust** extension (`tracecraft_core`) exposed to Python/FastAPI via **PyO3**, using **Rayon** for lock-free multi-core icon parallelism.
+2. **Production Target on KVM 4 (`4 vCPU / 16 GB RAM`):**
+   - Full 50-icon color sheet in **8–15 seconds** (down from ~85s), with ~70% lower peak memory footprint and seamless fallback compatibility with the FastAPI worker (`engine/api.py`).
