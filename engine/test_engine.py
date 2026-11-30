@@ -623,6 +623,216 @@ class TestTraceCraftEngineV4(unittest.TestCase):
             asyncio.run(_call_big())
         self.assertEqual(ctx.exception.status_code, 413)
 
+    def test_phase6_jpeg420_dark_seam_and_minor_shade_merge(self) -> None:
+        from . import planar as PL
+        from . import segment as SEG
+
+        # Build a 40x40 1x crop + 160x160 4x image replicating:
+        # - Black outline #050505 bgr=(5,5,5)
+        # - Cream Mummy bandage fill #f9eac3 bgr=(195,234,249)
+        # - Thin (3 4x-px) JPEG-4:2:0 blue-depleted olive seam #5a4722 bgr=(34,71,90) inside cream
+        # - Low-chroma dark-maroon patch #28141e bgr=(30,20,40) adjacent to black outline
+        # - Thick (28x28 4x-px) rich dark-chocolate fill #763a22 bgr=(34,58,118) that MUST stay separate
+        up_4x = np.full((160, 160, 3), 255, np.uint8)
+        up_4x[16:144, 16:144] = (5, 5, 5)
+        up_4x[24:136, 24:136] = (195, 234, 249)
+        # Interior thin 4:2:0 olive seam inside cream bandage + touching black border
+        up_4x[52:55, 24:104] = (34, 71, 90)
+        # Low-chroma dark-maroon patch (#352629) touching black border (L~16.5, ch~6.8)
+        up_4x[24:50, 24:54] = (41, 38, 53)
+        # Thick rich dark chocolate square (#763a22, L~31.7, ch~32) separated by cream
+        up_4x[90:124, 90:124] = (34, 58, 118)
+
+        crop_1x = cv2.resize(up_4x, (40, 40), interpolation=cv2.INTER_AREA)
+        L, pal, den, _ = SEG.segment_sticker(crop_1x, up_4x=up_4x)
+        _, _, regs = PL.planar_group(
+            L,
+            pal[:, ::-1],
+            S=SEG.SCALE,
+            err=0.95,
+            smooth=24,
+            den=den,
+            return_regions=True,
+            snap_tol=16.0,
+            merge_tol=14.5,
+            simplify=50e3,
+            max_dc=70.0,
+            prim_tol=0.32,
+            halo_clean=True,
+            raw_crop=crop_1x,
+            pad=8,
+        )
+
+        rgbs = [
+            np.array([int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)], dtype=np.float32)
+            for h, area in regs
+            if area >= 16
+        ]
+        # 1. Thin JPEG-4:2:0 olive seam #5a4722 (rgb 90, 71, 34) MUST NOT survive as its own color
+        olive_rgb = np.array([90.0, 71.0, 34.0], dtype=np.float32)
+        self.assertTrue(
+            all(float(np.linalg.norm(c - olive_rgb)) >= 30.0 for c in rgbs),
+            f"Expected thin olive 4:2:0 seam merged away, got region colors: {regs}",
+        )
+        # 2. Black #050505 and low-chroma dark maroon #28141e MUST unify into ONE dark ink (Y < 35)
+        dark_inks = [c for c in rgbs if (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) < 35.0]
+        self.assertEqual(
+            len(dark_inks),
+            1,
+            f"Expected exactly 1 unified dark ink, got {len(dark_inks)}: {regs}",
+        )
+        # 3. Rich dark chocolate fill #763a22 (rgb 118, 58, 34) MUST stay intact and separate
+        choc_rgb = np.array([118.0, 58.0, 34.0], dtype=np.float32)
+        self.assertTrue(
+            any(float(np.linalg.norm(c - choc_rgb)) < 20.0 for c in rgbs),
+            f"Expected rich dark chocolate fill #763a22 preserved separately, got: {regs}",
+        )
+
+    def test_phase6_consolidate_colors_lab_hue_and_seam_guard(self) -> None:
+        from . import build_planar as BP
+
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'
+            '<path stroke="SEAM:#000000:#352629" fill="none" d="M0 0L10 0"/>'
+            '<path stroke="SEAM:#d7eef7:#c0e2f2" fill="none" d="M20 0L30 0"/>'
+            '<path fill="#ff7d11" d="M0 0"/>'
+            '<path fill="#eb7c20" d="M1 0"/>'
+            '<path fill="#fdce17" d="M2 0"/>'
+            '<path fill="#fec32f" d="M3 0"/>'
+            '<path fill="#000000" d="M4 0"/>'
+            '<path fill="#28141e" d="M5 0"/>'
+            '<path fill="#352629" d="M6 0"/>'
+            '<path fill="#351313" d="M6 1"/>'
+            '<path fill="#ed8440" d="M6 2"/>'
+            '<path fill="#fa872b" d="M6 3"/>'
+            '<path fill="#e79659" d="M6 4"/>'
+            '<path fill="#763a22" d="M7 0"/>'
+            '<path fill="#d7eef7" d="M8 0"/>'
+            '<path fill="#c0e2f2" d="M9 0"/>'
+            '<path fill="#cbe8f6" d="M10 0"/>'
+            '<path fill="#cbf3e0" d="M11 0"/>'
+            '</svg>'
+        )
+        regions = [
+            ("#000000", 44000),
+            ("#ff7d11", 40000),
+            ("#ed8440", 20000),
+            ("#28141e", 16000),
+            ("#fa872b", 15000),
+            ("#d7eef7", 12000),
+            ("#e79659", 12000),
+            ("#fdce17", 8000),
+            ("#eb7c20", 5000),
+            ("#cbe8f6", 5000),
+            ("#cbf3e0", 5000),
+            ("#c0e2f2", 4000),
+            ("#352629", 3700),
+            ("#763a22", 3000),
+            ("#fec32f", 2000),
+            ("#351313", 900),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertIn(cmap["#eb7c20"], ("#ff7d11", "#fa872b"))
+        self.assertEqual(cmap["#fec32f"], "#fdce17")
+        self.assertEqual(cmap["#28141e"], "#000000")
+        self.assertEqual(cmap["#352629"], "#000000")
+        self.assertEqual(cmap["#351313"], "#000000")
+        self.assertEqual(cmap["#fa872b"], "#fa872b")
+        self.assertEqual(cmap["#e79659"], "#e79659")
+        self.assertEqual(cmap["#763a22"], "#763a22")
+        self.assertEqual(cmap["#c0e2f2"], "#c0e2f2")
+        self.assertNotEqual(cmap["#cbe8f6"], cmap["#cbf3e0"])
+
+    def test_phase6_rounded_rect_locks_straight_walls_without_flattening_circles(self) -> None:
+        from . import planar as PL
+
+        # 1. Rounded rectangle at 4x scale (180x136 box, corner radius r=24 4x-px = 6 1x-px; walls are 88 & 132 4x-px)
+        # Note: corners are smooth G1 rounded arcs (turning < 54 deg), so fit_loop sees 0 hard corners!
+        S = 4
+        L_rect = np.full((176, 240), -1, np.int32)
+        yy, xx = np.mgrid[0:176, 0:240]
+        qx = np.abs(xx - 120.0) - (90.0 - 24.0)
+        qy = np.abs(yy - 88.0) - (68.0 - 24.0)
+        sdf = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - 24.0
+        L_rect[sdf <= 0.0] = 0
+
+        chains = PL.extract_chains(L_rect)
+        PL.subpixel_refine_chains(chains)
+        segs = PL.fit_loop(
+            chains[0]["pts"],
+            err=0.95,
+            smooth=24,
+            max_dev=1.4,
+            fair=True,
+            S=S,
+            mdl_solver=True,
+            line_tol=0.10,
+            arc_tol=0.14,
+        )
+        self.assertGreaterEqual(len(segs), 8)
+        # Loop closure
+        self.assertLess(float(np.hypot(*(segs[0][0] - segs[-1][3]))), 1e-4)
+
+        # Must have 4 long straight H/V walls (>= 18 1x-px = 72 4x-px) with < 0.05 4x-px sag and exact axis alignment
+        straight_hv = []
+        for s in segs:
+            ch = s[3] - s[0]
+            L = float(np.hypot(*ch))
+            if L < 18.0 * S:
+                continue
+            nn = np.array([-ch[1], ch[0]]) / L
+            dev = max(abs(float((s[1] - s[0]) @ nn)), abs(float((s[2] - s[0]) @ nn)))
+            if dev < 0.05 and (abs(ch[0]) < 1e-6 or abs(ch[1]) < 1e-6):
+                straight_hv.append((L, dev))
+        self.assertGreaterEqual(
+            len(straight_hv),
+            4,
+            f"Expected 4 crisp straight H/V walls on rounded rect, got {len(straight_hv)}: "
+            + str([(round(float(np.hypot(*(s[3] - s[0]))), 1), round(float(s[3][0] - s[0][0]), 2), round(float(s[3][1] - s[0][1]), 2)) for s in segs]),
+        )
+
+        # Check G1 join smoothness between consecutive segments
+        for k in range(len(segs)):
+            c1, c2 = segs[k], segs[(k + 1) % len(segs)]
+            v1 = c1[3] - c1[2]
+            v2 = c2[1] - c2[0]
+            n1, n2 = float(np.hypot(*v1)), float(np.hypot(*v2))
+            if n1 > 1e-4 and n2 > 1e-4:
+                dot = float((v1 / n1) @ (v2 / n2))
+                self.assertGreater(dot, 0.985, f"Expected G1 smooth join at rounded rect corner, got dot={dot:.4f}")
+
+        # 2. Open U-shaped chain with straight interior horizontal wall & fixed junction endpoints
+        pts_u = chains[0]["pts"][:-1]
+        # Take a sub-arc spanning top-left corner + top wall + top-right corner
+        min_y_idx = int(np.argmin(pts_u[:, 1]))
+        half = len(pts_u) // 3
+        rolled = np.roll(pts_u, -((min_y_idx - half // 2) % len(pts_u)), axis=0)[:half]
+        segs_open = PL.fit_chain(
+            rolled, err=0.95, smooth=24, max_dev=1.4, S=S, fair=True, mdl_solver=True, line_tol=0.10, arc_tol=0.14
+        )
+        self.assertLess(float(np.hypot(*(segs_open[0][0] - rolled[0]))), 1e-6)
+        self.assertLess(float(np.hypot(*(segs_open[-1][3] - rolled[-1]))), 1e-6)
+
+        # 3. Circle protection: radius R = 25 1x-px (100 4x-px) MUST NOT emit long straight segments
+        L_circ = np.full((260, 260), -1, np.int32)
+        cy, cx = np.mgrid[0:260, 0:260]
+        L_circ[(cx - 130.0) ** 2 + (cy - 130.0) ** 2 <= 100.0 ** 2] = 0
+        c_chains = PL.extract_chains(L_circ)
+        PL.subpixel_refine_chains(c_chains)
+        c_segs = PL.fit_loop(
+            c_chains[0]["pts"], err=0.95, smooth=24, max_dev=1.4, fair=True, S=S, mdl_solver=True, line_tol=0.10, arc_tol=0.14
+        )
+        long_lines = []
+        for s in c_segs:
+            ch = s[3] - s[0]
+            L = float(np.hypot(*ch))
+            if L >= 5.0 * S:
+                nn = np.array([-ch[1], ch[0]]) / L
+                dev = max(abs(float((s[1] - s[0]) @ nn)), abs(float((s[2] - s[0]) @ nn)))
+                if dev < 0.05 * S:
+                    long_lines.append((L, dev))
+        self.assertEqual(len(long_lines), 0, f"Circle should never be flattened into straight lines: {long_lines}")
+
 
 if __name__ == "__main__":
     unittest.main()

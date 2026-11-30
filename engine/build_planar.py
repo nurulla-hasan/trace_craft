@@ -185,11 +185,11 @@ def _resolve_seam_tokens(svg, cmap=None):
     return re.sub(r'stroke="SEAM:(#[0-9a-fA-F]{6}):(#[0-9a-fA-F]{6})"', repl, svg)
 
 
-def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=6.5, max_rgb=24.0, dark_rgb=16.0, neutral_ch=9.0):
-    """Sheet-level palette in CIE76 Lab with a hard RGB ceiling (largest-area representative, zero centroid drift).
-    - Prevents vivid oranges/greens/tans from ever collapsing into wrong hues/saturations (e.g. owl tan -> orange).
-    - Keeps jet-black outlines crisp (`dark_de`/`dark_rgb` tight bound) and dark-brown eyes separate.
-    - Neutral-chroma guard prevents greys (e.g. Frankenstein's shirt) from drifting into teal/green.
+def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, dark_rgb=17.0, neutral_ch=9.0):
+    """Sheet-level palette in CIE76 Lab with hue, chroma & internal-seam guards (largest-area representative).
+    - Consolidates cross-icon near-duplicate same-hue fills (`de < 11.2, dh <= 6.5, dRGB < 26.8`) & minor tail shades when not separated by an internal seam.
+    - Unifies sheet-wide low-chroma near-black inks (`L < 13.5 & ch < 21` or `L < 18.5 & ch < 16.5`) while keeping dark brown/purple/navy fills separate.
+    - Keeps intentional internal two-tone cel-shading (`SEAM:#c1:#c2`) and cross-hue pastels crisp and distinct.
     - Returns `(svg_with_consolidated_fills_and_synced_seams, cmap)`."""
     agg = {}
     for h, a in regions:
@@ -198,29 +198,61 @@ def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=6.5, max_rgb=24.0, 
     hexes = sorted(agg, key=lambda h: -agg[h])
     if not hexes:
         return _resolve_seam_tokens(svg), {}
+    seam_pairs = set()
+    for c1, c2 in re.findall(r'stroke="SEAM:(#[0-9a-fA-F]{6}):(#[0-9a-fA-F]{6})"', svg):
+        h1, h2 = c1.lower(), c2.lower()
+        seam_pairs.add((h1, h2) if h1 <= h2 else (h2, h1))
     bgr_u8 = np.array([[int(h[i:i + 2], 16) for i in (5, 3, 1)] for h in hexes], np.uint8)
     rgbf = bgr_u8[:, ::-1].astype(float)
     lab = SEG.bgr_to_lab_f32(bgr_u8.reshape(-1, 1, 3)).reshape(-1, 3)
     ch = np.hypot(lab[:, 1], lab[:, 2])
-    reps = []  # (lab_vec, rgb_vec, chroma, hex)
+    hues = np.degrees(np.arctan2(lab[:, 2], lab[:, 1]))
+    reps = []  # (lab_vec, rgb_vec, chroma, hue_deg, hex)
     cmap = {}
+
+    def _is_ink(lv, cv):
+        return (float(lv[0]) < 13.5 and cv < 21.0) or (float(lv[0]) < 18.5 and cv < 16.5)
+
     for i, h in enumerate(hexes):
-        li, ci_rgb, chi = lab[i], rgbf[i], float(ch[i])
+        li, ci_rgb, chi, hi = lab[i], rgbf[i], float(ch[i]), float(hues[i])
+        area_i = agg[h]
+        ink_i = _is_ink(li, chi)
         best = None
-        for rl, r_rgb, rch, rh in reps:
-            if (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
-                continue
-            is_dk = min(float(li[0]), float(rl[0])) < 24.0
-            t_de = dark_de if is_dk else de_tol
-            t_rgb = dark_rgb if is_dk else max_rgb
+        for rl, r_rgb, rch, rhue, rh in reps:
+            ink_r = _is_ink(rl, rch)
             d_rgb = float(np.linalg.norm(ci_rgb - r_rgb))
+            d_de = float(np.linalg.norm(li - rl))
+            if de_tol >= 6.0 and ink_i and ink_r:
+                t_de, t_rgb = 23.0, 80.0
+            elif ink_i or ink_r or min(float(li[0]), float(rl[0])) < 24.0:
+                if (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
+                    continue
+                t_de, t_rgb = dark_de, dark_rgb
+            else:
+                if (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
+                    continue
+                pair_key = (h, rh) if h <= rh else (rh, h)
+                shares_seam = pair_key in seam_pairs
+                dh = abs((hi - rhue + 180.0) % 360.0 - 180.0)
+                ch_ratio = min(chi, rch) / max(chi, rch, 1e-6)
+                dL = abs(float(li[0] - rl[0]))
+                if de_tol >= 6.0 and (not shares_seam):
+                    if chi >= 14.0 and rch >= 14.0 and dh <= 6.5 and ch_ratio >= 0.86 and dL <= 7.5:
+                        t_de, t_rgb = max(de_tol, 11.2), max(max_rgb, 26.8)
+                    elif area_i < 1200 and chi >= 12.0 and rch >= 12.0 and dh <= 15.0 and ch_ratio >= 0.78 and dL <= 9.5:
+                        t_de, t_rgb = max(de_tol, 13.2), max(max_rgb, 28.0)
+                    elif area_i < 400 and ((chi < 12.0 and rch < 12.0) or dh <= 22.0):
+                        t_de, t_rgb = max(de_tol, 16.5), max(max_rgb, 34.0)
+                    else:
+                        t_de, t_rgb = de_tol, max_rgb
+                else:
+                    t_de, t_rgb = de_tol, max_rgb
             if d_rgb >= t_rgb:
                 continue
-            d_de = float(np.linalg.norm(li - rl))
             if d_de < t_de and (best is None or d_de < best[0]):
                 best = (d_de, rh)
         if best is None:
-            reps.append((li, ci_rgb, chi, h)); cmap[h] = h
+            reps.append((li, ci_rgb, chi, hi, h)); cmap[h] = h
         else:
             cmap[h] = best[1]
     svg = re.sub(r'fill="(#[0-9a-fA-F]{6})"', lambda mm: f'fill="{cmap.get(mm.group(1).lower(), mm.group(1))}"', svg)
@@ -329,7 +361,7 @@ def _solve_component_v2(task):
     return idx, f'<g id="icon-{idx:02d}" transform="translate({x0-8},{y0-8})">{g}</g>', regs, critic_stats
 
 
-def vectorize_array(img, segmenter='v2', ai_upscale=True, ai_model='auto', err=0.95, smooth=24, fill_tol=0, ink_tol=0, seeds=(1, 2, 3), rows=5, cols=10, palette_k=0, palette_tol=0.0, palette_de=8.5, regions_out=None, snap_tol=16.0, merge_tol=12.0, simplify=50e3, line_tol=0.08, arc_tol=0.12, quad_tol=0.16, max_dev=1.4, max_dc=70.0, prim_tol=0.32, halo_clean=True, pre_path=None, auto_mono=True, force_mono=False, universal_split=True, subpixel=True, mdl_solver=True, workers=0, up_sheet_cache=None, include_bg=True, **override):
+def vectorize_array(img, segmenter='v2', ai_upscale=True, ai_model='auto', err=0.95, smooth=24, fill_tol=0, ink_tol=0, seeds=(1, 2, 3), rows=5, cols=10, palette_k=0, palette_tol=0.0, palette_de=8.5, regions_out=None, snap_tol=16.0, merge_tol=13.0, simplify=50e3, line_tol=0.08, arc_tol=0.12, quad_tol=0.16, max_dev=1.4, max_dc=70.0, prim_tol=0.32, halo_clean=True, pre_path=None, auto_mono=True, force_mono=False, universal_split=True, subpixel=True, mdl_solver=True, workers=0, up_sheet_cache=None, include_bg=True, **override):
     """Vectorize an in-memory BGR uint8 ndarray -> `(svg_str, meta_dict)`."""
     H, W = img.shape[:2]
 
@@ -468,7 +500,7 @@ def build(src_path, dst_path, **kwargs):
 
 # presets:   FAITHFUL = follows the source closely;  CLEAN = Precision Smart Path A (Sub-pixel + Global MDL + G2 + Auto-Mono)
 FAITHFUL = dict(segmenter='v2', ai_upscale=True, err=0.65, smooth=12, simplify=0.0, snap_tol=8.0, merge_tol=8.0, line_tol=0.08, arc_tol=0.12, quad_tol=0.14, max_dev=1.0, max_dc=70.0, prim_tol=0.0, halo_clean=False, palette_de=3.5, palette_k=0, palette_tol=0.0, ink_tol=0, subpixel=True, mdl_solver=True)
-CLEAN = dict(segmenter='v2', ai_upscale=True, err=0.95, smooth=24, simplify=50e3, snap_tol=16.0, merge_tol=12.0, line_tol=0.10, arc_tol=0.14, quad_tol=0.22, max_dev=1.4, max_dc=70.0, prim_tol=0.32, halo_clean=True, palette_de=8.8, palette_k=0, palette_tol=0.0, ink_tol=0, subpixel=True, mdl_solver=True)
+CLEAN = dict(segmenter='v2', ai_upscale=True, err=0.95, smooth=24, simplify=50e3, snap_tol=16.0, merge_tol=13.0, line_tol=0.10, arc_tol=0.14, quad_tol=0.22, max_dev=1.4, max_dc=70.0, prim_tol=0.32, halo_clean=True, palette_de=8.8, palette_k=0, palette_tol=0.0, ink_tol=0, subpixel=True, mdl_solver=True)
 
 
 if __name__ == '__main__':

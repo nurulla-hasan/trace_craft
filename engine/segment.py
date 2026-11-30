@@ -695,14 +695,12 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
     W = [float(counts[i]) for i in order if counts[i] > 0]
 
     def _is_dark_ink(lab_c):
-        # On AI-restored 4x images, JPEG 4:2:0 chroma bleed is already removed: ONLY true ink (L < 12.0) is dark ink!
-        # Rich dark-brown / dark-purple fills (L in [14..26], e.g. chocolate squares, sugar-skull eyes, bat wings,
-        # basket handles, chimney bricks) stay 100% SEPARATE from black/chocolate outlines!
-        if is_ai:
-            return lab_c[0] < 12.0
-        # Non-AI fallback: also merge JPEG 4:2:0 chroma-bled dark outlines (L < 22 & high bleed chroma > 18).
+        # Unify true ink (L < 13.5) and low-chroma near-black charcoal/maroon ink (L < 19.0, ch < 16.0),
+        # while keeping rich dark-brown / dark-purple chromatic fills (e.g. #763a22 L=31.7 ch=32, #413545 L=23.6) separate.
         ch = float(np.hypot(lab_c[1], lab_c[2]))
-        return (lab_c[0] < 14.0) or (lab_c[0] < 22.0 and ch > 18.0)
+        if is_ai:
+            return (lab_c[0] < 13.5) or (lab_c[0] < 19.0 and ch < 16.0)
+        return (lab_c[0] < 14.0) or (lab_c[0] < 22.0 and ch > 18.0) or (lab_c[0] < 19.0 and ch < 16.0)
 
     def _merge_clusters(C, W):
         # Greedy perceptual CIE94 agglomerative merging (closest pair first)
@@ -742,13 +740,13 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
             if best is None:
                 break
             _, a, b, is_dark = best
-            if is_dark and not is_ai:
-                # Keep the darker, less chroma-polluted ink shade so outlines stay crisp jet-black!
+            if is_dark:
+                # Keep the darker, less chroma-polluted ink shade so outlines stay crisp jet-black
                 ca = float(np.hypot(C[a][1], C[a][2])); cb = float(np.hypot(C[b][1], C[b][2]))
                 score_a = C[a][0] + 0.35 * ca; score_b = C[b][0] + 0.35 * cb
                 C[a] = C[a] if score_a <= score_b else C[b]
                 W[a] += W[b]
-            elif is_dark or W[b] >= 0.25 * W[a]:
+            elif W[b] >= 0.25 * W[a]:
                 C[a] = (C[a] * W[a] + C[b] * W[b]) / (W[a] + W[b])
                 W[a] += W[b]
             else:
@@ -847,7 +845,7 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                             if float(np.linalg.norm(med_bgr - proj)) < 25.0:
                                 is_aa_blob = True
                                 break
-                if (not is_aa_blob) and has_dark_ink and c_ink_bgr is not None and float(med_p[0]) < 52.0:
+                if (not is_aa_blob) and has_dark_ink and c_ink_bgr is not None and float(med_p[0]) < 56.0:
                     for ia in adj_c:
                         if float(C_arr[ia][0]) <= float(med_p[0]) + 8.0:
                             continue
@@ -856,9 +854,9 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                         if ab2 < 45.0 * 45.0:
                             continue
                         al = float(np.clip(((med_bgr - c_bgr[ia]) @ ab) / ab2, 0.0, 1.0))
-                        if 0.10 < al < 0.92:
+                        if 0.08 < al < 0.92:
                             proj = c_bgr[ia] + al * ab
-                            if float(np.linalg.norm(med_bgr - proj)) < 26.0:
+                            if float(np.linalg.norm(med_bgr - proj)) < 36.0:
                                 is_aa_blob = True
                                 break
                 if is_aa_blob:
@@ -958,7 +956,11 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
             xk1 = min(W_l, int(xs_k[mk].max()) + 5)
             sub_lbl = seed_lbl[yk0:yk1, xk0:xk1]
             sub_m = (sub_lbl == k)
-            ring = (cv2.dilate(sub_m.astype(np.uint8), k_dil) > 0) & (~sub_m) & (sub_lbl >= 0)
+            ring_all = (cv2.dilate(sub_m.astype(np.uint8), k_dil) > 0) & (~sub_m)
+            bg_ring_frac = 0.0
+            if mask is not None and ring_all.any():
+                bg_ring_frac = float((~mask[yk0:yk1, xk0:xk1][ring_all]).sum()) / float(ring_all.sum())
+            ring = ring_all & (sub_lbl >= 0)
             adj_ids: set[int] = set()
             if ring.any():
                 u_a, c_a = np.unique(sub_lbl[ring], return_counts=True)
@@ -971,7 +973,7 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                 for jj in range(ii + 1, len(cands)):
                     ib = cands[jj]
                     both_adj = (ia in adj_ids) and (ib in adj_ids)
-                    ink_adj = ((ia in adj_ids) and is_dark_k[ib]) or ((ib in adj_ids) and is_dark_k[ia])
+                    ink_adj = (bg_ring_frac < 0.20) and (((ia in adj_ids) and is_dark_k[ib]) or ((ib in adj_ids) and is_dark_k[ia]))
                     if not (both_adj or ink_adj):
                         continue
                     ab = c_bgr_k[ib] - c_bgr_k[ia]
@@ -981,7 +983,14 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                     al = float(np.clip(((c_bgr_k[k] - c_bgr_k[ia]) @ ab) / ab2, 0.0, 1.0))
                     if 0.08 < al < 0.92:
                         perp = float(np.linalg.norm(c_bgr_k[k] - (c_bgr_k[ia] + al * ab)))
-                        if perp < 24.0:
+                        is_dark_valley = (
+                            ink_adj
+                            and bg_ring_frac < 0.20
+                            and p90_r[k] < 3.8
+                            and max(float(C_arr_kept[ia][0]), float(C_arr_kept[ib][0])) > 62.0
+                        )
+                        perp_thr = 36.0 if is_dark_valley else 25.0
+                        if perp < perp_thr:
                             active.discard(k)
                             pruned = True
                             break

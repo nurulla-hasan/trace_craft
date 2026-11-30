@@ -381,6 +381,12 @@ def fit_mdl_dp(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.13, arc_t
             top_k = np.argsort(-curv)[:10] + 1
             for idx in top_k:
                 cand.add(int(idx))
+            if S >= 2.0 and len(curv) >= 2:
+                d_curv = np.abs(np.diff(curv))
+                top_tr = np.argsort(-d_curv)[:6]
+                for idx_t in top_tr:
+                    cand.add(int(idx_t) + 1)
+                    cand.add(int(idx_t) + 2)
         nodes = sorted(cand)
 
     K = len(nodes)
@@ -917,6 +923,217 @@ def solve_smooth_span(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.14
     if flip:
         segs = [c[::-1].copy() for c in segs[::-1]]
     return segs
+
+
+def _scan_locked_straight_runs(Q_scan, S=4.0, closed_loop=False):
+    """Detect maximal straight wall runs on lightly denoised polyline `Q_scan` BEFORE long-range Taubin.
+
+    Uses a strict sagitta & estimated-radius guard (`R_est >= 40*S`, `|mid_sag| <= 0.075*S`) so smooth
+    circles and ovals are NEVER flattened, while genuine straight borders flanking rounded corners lock crisp.
+    Returns list of `(i0_trimmed, i1_trimmed, centroid, unit_dir)` ordered along `Q_scan`."""
+    m = len(Q_scan)
+    if m < 10:
+        return []
+    max_err = 0.12 * S
+    max_mid_sag = 0.075 * S
+    min_radius = 40.0 * S
+    sin_2deg = float(np.sin(np.radians(2.0)))
+    runs = []
+    i = 0
+    while i <= m - 5:
+        best = None
+        j = i + 4
+        while j < m:
+            sub = Q_scan[i:j + 1]
+            ch = sub[-1] - sub[0]
+            chL = float(np.hypot(ch[0], ch[1]))
+            if chL < 1e-6:
+                j += 1
+                continue
+            c_tls, u_tls, err_tls = _fit_line_tls(sub)
+            if err_tls > max_err:
+                break
+            sin_hv = min(abs(float(u_tls[0])), abs(float(u_tls[1])))
+            min_len = (7.5 * S) if sin_hv < sin_2deg else (8.5 * S)
+            if chL >= min_len:
+                n_tls = np.array([-u_tls[1], u_tls[0]], dtype=np.float64)
+                d_perp = (sub - c_tls) @ n_tls
+                q_mid = len(sub) // 2
+                lo_m = max(1, q_mid - max(1, len(sub) // 6))
+                hi_m = min(len(sub) - 1, q_mid + max(1, len(sub) // 6) + 1)
+                mid_sag = abs(float(np.median(d_perp[lo_m:hi_m]) - 0.5 * (d_perp[0] + d_perp[-1])))
+                r_est = (chL * chL) / max(8.0 * max(mid_sag, 1e-6), 1e-6)
+                if mid_sag <= max_mid_sag and r_est >= min_radius:
+                    best = (i, j, c_tls, u_tls)
+            j += 1
+        if best is not None:
+            bi0, bi1, _, _ = best
+            t0 = bi0 + (1 if (closed_loop or bi0 > 0) else 0)
+            t1 = bi1 - (1 if (closed_loop or bi1 < m - 1) else 0)
+            if t1 - t0 >= 3:
+                sub_t = Q_scan[t0:t1 + 1]
+                ch_t = sub_t[-1] - sub_t[0]
+                chL_t = float(np.hypot(ch_t[0], ch_t[1]))
+                c_t, u_t, err_t = _fit_line_tls(sub_t)
+                sin_hv_t = min(abs(float(u_t[0])), abs(float(u_t[1])))
+                min_trim = (6.5 * S) if sin_hv_t < sin_2deg else (7.5 * S)
+                if chL_t >= min_trim and err_t <= max_err:
+                    runs.append((t0, t1, c_t, u_t))
+                    i = t1 + 1
+                    continue
+        i += 1
+    return runs
+
+
+def _snap_run_axis_and_endpoints(runs, Q_raw, closed_loop=False):
+    """Snap near-H/V runs within 2 deg and compute exact endpoints keeping open ends FIXED."""
+    sin_2deg = float(np.sin(np.radians(2.0)))
+    m = len(Q_raw)
+    snapped = []
+    for i0, i1, c_tls, u_tls in runs:
+        fixed_start = (not closed_loop) and (i0 == 0)
+        fixed_end = (not closed_loop) and (i1 == m - 1)
+        u_eff = u_tls.copy()
+        c_eff = c_tls.copy()
+        if abs(float(u_eff[1])) < sin_2deg:
+            u_eff = np.array([1.0 if u_eff[0] >= 0.0 else -1.0, 0.0], dtype=np.float64)
+        elif abs(float(u_eff[0])) < sin_2deg:
+            u_eff = np.array([0.0, 1.0 if u_eff[1] >= 0.0 else -1.0], dtype=np.float64)
+        if fixed_start and not fixed_end:
+            c_eff = Q_raw[0].copy()
+        elif fixed_end and not fixed_start:
+            c_eff = Q_raw[-1].copy()
+        p_s = Q_raw[0].copy() if fixed_start else (c_eff + float((Q_raw[i0] - c_eff) @ u_eff) * u_eff)
+        p_e = Q_raw[-1].copy() if fixed_end else (c_eff + float((Q_raw[i1] - c_eff) @ u_eff) * u_eff)
+        u_final = _unit(p_e - p_s) if float(np.hypot(*(p_e - p_s))) > 1e-6 else u_eff
+        snapped.append((i0, i1, p_s, p_e, u_final))
+    return snapped
+
+
+def _fit_curved_gap(G_raw, p_start, p_end, u_prev, u_next, sm_c, md_c, err_c, S, lt_eff, at_eff, fw, mns):
+    """Smooth and fit an un-straight gap with optional G1 tangent alignment onto flanking straight runs."""
+    G = G_raw.copy()
+    G[0] = p_start
+    G[-1] = p_end
+    if len(G) < 3:
+        d = G[-1] - G[0]
+        return [np.array([G[0], G[0] + d / 3.0, G[0] + 2.0 * d / 3.0, G[-1]], dtype=np.float64)]
+    if len(G) >= 5 and sm_c > 0:
+        sm_g = min(sm_c, max(4, int(len(G) * 1.25)))
+        G = BF.taubin(G, sm_g, False, max_dev=md_c)
+        G[0] = p_start
+        G[-1] = p_end
+    k_t = min(3, len(G) - 1)
+    ta_nat = _unit(G[k_t] - G[0])
+    tb_nat = _unit(G[-1 - k_t] - G[-1])
+    ta = u_prev if (u_prev is not None and float(u_prev @ ta_nat) > 0.80) else ta_nat
+    tb = (-u_next) if (u_next is not None and float((-u_next) @ tb_nat) > 0.80) else tb_nat
+    if len(G) >= 8:
+        return solve_smooth_span(
+            G, ta, tb, err=err_c, S=S, allow_arcs=True,
+            line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20),
+            polish_g2=True, fair_weight=fw, max_node_shift=mns,
+        )
+    return BF.fit_cubic(G, ta, tb, err_c)
+
+
+def _fallback_smooth_fit(Q_w, sm_c, md_c, err_c, S, lt_eff, at_eff, fair_weight, max_node_shift, closed_loop):
+    """Shared fallback curve fit when no locked straight wall runs exist or polyline is short."""
+    Q_s = BF.taubin(Q_w, sm_c, closed_loop, max_dev=md_c)
+    if len(Q_w) < 10 and not closed_loop:
+        k_t = min(3, len(Q_s) - 1)
+        return BF.fit_cubic(Q_s, _unit(Q_s[k_t] - Q_s[0]), _unit(Q_s[-1 - k_t] - Q_s[-1]), err_c)
+    if closed_loop:
+        Qc = np.vstack([Q_s, Q_s[:1]])
+        t = _unit(Q_s[2 % len(Q_s)] - Q_s[-2])
+        ta, tb = t, -t
+    else:
+        Qc = Q_s
+        k_t = min(4, len(Q_s) - 1)
+        ta = _unit(Q_s[k_t] - Q_s[0])
+        tb = _unit(Q_s[-1 - k_t] - Q_s[-1])
+    return solve_smooth_span(
+        Qc, ta, tb, err=err_c, S=S, allow_arcs=True,
+        line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20),
+        polish_g2=True, fair_weight=fair_weight, max_node_shift=max_node_shift,
+    )
+
+
+def fit_span_locking_straight_runs(
+    Q_raw, sm_c, md_c, err_c, S=4.0, lt_eff=0.18, at_eff=0.20, fair_weight=0.12, max_node_shift=0.30, closed_loop=False
+):
+    """Fit a smooth polyline (or cornerless closed loop) while locking maximal straight walls BEFORE Taubin blurring."""
+    Q = np.asarray(Q_raw, dtype=np.float64)
+    m = len(Q)
+    if m < 10:
+        return _fallback_smooth_fit(Q, sm_c, md_c, err_c, S, lt_eff, at_eff, fair_weight, max_node_shift, closed_loop)
+
+    if not closed_loop:
+        p_s = (round(float(Q[0, 0]), 5), round(float(Q[0, 1]), 5))
+        p_e = (round(float(Q[-1, 0]), 5), round(float(Q[-1, 1]), 5))
+        flip = p_e < p_s
+        if p_e == p_s and m >= 3:
+            p_a = (round(float(Q[1, 0]), 5), round(float(Q[1, 1]), 5))
+            p_b = (round(float(Q[-2, 0]), 5), round(float(Q[-2, 1]), 5))
+            flip = p_b < p_a
+        Qw = Q[::-1].copy() if flip else Q.copy()
+    else:
+        flip = False
+        Qw = Q.copy()
+
+    Q_scan = BF.taubin(Qw, 3, closed_loop, max_dev=0.65)
+    runs = _scan_locked_straight_runs(Q_scan, S=S, closed_loop=closed_loop)
+
+    if not runs:
+        segs = _fallback_smooth_fit(Qw, sm_c, md_c, err_c, S, lt_eff, at_eff, fair_weight, max_node_shift, closed_loop)
+        return [c[::-1].copy() for c in segs[::-1]] if flip else segs
+
+    if closed_loop and runs[0][0] > 0:
+        shift_r = runs[0][0]
+        Qw = np.roll(Qw, -shift_r, axis=0)
+        Q_scan = np.roll(Q_scan, -shift_r, axis=0)
+        runs = [((i0 - shift_r) % m, (i1 - shift_r) % m, c, u) for i0, i1, c, u in runs]
+        runs = [(i0, i1, c, u) for i0, i1, c, u in runs if i1 >= i0]
+        if not runs:
+            return _fallback_smooth_fit(Qw, sm_c, md_c, err_c, S, lt_eff, at_eff, fair_weight, max_node_shift, True)
+
+    locked = _snap_run_axis_and_endpoints(runs, Qw, closed_loop=closed_loop)
+    out = []
+    if closed_loop:
+        n_l = len(locked)
+        for k in range(n_l):
+            i0, i1, p_s, p_e, u_k = locked[k]
+            d = p_e - p_s
+            out.append(np.array([p_s, p_s + d / 3.0, p_s + 2.0 * d / 3.0, p_e], dtype=np.float64))
+            nxt_i0, _, nxt_ps, _, u_nxt = locked[(k + 1) % n_l]
+            if k + 1 < n_l:
+                gap = Qw[i1:nxt_i0 + 1]
+            else:
+                gap = np.vstack([Qw[i1:], Qw[:nxt_i0 + 1]])
+            out.extend(_fit_curved_gap(gap, p_e, nxt_ps, u_k, u_nxt, sm_c, md_c, err_c, S, lt_eff, at_eff, fair_weight, max_node_shift))
+        return out
+
+    cur_idx = 0
+    cur_pt = Qw[0].copy()
+    u_prev = None
+    for i0, i1, p_s, p_e, u_k in locked:
+        if i0 > cur_idx:
+            out.extend(_fit_curved_gap(Qw[cur_idx:i0 + 1], cur_pt, p_s, u_prev, u_k, sm_c, md_c, err_c, S, lt_eff, at_eff, fair_weight, max_node_shift))
+        elif float(np.hypot(*(p_s - cur_pt))) > 1e-6:
+            d_b = p_s - cur_pt
+            out.append(np.array([cur_pt, cur_pt + d_b / 3.0, cur_pt + 2.0 * d_b / 3.0, p_s], dtype=np.float64))
+        d = p_e - p_s
+        out.append(np.array([p_s, p_s + d / 3.0, p_s + 2.0 * d / 3.0, p_e], dtype=np.float64))
+        cur_idx = i1
+        cur_pt = p_e
+        u_prev = u_k
+    if cur_idx < m - 1:
+        out.extend(_fit_curved_gap(Qw[cur_idx:], cur_pt, Qw[-1].copy(), u_prev, None, sm_c, md_c, err_c, S, lt_eff, at_eff, fair_weight, max_node_shift))
+    elif float(np.hypot(*(Qw[-1] - cur_pt))) > 1e-6:
+        d_e = Qw[-1] - cur_pt
+        out.append(np.array([cur_pt, cur_pt + d_e / 3.0, cur_pt + 2.0 * d_e / 3.0, Qw[-1]], dtype=np.float64))
+
+    return [c[::-1].copy() for c in out[::-1]] if flip else out
 
 
 def snap_bilateral_symmetry(pts, S=4.0, p95_tol=0.35, max_tol=0.70, blend=0.35):
