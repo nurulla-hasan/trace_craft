@@ -793,13 +793,16 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
             m_blob = (lab_r == j)
             flat_ratio = float((m_blob & flat_core).sum()) / max(area, 1)
             ch_p = float(np.hypot(med_p[1], med_p[2]))
-            if has_dark_ink and (_is_dark_ink(med_p) or (flat_ratio < 0.25 and med_p[0] < (16.0 if is_ai else 40.0) and ch_p < 18.0)):
+            if has_dark_ink and (_is_dark_ink(med_p) or (flat_ratio < 0.30 and med_p[0] < (22.0 if is_ai else 40.0) and ch_p < 18.0)):
                 continue
             # Never spawn a thin non-flat Stage-B blob whose BGR colour is a linear AA blend of two SPATIALLY ADJACENT
-            # existing clusters OR between an adjacent cluster and pure white background (e.g. #bad0b6 mouth wedge).
-            if flat_ratio < 0.35 and len(C_arr) >= 1:
+            # existing clusters OR between an adjacent cluster and pure white background (e.g. #bad0b6 mouth wedge),
+            # OR between an adjacent lighter fill and the icon's true dark ink (e.g. Mummy bandages / Skeleton ribs).
+            if flat_ratio < 0.45 and len(C_arr) >= 1:
                 med_bgr = np.median(den[m_blob].astype(np.float32), axis=0)
                 c_bgr = np.clip(cv2.cvtColor(C_arr.reshape(1, -1, 3).astype(np.float32), cv2.COLOR_Lab2BGR)[0] * 255.0, 0.0, 255.0)
+                dark_ink_idxs = [ci for ci, c in enumerate(C_arr) if _is_dark_ink(c)]
+                c_ink_bgr = c_bgr[min(dark_ink_idxs, key=lambda ci: float(C_arr[ci][0]))] if dark_ink_idxs else None
                 # Find which existing clusters actually border this blob within 4px
                 y0_b, y1_b = max(0, int(st_r[j, 1]) - 4), min(den.shape[0], int(st_r[j, 1] + st_r[j, 3]) + 4)
                 x0_b, x1_b = max(0, int(st_r[j, 0]) - 4), min(den.shape[1], int(st_r[j, 0] + st_r[j, 2]) + 4)
@@ -842,6 +845,20 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                         if 0.08 < al < 0.92:
                             proj = c_bgr[ia] + al * ab
                             if float(np.linalg.norm(med_bgr - proj)) < 25.0:
+                                is_aa_blob = True
+                                break
+                if (not is_aa_blob) and has_dark_ink and c_ink_bgr is not None and float(med_p[0]) < 52.0:
+                    for ia in adj_c:
+                        if float(C_arr[ia][0]) <= float(med_p[0]) + 8.0:
+                            continue
+                        ab = c_ink_bgr - c_bgr[ia]
+                        ab2 = float((ab * ab).sum())
+                        if ab2 < 45.0 * 45.0:
+                            continue
+                        al = float(np.clip(((med_bgr - c_bgr[ia]) @ ab) / ab2, 0.0, 1.0))
+                        if 0.10 < al < 0.92:
+                            proj = c_bgr[ia] + al * ab
+                            if float(np.linalg.norm(med_bgr - proj)) < 26.0:
                                 is_aa_blob = True
                                 break
                 if is_aa_blob:
@@ -893,6 +910,91 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
         remap[old_i] = new_i
     seed_lbl = np.where(seed_lbl >= 0, remap[np.clip(seed_lbl, 0, None)], -1)
     K = len(keep)
+
+    # Thin-Ribbon Collinear AA-Blend Pruner (Phase 5B):
+    # Stage-A k-means (`k_init=28`) can still spawn 2-4 olive/brown AA-blend clusters along 1px blurred
+    # dark seams (e.g. Mummy bandages, Skeleton ribs). Any thin non-anchor cluster whose BGR lies
+    # collinearly between two larger spatially adjacent clusters (or an adjacent fill and dark ink)
+    # is pruned before `unmix_edges`, snapping those pixels cleanly onto the true ink / fill.
+    if K >= 3:
+        C_arr_kept = C_arr[keep].copy()
+        c_bgr_k = np.clip(
+            cv2.cvtColor(C_arr_kept.reshape(1, -1, 3).astype(np.float32), cv2.COLOR_Lab2BGR)[0] * 255.0,
+            0.0,
+            255.0,
+        )
+        counts_k = np.array([int((seed_lbl == k).sum()) for k in range(K)], dtype=np.int64)
+        total_seeds = max(1, int(counts_k.sum()))
+        p90_r = np.zeros(K, dtype=np.float32)
+        ys_k, xs_k = np.where(seed_lbl >= 0)
+        lbl_k = seed_lbl[ys_k, xs_k]
+        H_l, W_l = seed_lbl.shape
+        for k in range(K):
+            mk = lbl_k == k
+            if not mk.any():
+                continue
+            yk0, yk1 = int(ys_k[mk].min()), int(ys_k[mk].max()) + 1
+            xk0, xk1 = int(xs_k[mk].min()), int(xs_k[mk].max()) + 1
+            sub = np.pad((seed_lbl[yk0:yk1, xk0:xk1] == k), 1, mode="constant", constant_values=False)
+            d_sub = _edt(sub)
+            vals = d_sub[sub]
+            if vals.size:
+                p90_r[k] = float(np.percentile(vals, 90))
+
+        is_dark_k = [bool(_is_dark_ink(C_arr_kept[k])) for k in range(K)]
+        is_anchor = [is_dark_k[k] or (p90_r[k] >= 4.2) or (counts_k[k] >= 0.15 * total_seeds) for k in range(K)]
+        active = set(range(K))
+        k_dil = _el(3)
+
+        for k in sorted(range(K), key=lambda idx: counts_k[idx]):
+            if len(active) <= 2 or is_anchor[k] or p90_r[k] >= 4.2 or counts_k[k] >= 0.15 * total_seeds:
+                continue
+            mk = lbl_k == k
+            if not mk.any():
+                continue
+            yk0 = max(0, int(ys_k[mk].min()) - 4)
+            yk1 = min(H_l, int(ys_k[mk].max()) + 5)
+            xk0 = max(0, int(xs_k[mk].min()) - 4)
+            xk1 = min(W_l, int(xs_k[mk].max()) + 5)
+            sub_lbl = seed_lbl[yk0:yk1, xk0:xk1]
+            sub_m = (sub_lbl == k)
+            ring = (cv2.dilate(sub_m.astype(np.uint8), k_dil) > 0) & (~sub_m) & (sub_lbl >= 0)
+            adj_ids: set[int] = set()
+            if ring.any():
+                u_a, c_a = np.unique(sub_lbl[ring], return_counts=True)
+                adj_ids = {int(u) for u, cnt in zip(u_a, c_a) if int(u) in active and cnt >= 4}
+
+            cands = sorted(a for a in active if a != k and counts_k[a] > counts_k[k])
+            pruned = False
+            for ii in range(len(cands)):
+                ia = cands[ii]
+                for jj in range(ii + 1, len(cands)):
+                    ib = cands[jj]
+                    both_adj = (ia in adj_ids) and (ib in adj_ids)
+                    ink_adj = ((ia in adj_ids) and is_dark_k[ib]) or ((ib in adj_ids) and is_dark_k[ia])
+                    if not (both_adj or ink_adj):
+                        continue
+                    ab = c_bgr_k[ib] - c_bgr_k[ia]
+                    ab2 = float((ab * ab).sum())
+                    if ab2 < 50.0 * 50.0:
+                        continue
+                    al = float(np.clip(((c_bgr_k[k] - c_bgr_k[ia]) @ ab) / ab2, 0.0, 1.0))
+                    if 0.08 < al < 0.92:
+                        perp = float(np.linalg.norm(c_bgr_k[k] - (c_bgr_k[ia] + al * ab)))
+                        if perp < 24.0:
+                            active.discard(k)
+                            pruned = True
+                            break
+                if pruned:
+                    break
+
+        if len(active) < K:
+            kept_idx = sorted(active)
+            C_pruned = C_arr_kept[kept_idx]
+            d_re = delta_e94(lab[ys, xs][:, None, :], C_pruned[None, :, :])
+            seed_lbl = np.full(pure_seeds.shape, -1, np.int32)
+            seed_lbl[ys, xs] = d_re.argmin(1)
+            K = len(C_pruned)
 
     pal_bgr = np.zeros((K, 3), np.float32)
     pal_lab = np.zeros((K, 3), np.float32)
@@ -1090,7 +1192,7 @@ def segment_sticker(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), flat_grad=2.6, fla
     is_ai = up_4x is not None
     mask_sigma = 0.80 if is_ai else 0.75
     smooth_sigma = 0.50 if is_ai else smooth_sigma
-    eff_dark_de = 10.0 if is_ai else dark_de
+    eff_dark_de = 16.5 if is_ai else dark_de
     _, den, mask, (w, h) = upscale_and_mask(crop_bgr, S=S, pad=pad, bil=bil, mask_sigma=mask_sigma, up_4x=up_4x)
     is_pastel = bool(mask.any() and float(np.median(np.abs(den[mask].astype(np.int32) - 255).max(axis=1))) < 65.0)
     eff_merge_de = min(merge_de, 5.2) if is_pastel else merge_de

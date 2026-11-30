@@ -185,7 +185,7 @@ def _resolve_seam_tokens(svg, cmap=None):
     return re.sub(r'stroke="SEAM:(#[0-9a-fA-F]{6}):(#[0-9a-fA-F]{6})"', repl, svg)
 
 
-def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=4.5, max_rgb=22.0, dark_rgb=10.0, neutral_ch=9.0):
+def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=6.5, max_rgb=24.0, dark_rgb=16.0, neutral_ch=9.0):
     """Sheet-level palette in CIE76 Lab with a hard RGB ceiling (largest-area representative, zero centroid drift).
     - Prevents vivid oranges/greens/tans from ever collapsing into wrong hues/saturations (e.g. owl tan -> orange).
     - Keeps jet-black outlines crisp (`dark_de`/`dark_rgb` tight bound) and dark-brown eyes separate.
@@ -468,7 +468,7 @@ def build(src_path, dst_path, **kwargs):
 
 # presets:   FAITHFUL = follows the source closely;  CLEAN = Precision Smart Path A (Sub-pixel + Global MDL + G2 + Auto-Mono)
 FAITHFUL = dict(segmenter='v2', ai_upscale=True, err=0.65, smooth=12, simplify=0.0, snap_tol=8.0, merge_tol=8.0, line_tol=0.08, arc_tol=0.12, quad_tol=0.14, max_dev=1.0, max_dc=70.0, prim_tol=0.0, halo_clean=False, palette_de=3.5, palette_k=0, palette_tol=0.0, ink_tol=0, subpixel=True, mdl_solver=True)
-CLEAN = dict(segmenter='v2', ai_upscale=True, err=0.95, smooth=24, simplify=50e3, snap_tol=16.0, merge_tol=12.0, line_tol=0.08, arc_tol=0.12, quad_tol=0.16, max_dev=1.4, max_dc=70.0, prim_tol=0.32, halo_clean=True, palette_de=8.5, palette_k=0, palette_tol=0.0, ink_tol=0, subpixel=True, mdl_solver=True)
+CLEAN = dict(segmenter='v2', ai_upscale=True, err=0.95, smooth=24, simplify=50e3, snap_tol=16.0, merge_tol=12.0, line_tol=0.10, arc_tol=0.14, quad_tol=0.22, max_dev=1.4, max_dc=70.0, prim_tol=0.32, halo_clean=True, palette_de=8.8, palette_k=0, palette_tol=0.0, ink_tol=0, subpixel=True, mdl_solver=True)
 
 
 if __name__ == '__main__':

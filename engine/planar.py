@@ -178,11 +178,14 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
         rgb_u8 = np.array([col[i] for i in col], np.uint8) if col else np.zeros((0, 3), np.uint8)
         col_keys = list(col.keys())
         hsv_map = {}
+        lab_map = {}
         lum_map = {}
         if len(col_keys):
             hsv_arr = cv2.cvtColor(rgb_u8.reshape(-1, 1, 3), cv2.COLOR_RGB2HSV).reshape(-1, 3).astype(float)
+            lab_arr = cv2.cvtColor((rgb_u8.astype(np.float32) / 255.0).reshape(-1, 1, 3), cv2.COLOR_RGB2Lab).reshape(-1, 3).astype(float)
             for idx_k, k_id in enumerate(col_keys):
                 hsv_map[k_id] = hsv_arr[idx_k]
+                lab_map[k_id] = lab_arr[idx_k]
                 c_rgb = col[k_id]
                 lum_map[k_id] = 0.299 * c_rgb[0] + 0.587 * c_rgb[1] + 0.114 * c_rgb[2]
 
@@ -322,6 +325,23 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                         L[L == b] = a_dk
                         area4[a_dk] += area4[b]; area4[b] = 0; changed = True
                         continue
+
+            # (3c) Dark-ink blotch consolidation: small or narrow JPEG/AA dark blotches (Y < 52, area1 < 120 or thick < 1.35)
+            # bordering a larger darker ink region (Y < 32) unify cleanly into a single crisp ink shade.
+            if lum_map[b] < 52.0 and (area1[b] < 120.0 or thick1[b] < 1.35) and fg_border > 0:
+                absorbed_dk = False
+                for a_dk, cnt in nbrs:
+                    if (a_dk in col and lum_map[a_dk] < 32.0 and area1[a_dk] > area1[b]
+                            and cnt >= 0.40 * fg_border):
+                        d_rgb = float(np.linalg.norm(col[a_dk] - col[b]))
+                        d_de = float(np.linalg.norm(lab_map[a_dk] - lab_map[b]))
+                        if d_rgb < 42.0 or d_de < 14.0:
+                            L[L == b] = a_dk
+                            area4[a_dk] += area4[b]; area4[b] = 0; changed = True
+                            absorbed_dk = True
+                            break
+                if absorbed_dk:
+                    continue
 
             # (4) Tiny specular-donut hole fill: an ultra-tiny enclosed speck (< 3.5 1x-px) inside a tiny highlight
             # dot (< 18 1x-px) whose colour matches the surrounding body colour (dc < 25) is an AI bubble artifact,
@@ -801,11 +821,10 @@ def _chain_tangents_normals(Q, closed):
     return t, n_left
 
 
-def refine_chains_1x_coverage(chains, pal_rgb, raw_crop_bgr, pad=8, S=4, max_shift_1x=0.30, damping=0.70):
+def refine_chains_1x_coverage(chains, pal_rgb, raw_crop_bgr, pad=8, S=4, max_shift_1x=0.22, damping=0.55):
     """Phase 3 Direct 1x Analytical Raster-Coverage Refinement:
     Centers continuous chain boundaries onto the true local symmetric inflection midpoint of
-    the original 1x image (`raw_crop_bgr`), eliminating 4x upscaler/AI stair-step bias without
-    eroding thin JPEG-blurred dark outlines while keeping endpoints & symmetry 100% intact.
+    the original 1x image (`raw_crop_bgr`), keeping endpoints & symmetry 100% intact.
     """
     if not chains or raw_crop_bgr is None or pal_rgb is None:
         return chains
@@ -1079,7 +1098,7 @@ def _resample_open(P, step):
     return np.stack([np.interp(s, cum, P[:, 0]), np.interp(s, cum, P[:, 1])], 1), tot
 
 
-def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=58.0, win=3, max_dev=None, S=4, fair=False, mdl_solver=False, line_tol=None, arc_tol=None):
+def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev=None, S=4, fair=False, mdl_solver=False, line_tol=None, arc_tol=None):
     lt_eff = LINE_TOL if line_tol is None else line_tol
     at_eff = ARC_TOL if arc_tol is None else arc_tol
     P = np.asarray(pts, float)
@@ -1121,28 +1140,28 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=58.0, win=3, max_dev
         if chL > 1e-6:
             nn = np.array([-ch[1], ch[0]]) / chL
             # Snap straight walls, diagonal stripes, and geometric edges cleanly to exact straight lines
-            lt = (0.28 if chL >= 6.0 * S else max(lt_eff, 0.16)) * S
+            lt = (0.28 if chL >= 5.0 * S else max(lt_eff, 0.16)) * S
             if np.abs((Q - Q[0]) @ nn).max() < lt:
                 segs.append(np.array([Q[0], Q[0] + ch / 3, Q[0] + 2 * ch / 3, Q[-1]])); continue
         m_q = len(Q)
         use_f = smooth > 0 and m_q >= 12
         if use_f:
-            sm_q = max(smooth, min(88 if fair else 60, int(m_q * (1.8 if fair else 1.25))))
-            md_q = max(max_dev, 2.25 if fair else 1.85) if (m_q >= 16 and max_dev is not None) else max_dev
-            err_q = max(err, 1.55 if fair else 1.28) if m_q >= 14 else err
+            sm_q = max(smooth, min(64 if fair else 48, int(m_q * (1.5 if fair else 1.2))))
+            md_q = min(max_dev, 1.75 if fair else 1.55) if max_dev is not None else None
+            err_q = max(err, 1.45 if fair else 1.25) if m_q >= 14 else err
         else:
             sm_q, md_q, err_q = smooth, max_dev, err
         Q = BF.taubin(Q, sm_q, False, max_dev=md_q)
         k_tan = min(4, len(Q) - 1)
         ta = BF._unit(Q[k_tan] - Q[0]); tb = BF._unit(Q[-1 - k_tan] - Q[-1])
         if mdl_solver and len(Q) >= 8:
-            fw = (0.24 if fair else 0.14) if m_q >= 14 else 0.08
-            mns = (0.48 if fair else 0.36) if m_q >= 14 else 0.26
-            segs += CS.solve_smooth_span(Q, ta, tb, err=err_q, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.16), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+            fw = (0.18 if fair else 0.12) if m_q >= 14 else 0.08
+            mns = (0.40 if fair else 0.30) if m_q >= 14 else 0.24
+            segs += CS.solve_smooth_span(Q, ta, tb, err=err_q, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
         else:
             segs += BF.fit_hybrid(Q, ta, tb, err_q, S=S) if len(Q) >= 16 else BF.fit_cubic(Q, ta, tb, err_q)
     if mdl_solver and len(segs) >= 3:
-        segs = CS.snap_hv_open_segs(segs, S=S, angle_deg=1.3, min_len=4.0, line_tol=max(lt_eff, 0.14))
+        segs = CS.snap_hv_open_segs(segs, S=S, angle_deg=1.6, min_len=4.0, line_tol=max(lt_eff, 0.16))
     return segs
 
 
@@ -1154,7 +1173,7 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
     # so ovals NEVER get chopped into pointy lemons and tiny dots NEVER become pentagons!
     small = per < 90.0
     step = 1.0 if small else 2.0
-    cdeg = 65.0 if small else 58.0
+    cdeg = 65.0 if small else 54.0
     sm_eff = int(max(8, min(smooth, (per / step / 5.0) ** 2))) if small else int(min(smooth, (per / 2.0 / 6.0) ** 2))
     if mdl_solver:
         P = BF.resample_closed(np.asarray(pts[:-1], float), step)
@@ -1179,41 +1198,51 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                 s = int(np.argmax(ang))
                 use_f = use_fair and n >= 12 and sm_eff > 0
                 if use_f:
-                    sm_c = max(sm_eff, min(84 if fair else 56, int(n * (1.5 if fair else 1.15))))
-                    md_c = max(max_dev, 2.25 if fair else 1.85) if (n >= 16 and max_dev is not None) else max_dev
-                    err_c = max(err, 1.55 if fair else 1.28) if n >= 14 else err
+                    sm_c = max(sm_eff, min(64 if fair else 48, int(n * (1.5 if fair else 1.15))))
+                    md_c = min(max_dev, 1.75 if fair else 1.55) if (n >= 16 and max_dev is not None) else max_dev
+                    err_c = max(err, 1.45 if fair else 1.25) if n >= 14 else err
                 else:
                     sm_c, md_c, err_c = sm_eff, max_dev, err
                 Pr = BF.taubin(np.roll(P, -s, axis=0), sm_c, True, max_dev=md_c)
                 Q = np.vstack([Pr, Pr[:1]])
                 t = BF._unit(Pr[2 % len(Pr)] - Pr[-2])
-                fw = (0.24 if fair else 0.14) if use_f else 0.06
-                mns = (0.48 if fair else 0.36) if use_f else 0.26
-                out = CS.solve_smooth_span(Q, t, -t, err=err_c, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.16), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+                fw = (0.18 if fair else 0.12) if use_f else 0.06
+                mns = (0.40 if fair else 0.30) if use_f else 0.24
+                out = CS.solve_smooth_span(Q, t, -t, err=err_c, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
             else:
                 for a, b in zip(corners, corners[1:] + [corners[0]]):
                     idx = [(a + k) % n for k in range(((b - a) % n or n) + 1)]
                     m = len(idx)
+                    Q_raw = P[idx]
+                    if len(Q_raw) < 3:
+                        continue
+                    ch = Q_raw[-1] - Q_raw[0]; chL = np.hypot(*ch)
+                    if chL > 1e-6:
+                        nn = np.array([-ch[1], ch[0]]) / chL
+                        lt = (0.28 if chL >= 5.0 * S else max(lt_eff, 0.16)) * S
+                        if np.abs((Q_raw - Q_raw[0]) @ nn).max() < lt:
+                            out.append(np.array([Q_raw[0], Q_raw[0] + ch / 3, Q_raw[0] + 2 * ch / 3, Q_raw[-1]]))
+                            continue
                     use_f = use_fair and m >= 12 and sm_eff > 0
                     if use_f:
-                        sm_c = max(sm_eff, min(84 if fair else 56, int(m * (1.5 if fair else 1.15))))
-                        md_c = max(max_dev, 2.25 if fair else 1.85) if (m >= 16 and max_dev is not None) else max_dev
-                        err_c = max(err, 1.55 if fair else 1.28) if m >= 14 else err
+                        sm_c = max(sm_eff, min(64 if fair else 48, int(m * (1.5 if fair else 1.15))))
+                        md_c = min(max_dev, 1.75 if fair else 1.55) if (m >= 16 and max_dev is not None) else max_dev
+                        err_c = max(err, 1.45 if fair else 1.25) if m >= 14 else err
                     else:
                         sm_c, md_c, err_c = sm_eff, max_dev, err
-                    Q = BF.taubin(P[idx], sm_c, False, max_dev=md_c)
+                    Q = BF.taubin(Q_raw, sm_c, False, max_dev=md_c)
                     if len(Q) < 3:
                         continue
                     k_t = min(3, len(Q) - 1)
                     ta = BF._unit(Q[k_t] - Q[0]); tb = BF._unit(Q[-1 - k_t] - Q[-1])
                     if len(Q) >= 8:
-                        fw = (0.24 if fair else 0.14) if use_f else 0.06
-                        mns = (0.48 if fair else 0.36) if use_f else 0.26
-                        out += CS.solve_smooth_span(Q, ta, tb, err=err_c, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.16), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+                        fw = (0.18 if fair else 0.12) if use_f else 0.06
+                        mns = (0.40 if fair else 0.30) if use_f else 0.24
+                        out += CS.solve_smooth_span(Q, ta, tb, err=err_c, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
                     else:
                         out += BF.fit_cubic(Q, ta, tb, err_c)
             if out:
-                return CS.snap_hv_closed_segs(out, S=S, angle_deg=1.3, min_len=3.5, line_tol=max(LINE_TOL, 0.14))
+                return CS.snap_hv_closed_segs(out, S=S, angle_deg=1.6, min_len=3.5, line_tol=max(lt_eff, 0.16))
     fit = BF.fit_contour(np.asarray(pts[:-1], float), err, step, cdeg, win=3, smooth=sm_eff, max_dev=max_dev, fair=(fair and not small), S=S)
     if fit is None:                                     # tiny island: keep as a polygon of straight cubics
         P = np.asarray(pts, float)
