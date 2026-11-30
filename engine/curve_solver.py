@@ -9,6 +9,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from . import bezier_fit as BF
 from . import _jit_kernels as JK
+from . import global_optimizer as GO
 
 try:
     import tracecraft_core as _TC
@@ -887,60 +888,22 @@ def coalesce_smooth_segs(segs, S=4.0, err=0.95, line_tol=0.16, arc_tol=0.20):
     return out
 
 
-def _critic_repair(typed_segs, Q, S=1.0, err=0.95, fair_weight=0.06, max_node_shift=0.28, line_tol=0.14, arc_tol=0.18):
-    """Auto Geometric Critic:
-    1. Polishes contiguous cubic runs with Vector-Space G2 Curvature-Energy Polishing.
-    2. Checks every interior join for residual >4 deg tangent kinks (not at locked corners) and aligns handles.
-    3. Greedily coalesces adjacent redundant G1 segments cleanly within tolerance.
-    """
-    out = []
-    # Group contiguous 'C' runs for G2 vector-space polishing
-    i = 0
-    n = len(typed_segs)
-    while i < n:
-        kind, ctrl = typed_segs[i]
-        if kind != 'C':
-            out.append(ctrl)
-            i += 1
-            continue
-        j = i
-        while j < n and typed_segs[j][0] == 'C':
-            j += 1
-        run = [typed_segs[k][1] for k in range(i, j)]
-        if len(run) >= 2:
-            # Slice corresponding portion of Q between run[0][0] and run[-1][3] (handles closed loops where Q[0]==Q[-1]!)
-            if i == 0:
-                is_ = 0
-            else:
-                is_ = int(np.argmin(np.sum((Q - run[0][0]) ** 2, axis=1)))
-            if j == n:
-                ie_ = len(Q) - 1
-            else:
-                sub_tail = Q[is_ + 1:]
-                ie_ = (is_ + 1 + int(np.argmin(np.sum((sub_tail - run[-1][3]) ** 2, axis=1)))) if len(sub_tail) else len(Q) - 1
-            if ie_ > is_ + len(run):
-                run = polish_g2_cubics(run, Q[is_:ie_ + 1], S=S, max_node_shift=max_node_shift, lam_fair=fair_weight)
-        out.extend(run)
-        i = j
-
-    # Final G1 tangent-kink critic across adjacent polished segments (never moves endpoints)
-    for k in range(len(out) - 1):
-        c1, c2 = out[k], out[k + 1]
-        v1 = c1[3] - c1[2]
-        v2 = c2[1] - c2[0]
-        n1, n2 = float(np.hypot(*v1)), float(np.hypot(*v2))
-        if n1 > 1e-6 and n2 > 1e-6:
-            t1, t2 = v1 / n1, v2 / n2
-            dot = float(t1 @ t2)
-            # Only repair mild unintended kinks (4 deg .. 22 deg); real intentional bends (>22 deg) stay untouched
-            if 0.927 < dot < 0.9975:
-                tm = _unit(t1 + t2)
-                c1[2] = c1[3] - n1 * tm
-                c2[1] = c2[0] + n2 * tm
-    return coalesce_smooth_segs(out, S=S, err=err, line_tol=line_tol, arc_tol=arc_tol)
+def _critic_repair(
+    typed_segs, Q, S=1.0, err=0.95, fair_weight=0.06, max_node_shift=0.28, line_tol=0.14, arc_tol=0.18,
+    closed=False, lock_start_tan=True, lock_end_tan=True,
+):
+    """Auto Geometric Critic delegating global G2 fairing and knot reduction to `global_optimizer`."""
+    return GO.optimize_smooth_run(
+        typed_segs, Q, S=S, err=err, closed=closed, fair_weight=fair_weight,
+        max_node_shift=max_node_shift, line_tol=line_tol, arc_tol=arc_tol,
+        lock_start_tan=lock_start_tan, lock_end_tan=lock_end_tan,
+    )
 
 
-def solve_smooth_span(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.14, arc_tol=0.18, polish_g2=True, fair_weight=0.06, max_node_shift=0.28):
+def solve_smooth_span(
+    Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.14, arc_tol=0.18, polish_g2=True,
+    fair_weight=0.06, max_node_shift=0.28, closed=False, lock_start_tan=True, lock_end_tan=True,
+):
     """Canonical-orientation Global MDL DP + G2 Curvature-Energy Polishing for a corner-free smooth span.
 
     Canonicalizes `Q` lexicographically before solving so forward and reverse traversals of any shared
@@ -952,24 +915,31 @@ def solve_smooth_span(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.14
         return [np.array([Q[0], Q[0] + d / 3.0, Q[0] + 2.0 * d / 3.0, Q[-1]], dtype=np.float64)]
 
     # Deterministic orientation canonicalization (ensures bit-identical reversal!)
-    p_start = (round(float(Q[0, 0]), 5), round(float(Q[0, 1]), 5))
-    p_end = (round(float(Q[-1, 0]), 5), round(float(Q[-1, 1]), 5))
-    flip = p_end < p_start
-    if p_end == p_start and len(Q) >= 3:
-        p_a = (round(float(Q[1, 0]), 5), round(float(Q[1, 1]), 5))
-        p_b = (round(float(Q[-2, 0]), 5), round(float(Q[-2, 1]), 5))
-        flip = p_b < p_a
+    flip = False
+    if not closed:
+        p_start = (round(float(Q[0, 0]), 5), round(float(Q[0, 1]), 5))
+        p_end = (round(float(Q[-1, 0]), 5), round(float(Q[-1, 1]), 5))
+        flip = p_end < p_start
+        if p_end == p_start and len(Q) >= 3:
+            p_a = (round(float(Q[1, 0]), 5), round(float(Q[1, 1]), 5))
+            p_b = (round(float(Q[-2, 0]), 5), round(float(Q[-2, 1]), 5))
+            flip = p_b < p_a
 
     if flip:
         Qc = Q[::-1].copy()
         tac, tbc = tb, ta
+        lock_s, lock_e = lock_end_tan, lock_start_tan
     else:
         Qc = Q
         tac, tbc = ta, tb
+        lock_s, lock_e = lock_start_tan, lock_end_tan
 
     typed = fit_mdl_dp(Qc, tac, tbc, err=err, S=S, allow_arcs=allow_arcs, line_tol=line_tol, arc_tol=arc_tol)
     if polish_g2:
-        segs = _critic_repair(typed, Qc, S=S, err=err, fair_weight=fair_weight, max_node_shift=max_node_shift, line_tol=line_tol, arc_tol=arc_tol)
+        segs = _critic_repair(
+            typed, Qc, S=S, err=err, fair_weight=fair_weight, max_node_shift=max_node_shift,
+            line_tol=line_tol, arc_tol=arc_tol, closed=closed, lock_start_tan=lock_s, lock_end_tan=lock_e,
+        )
     else:
         segs = [c for _, c in typed]
 
@@ -1079,13 +1049,16 @@ def _fit_curved_gap(G_raw, p_start, p_end, u_prev, u_next, sm_c, md_c, err_c, S,
     k_t = min(3, len(G) - 1)
     ta_nat = _unit(G[k_t] - G[0])
     tb_nat = _unit(G[-1 - k_t] - G[-1])
-    ta = u_prev if (u_prev is not None and float(u_prev @ ta_nat) > 0.80) else ta_nat
-    tb = (-u_next) if (u_next is not None and float((-u_next) @ tb_nat) > 0.80) else tb_nat
+    lock_s = u_prev is not None and float(u_prev @ ta_nat) > 0.80
+    lock_e = u_next is not None and float((-u_next) @ tb_nat) > 0.80
+    ta = u_prev if lock_s else ta_nat
+    tb = (-u_next) if lock_e else tb_nat
     if len(G) >= 8:
         return solve_smooth_span(
             G, ta, tb, err=err_c, S=S, allow_arcs=True,
             line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20),
             polish_g2=True, fair_weight=fw, max_node_shift=mns,
+            closed=False, lock_start_tan=lock_s, lock_end_tan=lock_e,
         )
     return BF.fit_cubic(G, ta, tb, err_c)
 
@@ -1109,6 +1082,7 @@ def _fallback_smooth_fit(Q_w, sm_c, md_c, err_c, S, lt_eff, at_eff, fair_weight,
         Qc, ta, tb, err=err_c, S=S, allow_arcs=True,
         line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20),
         polish_g2=True, fair_weight=fair_weight, max_node_shift=max_node_shift,
+        closed=closed_loop,
     )
 
 

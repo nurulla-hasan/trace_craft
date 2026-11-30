@@ -230,7 +230,7 @@ def fit_subpixel_loop(pts, err=0.24, corner_deg=44.0, sharp_tip_deg=65.0, prim_t
         R = BF.taubin(R, 3, True, max_dev=0.18)
         Q = np.vstack([R, R[:1]])
         t = CS._unit(R[1] - R[-1])
-        return ('SEGS', CS.solve_smooth_span(Q, t, -t, err=err, S=1.0, allow_arcs=True, line_tol=0.12, arc_tol=0.16, polish_g2=polish_g2))
+        return ('SEGS', CS.solve_smooth_span(Q, t, -t, err=err, S=1.0, allow_arcs=True, line_tol=0.12, arc_tol=0.16, polish_g2=polish_g2, closed=True))
 
     # Build arc-length-aware neighbor turning angles around Ps
     seg_lens = np.hypot(*np.diff(np.vstack([Ps, Ps[:1]]), axis=0).T)
@@ -294,7 +294,7 @@ def fit_subpixel_loop(pts, err=0.24, corner_deg=44.0, sharp_tip_deg=65.0, prim_t
         Rr = np.roll(R, -s0, axis=0)
         Q = np.vstack([Rr, Rr[:1]])
         t = CS._unit(Rr[1] - Rr[-1])
-        segs = CS.solve_smooth_span(Q, t, -t, err=err, S=1.0, allow_arcs=True, line_tol=0.11, arc_tol=0.18, polish_g2=polish_g2)
+        segs = CS.solve_smooth_span(Q, t, -t, err=err, S=1.0, allow_arcs=True, line_tol=0.11, arc_tol=0.18, polish_g2=polish_g2, closed=True)
     else:
         for a, b in zip(corners, corners[1:] + [corners[0]]):
             if a < b:

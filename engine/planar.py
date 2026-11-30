@@ -288,7 +288,7 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                     Pr = BF.taubin(Pr_raw, sm_c, True, max_dev=md_c)
                     Q = np.vstack([Pr, Pr[:1]])
                     t = BF._unit(Pr[2 % len(Pr)] - Pr[-2])
-                    out = CS.solve_smooth_span(Q, t, -t, err=err_c, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
+                    out = CS.solve_smooth_span(Q, t, -t, err=err_c, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns, closed=True)
             else:
                 for a, b in zip(corners, corners[1:] + [corners[0]]):
                     idx = [(a + k) % n for k in range(((b - a) % n or n) + 1)]

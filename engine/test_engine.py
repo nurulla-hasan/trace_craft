@@ -1210,6 +1210,219 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         L_g = SEG.unmix_edges(den_g, np.ones((H, W), dtype=bool), seed_g, pal_bgr, smooth_sigma=0.0)
         self.assertNotEqual(int(L_g[40, 40]), 2, f"Expected complementary neutral AA triangle suppressed, got {int(L_g[40, 40])}")
 
+    def test_phase9_global_curve_optimizer_g2_knot_reduction_and_symmetry(self):
+        from engine import global_optimizer as GO
+        from engine import curve_solver as CS
+        from engine import bezier_fit as BF
+
+        S = 4.0
+
+        def _bez(c, t):
+            t = np.asarray(t)[:, None]
+            mt = 1.0 - t
+            return (mt ** 3) * c[0] + 3.0 * (mt ** 2) * t * c[1] + 3.0 * mt * (t ** 2) * c[2] + (t ** 3) * c[3]
+
+        def _end_curv(c):
+            v0, v1, v2 = c[1] - c[0], c[2] - c[1], c[3] - c[2]
+            n0, n2 = float(np.hypot(*v0)), float(np.hypot(*v2))
+            if n0 < 1e-9 or n2 < 1e-9:
+                return 0.0, 0.0
+            k0 = (2.0 / 3.0) * (v0[0] * v1[1] - v0[1] * v1[0]) / (n0 ** 3)
+            k1 = (2.0 / 3.0) * (v1[0] * v2[1] - v1[1] * v2[0]) / (n2 ** 3)
+            return float(k0), float(k1)
+
+        def _g2_jump_sum(segs, closed=False):
+            ks = [_end_curv(c) for c in segs]
+            tot = sum((ks[k - 1][1] - ks[k][0]) ** 2 for k in range(1, len(segs)))
+            if closed and len(segs) >= 2:
+                tot += (ks[-1][1] - ks[0][0]) ** 2
+            return float(tot)
+
+        def _unit(v):
+            n = float(np.hypot(*v))
+            return v / n if n > 1e-9 else np.array([1.0, 0.0])
+
+        # (a) Closed smooth oval loop with wrap-seam tangent/curvature kink + redundant knots
+        N_oval = 120
+        th = np.linspace(0.0, 2.0 * np.pi, N_oval, endpoint=False) + 0.35
+        P_oval = np.column_stack([48.0 * S * np.cos(th), 32.0 * S * np.sin(th)])
+        Q_closed = np.vstack([P_oval, P_oval[:1]])
+        M_ov = 12
+        idx_knots = np.linspace(0, N_oval, M_ov + 1).round().astype(int)
+        segs_ov = []
+        for k in range(M_ov):
+            i0, i1 = idx_knots[k], idx_knots[k + 1]
+            sub = Q_closed[i0:i1 + 1]
+            p0, p3 = sub[0].copy(), sub[-1].copy()
+            # Elliptical exact tangent at th
+            t0 = _unit(np.array([-48.0 * S * np.sin(th[i0 % N_oval]), 32.0 * S * np.cos(th[i0 % N_oval])]))
+            t3 = _unit(np.array([-48.0 * S * np.sin(th[i1 % N_oval]), 32.0 * S * np.cos(th[i1 % N_oval])]))
+            chL = float(np.hypot(*(p3 - p0)))
+            h1 = chL * (0.22 if k % 2 == 0 else 0.44)
+            h2 = chL * (0.44 if k % 2 == 0 else 0.22)
+            segs_ov.append(np.array([p0, p0 + h1 * t0, p3 - h2 * t3, p3], dtype=np.float64))
+        # Introduce ~5 deg tangent kink and asymmetry right at wrap seam node 0 == M_ov
+        rot = np.array([[np.cos(0.09), -np.sin(0.09)], [np.sin(0.09), np.cos(0.09)]])
+        v_s = segs_ov[0][1] - segs_ov[0][0]
+        segs_ov[0][1] = segs_ov[0][0] + (rot @ v_s)
+
+        g2_before = _g2_jump_sum(segs_ov, closed=True)
+        out_ov = GO.optimize_smooth_run(
+            [("C", c.copy()) for c in segs_ov], Q_closed, S=S, err=0.95,
+            closed=True, fair_weight=0.12, max_node_shift=0.35,
+        )
+        self.assertLess(float(np.hypot(*(out_ov[-1][3] - out_ov[0][0]))), 1e-9)
+        self.assertGreaterEqual(len(out_ov), 4)
+        self.assertLess(len(out_ov), len(segs_ov))
+        # G1 tangent continuity at every join INCLUDING wrap seam
+        for k in range(len(out_ov)):
+            c1, c2 = out_ov[k], out_ov[(k + 1) % len(out_ov)]
+            t_a = _unit(c1[3] - c1[2])
+            t_b = _unit(c2[1] - c2[0])
+            self.assertGreaterEqual(float(t_a @ t_b), 0.999)
+        g2_after = _g2_jump_sum(out_ov, closed=True)
+        self.assertLess(g2_after, g2_before * 0.55)
+        # Max orthogonal curve distance vs Q_closed bounded
+        dens = np.vstack([_bez(c, np.linspace(0.0, 1.0, 128)) for c in out_ov])
+        d_orth = np.sqrt(((Q_closed[:, None, :] - dens[None, :, :]) ** 2).sum(axis=2)).min(axis=1)
+        self.assertLessEqual(float(d_orth.max()), 0.50 * S)
+
+        t_seam = _unit(Q_closed[2] - Q_closed[-3])
+        solved_ov = CS.solve_smooth_span(Q_closed, t_seam, -t_seam, err=0.95, S=S, closed=True)
+        self.assertLess(float(np.hypot(*(solved_ov[-1][3] - solved_ov[0][0]))), 1e-9)
+        t_s0 = _unit(solved_ov[-1][3] - solved_ov[-1][2])
+        t_s1 = _unit(solved_ov[0][1] - solved_ov[0][0])
+        self.assertGreaterEqual(float(t_s0 @ t_s1), 0.998)
+
+        # (b) Open smooth S-curve: orthogonal Newton reprojection, knot reduction, reversal symmetry
+        c_master = np.array([
+            [0.0, 0.0], [28.0 * S, -36.0 * S], [52.0 * S, 36.0 * S], [80.0 * S, 0.0]
+        ], dtype=np.float64)
+        ts_dense = np.linspace(0.0, 1.0, 81)
+        Q_s = _bez(c_master, ts_dense)
+
+        def _subdivide_cubic(c, ta, tb):
+            # Evaluate sub-bezier reparameterized on [ta, tb] via Blossom / De Casteljau
+            def _lerp_pts(pts, t):
+                return [(1.0 - t) * pts[i] + t * pts[i + 1] for i in range(len(pts) - 1)]
+            # Split at ta, take right half, then split right half at (tb-ta)/(1-ta)
+            def _split(cc, t):
+                q = _lerp_pts(cc, t)
+                r = _lerp_pts(q, t)
+                s = _lerp_pts(r, t)[0]
+                return np.array([cc[0], q[0], r[0], s]), np.array([s, r[1], q[2], cc[3]])
+            _, right = _split(c, ta)
+            t2 = (tb - ta) / max(1.0 - ta, 1e-12)
+            mid, _ = _split(right, t2)
+            return mid
+
+        knots_t = np.linspace(0.0, 1.0, 9)
+        segs_s = [_subdivide_cubic(c_master, knots_t[i], knots_t[i + 1]) for i in range(8)]
+        # Perturb interior handles slightly while preserving G1
+        for k in range(1, 8):
+            segs_s[k - 1][2] = segs_s[k - 1][3] - 0.85 * (segs_s[k - 1][3] - segs_s[k - 1][2])
+            segs_s[k][1] = segs_s[k][0] + 1.15 * (segs_s[k][1] - segs_s[k][0])
+
+        u_bad = np.clip(ts_dense + 0.06 * np.sin(np.pi * ts_dense), 0.0, 1.0)
+        u_bad[0], u_bad[-1] = 0.0, 1.0
+        u_rep = GO.reproject_params_newton(c_master, Q_s, u_bad, iters=2)
+        err_u_bad = float(np.mean(np.sum((_bez(c_master, u_bad) - Q_s) ** 2, axis=1)))
+        err_u_rep = float(np.mean(np.sum((_bez(c_master, u_rep) - Q_s) ** 2, axis=1)))
+        self.assertLess(err_u_rep, err_u_bad * 0.25)
+
+        typed_fwd = [("C", c.copy()) for c in segs_s]
+        typed_rev = [("C", c[::-1].copy()) for c in reversed(segs_s)]
+        fwd = GO.optimize_smooth_run(typed_fwd, Q_s, S=S, err=0.95, closed=False)
+        rev = GO.optimize_smooth_run(typed_rev, Q_s[::-1].copy(), S=S, err=0.95, closed=False)
+        self.assertLessEqual(len(fwd), 5)
+        self.assertLess(float(np.hypot(*(fwd[0][0] - Q_s[0]))), 1e-9)
+        self.assertLess(float(np.hypot(*(fwd[-1][3] - Q_s[-1]))), 1e-9)
+        self.assertEqual(len(fwd), len(rev))
+        for cf, cr in zip(fwd, [c[::-1] for c in reversed(rev)]):
+            self.assertLess(float(np.max(np.abs(cf - cr))), 1e-9)
+
+        ta_s = _unit(c_master[1] - c_master[0])
+        tb_s = _unit(c_master[2] - c_master[3])
+        sp_f = CS.solve_smooth_span(Q_s, ta_s, tb_s, err=0.95, S=S)
+        sp_r = CS.solve_smooth_span(Q_s[::-1].copy(), tb_s, ta_s, err=0.95, S=S)
+        self.assertEqual(len(sp_f), len(sp_r))
+        for cf, cr in zip(sp_f, [c[::-1] for c in reversed(sp_r)]):
+            self.assertLess(float(np.max(np.abs(cf - cr))), 1e-9)
+
+        # (c) Hard geometry preservation: 'L' walls & 90-deg corner must not be touched or melted
+        p_a, p_b = np.array([0.0, 0.0]), np.array([20.0 * S, 0.0])
+        c_w1 = np.array([p_a, p_a + (p_b - p_a) / 3.0, p_a + 2.0 * (p_b - p_a) / 3.0, p_b])
+        c_a1 = np.array([p_b, np.array([20.0 * S, 10.0 * S]), np.array([30.0 * S, 20.0 * S]), np.array([40.0 * S, 20.0 * S])])
+        c_a2 = np.array([np.array([40.0 * S, 20.0 * S]), np.array([50.0 * S, 20.0 * S]), np.array([60.0 * S, 10.0 * S]), np.array([60.0 * S, 0.0])])
+        p_c, p_d = np.array([60.0 * S, 0.0]), np.array([60.0 * S, -20.0 * S])
+        c_w2 = np.array([p_c, p_c + (p_d - p_c) / 3.0, p_c + 2.0 * (p_d - p_c) / 3.0, p_d])
+        Q_hard = np.vstack([
+            np.column_stack([np.linspace(0.0, 20.0 * S, 10), np.zeros(10)]),
+            _bez(c_a1, np.linspace(0.0, 1.0, 12))[1:],
+            _bez(c_a2, np.linspace(0.0, 1.0, 12))[1:],
+            np.column_stack([np.full(10, 60.0 * S), np.linspace(0.0, -20.0 * S, 10)])[1:],
+        ])
+        hard_out = GO.optimize_smooth_run([("L", c_w1.copy()), ("C", c_a1.copy()), ("C", c_a2.copy()), ("L", c_w2.copy())], Q_hard, S=S, err=0.95)
+        self.assertLess(float(np.max(np.abs(hard_out[0] - c_w1))), 1e-9)
+        self.assertLess(float(np.max(np.abs(hard_out[-1] - c_w2))), 1e-9)
+
+        # (d) Long smooth chain M = 18 > 14 (beyond old M <= 14 cap)
+        xs_w = np.linspace(0.0, 180.0 * S, 181)
+        ys_w = 18.0 * S * np.sin(xs_w / (30.0 * S))
+        Q_wave = np.column_stack([xs_w, ys_w])
+        segs_w = []
+        for k in range(18):
+            sub_w = Q_wave[k * 10:(k + 1) * 10 + 1]
+            t0 = _unit(np.array([1.0, (18.0 / 30.0) * np.cos(sub_w[0, 0] / (30.0 * S))]))
+            t1 = _unit(np.array([1.0, (18.0 / 30.0) * np.cos(sub_w[-1, 0] / (30.0 * S))]))
+            u_w = BF._chord_param(sub_w)
+            cw = BF._gen_bezier(sub_w, u_w, t0, -t1)
+            # Perturb handles asymmetrically so curvature jumps appear at all interior knots
+            f0 = 0.72 if k % 2 == 0 else 1.28
+            f1 = 1.28 if k % 2 == 0 else 0.72
+            cw[1] = cw[0] + f0 * (cw[1] - cw[0])
+            cw[2] = cw[3] + f1 * (cw[2] - cw[3])
+            segs_w.append(cw)
+        g2_w_before = _g2_jump_sum(segs_w, closed=False)
+        w_out = GO.optimize_global_g2(segs_w, Q_wave, S=S, closed=False)
+        self.assertEqual(len(w_out), 18)
+        self.assertLess(float(np.hypot(*(w_out[0][0] - Q_wave[0]))), 1e-9)
+        self.assertLess(float(np.hypot(*(w_out[-1][3] - Q_wave[-1]))), 1e-9)
+        self.assertLess(_g2_jump_sum(w_out, closed=False), g2_w_before * 0.65)
+
+        # (e) Polygonal curved 'L' chord run (Witch Hat brim pattern) collapses to <= 2 smooth curves
+        # while exact vertical H/V stem at 90-deg corner stays bit-identical
+        R_brim = 110.0 * S
+        ang_b = np.linspace(0.5 * np.pi - 0.22, 0.5 * np.pi + 0.22, 7)
+        arc_nodes = np.column_stack([R_brim * np.cos(ang_b), R_brim * np.sin(ang_b)])
+        p_stem_top = arc_nodes[-1].copy()
+        p_stem_bot = p_stem_top + np.array([0.0, -20.0 * S])
+        c_stem = np.array([
+            p_stem_top,
+            p_stem_top + (p_stem_bot - p_stem_top) / 3.0,
+            p_stem_top + 2.0 * (p_stem_bot - p_stem_top) / 3.0,
+            p_stem_bot,
+        ], dtype=np.float64)
+        typed_brim = []
+        Q_brim_parts = []
+        for k in range(6):
+            p0, p1 = arc_nodes[k], arc_nodes[k + 1]
+            typed_brim.append(("L", np.array([p0, p0 + (p1 - p0) / 3.0, p0 + 2.0 * (p1 - p0) / 3.0, p1], dtype=np.float64)))
+            # Sample dense reference points along true circle arc between p0..p1
+            ak = np.linspace(ang_b[k], ang_b[k + 1], 8)
+            arc_sub = np.column_stack([R_brim * np.cos(ak), R_brim * np.sin(ak)])
+            Q_brim_parts.append(arc_sub if k == 0 else arc_sub[1:])
+        typed_brim.append(("L", c_stem.copy()))
+        Q_brim_parts.append(np.column_stack([np.full(10, p_stem_top[0]), np.linspace(p_stem_top[1], p_stem_bot[1], 10)])[1:])
+        Q_brim = np.vstack(Q_brim_parts)
+
+        brim_out = GO.optimize_smooth_run(typed_brim, Q_brim, S=S, err=0.95, closed=False)
+        self.assertLessEqual(len(brim_out), 3)
+        self.assertLess(float(np.max(np.abs(brim_out[-1] - c_stem))), 1e-9)
+        dens_brim = np.vstack([_bez(c, np.linspace(0.0, 1.0, 64)) for c in brim_out])
+        d_brim = np.sqrt(((Q_brim[:, None, :] - dens_brim[None, :, :]) ** 2).sum(axis=2)).min(axis=1)
+        self.assertLessEqual(float(d_brim.max()), 0.45 * S)
+
 
 if __name__ == "__main__":
     unittest.main()

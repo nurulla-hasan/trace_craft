@@ -1,0 +1,1102 @@
+"""Phase 9 Global Curve Optimizer: orthogonal parameter re-projection, closed/open G2 curvature
+continuity + clothoid jerk fairing, sliding-window long-chain solving, and reference-grounded
+global best-first knot reduction.
+
+Kept strictly independent of `curve_solver` (SoC) so both 1x monochrome and 4x planar chains
+share one canonical, orientation-symmetric curve optimization engine without circular imports.
+"""
+
+from __future__ import annotations
+
+import math
+import numpy as np
+from scipy.optimize import least_squares
+
+from . import bezier_fit as BF
+from . import _jit_kernels as JK
+
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    n = float(np.hypot(v[0], v[1]))
+    return v / n if n > 1e-12 else np.array([1.0, 0.0], dtype=np.float64)
+
+
+def _end_curvatures(c: np.ndarray) -> tuple[float, float]:
+    """Exact signed curvature (kappa_0, kappa_1) at t=0 and t=1 of cubic Bezier `c`."""
+    v0 = c[1] - c[0]
+    v1 = c[2] - c[1]
+    v2 = c[3] - c[2]
+    n0 = float(np.hypot(v0[0], v0[1]))
+    n2 = float(np.hypot(v2[0], v2[1]))
+    if n0 < 1e-9 or n2 < 1e-9:
+        return 0.0, 0.0
+    k0 = (2.0 / 3.0) * (v0[0] * v1[1] - v0[1] * v1[0]) / (n0 ** 3)
+    k1 = (2.0 / 3.0) * (v1[0] * v2[1] - v1[1] * v2[0]) / (n2 ** 3)
+    return float(k0), float(k1)
+
+
+def _cubic_curv_roughness(c: np.ndarray, S: float = 1.0) -> float:
+    """Scale-invariant curvature variation energy along cubic Bezier `c`."""
+    ts = np.array([0.1, 0.3, 0.5, 0.7, 0.9], dtype=np.float64)
+    d1 = BF._bez_d1(c, ts)
+    d2 = BF._bez_d2(c, ts)
+    sp2 = (d1 * d1).sum(axis=1)
+    sp = np.sqrt(np.maximum(sp2, 1e-12))
+    cross = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]
+    kappa = cross / np.maximum(sp * sp2, 1e-12)
+    chL = float(np.hypot(*(c[3] - c[0])))
+    kn = kappa * max(chL, S)
+    dk = np.diff(kn)
+    return float((dk * dk).sum())
+
+
+def _fit_arc_endpoints(sub: np.ndarray):
+    """Exact closed-form circular arc passing strictly through `sub[0]` and `sub[-1]`."""
+    p0, p3 = sub[0], sub[-1]
+    ch = p3 - p0
+    L = float(np.hypot(ch[0], ch[1]))
+    if L < 1e-6 or len(sub) < 3:
+        return None
+    M = 0.5 * (p0 + p3)
+    N = np.array([-ch[1], ch[0]], dtype=np.float64) / L
+    Q = sub[1:-1] - M
+    qN = Q @ N
+    denom = float(2.0 * (qN * qN).sum())
+    if denom < 1e-9:
+        return None
+    q2 = (Q * Q).sum(axis=1)
+    s = float(((q2 - 0.25 * L * L) * qN).sum() / denom)
+    cen = M + s * N
+    r = float(np.hypot(0.5 * L, s))
+    if not np.isfinite(r) or r < 1e-3:
+        return None
+    rad_vecs = sub - cen
+    dists = np.hypot(rad_vecs[:, 0], rad_vecs[:, 1])
+    errs = np.abs(dists - r)
+    max_err = float(errs.max())
+    sse = float((errs * errs).sum())
+
+    angs = np.arctan2(rad_vecs[:, 1], rad_vecs[:, 0])
+    da = np.diff(angs)
+    da = (da + np.pi) % (2.0 * np.pi) - np.pi
+    tot_ang = float(da.sum())
+    if abs(tot_ang) < 0.04 or abs(tot_ang) > 1.75 * np.pi:
+        return None
+    sgn = 1.0 if tot_ang > 0 else -1.0
+    if (da * sgn < -0.15).any():
+        return None
+
+    r0 = (p0 - cen) / r
+    r1 = (p3 - cen) / r
+    t0 = np.array([-sgn * r0[1], sgn * r0[0]], dtype=np.float64)
+    t1 = np.array([-sgn * r1[1], sgn * r1[0]], dtype=np.float64)
+    return cen, r, max_err, sse, t0, t1, sgn, abs(tot_ang)
+
+
+def _arc_to_cubic(p0: np.ndarray, p3: np.ndarray, cen: np.ndarray, r: float, sgn: float, span: float) -> np.ndarray:
+    """Convert circular arc to tangent-matched cubic Bezier."""
+    r0 = (p0 - cen) / r
+    r1 = (p3 - cen) / r
+    t0 = np.array([-sgn * r0[1], sgn * r0[0]], dtype=np.float64)
+    t1 = np.array([-sgn * r1[1], sgn * r1[0]], dtype=np.float64)
+    k = (4.0 / 3.0) * math.tan(span / 4.0) * r
+    return np.array([p0, p0 + k * t0, p3 - k * t1, p3], dtype=np.float64)
+
+
+def _fit_cubic_span(sub: np.ndarray, t_start: np.ndarray, t_end_in: np.ndarray, err: float):
+    """Fit a single Schneider cubic with Newton reparam; returns `(ctrl, max_err, sse)`."""
+    n = len(sub)
+    if n == 2:
+        d = float(np.hypot(*(sub[1] - sub[0]))) / 3.0
+        c = np.array([sub[0], sub[0] + t_start * d, sub[1] + t_end_in * d, sub[1]], dtype=np.float64)
+        return c, 0.0, 0.0
+    u = BF._chord_param(sub)
+    c = BF._gen_bezier(sub, u, t_start, t_end_in)
+    e2, _ = BF._max_err(sub, c, u)
+    if (0.85 * err) ** 2 < e2 < (3.8 * err) ** 2:
+        for _ in range(4):
+            u = BF._reparam(sub, c, u)
+            c2 = BF._gen_bezier(sub, u, t_start, t_end_in)
+            e2_new, _ = BF._max_err(sub, c2, u)
+            if e2_new <= e2:
+                c, e2 = c2, e2_new
+                if e2 <= (0.85 * err) ** 2:
+                    break
+            else:
+                break
+    d2 = np.sum((BF._bez(c, u) - sub) ** 2, axis=1)
+    return c, float(np.sqrt(d2.max())), float(d2.sum())
+
+
+@JK.njit(nogil=True, cache=True)
+def _jit_reproject_segment(
+    ctrl: np.ndarray,
+    pts: np.ndarray,
+    u: np.ndarray,
+    iters: int,
+) -> None:
+    """In-place safeguarded Newton closest-point parameter projection on one cubic Bezier."""
+    n = pts.shape[0]
+    if n <= 0:
+        return
+    u[0] = 0.0
+    if n == 1:
+        return
+    u[n - 1] = 1.0
+    if n == 2 or iters <= 0:
+        return
+
+    p0x, p0y = ctrl[0, 0], ctrl[0, 1]
+    p1x, p1y = ctrl[1, 0], ctrl[1, 1]
+    p2x, p2y = ctrl[2, 0], ctrl[2, 1]
+    p3x, p3y = ctrl[3, 0], ctrl[3, 1]
+    v01x, v01y = p1x - p0x, p1y - p0y
+    v12x, v12y = p2x - p1x, p2y - p1y
+    v23x, v23y = p3x - p2x, p3y - p2y
+    a2x, a2y = p2x - 2.0 * p1x + p0x, p2y - 2.0 * p1y + p0y
+    b2x, b2y = p3x - 2.0 * p2x + p1x, p3y - 2.0 * p2y + p1y
+
+    for k in range(1, n - 1):
+        px = pts[k, 0]
+        py = pts[k, 1]
+        t = u[k]
+        mt = 1.0 - t
+        mt2 = mt * mt
+        t2 = t * t
+        bx = mt2 * mt * p0x + 3.0 * mt2 * t * p1x + 3.0 * mt * t2 * p2x + t2 * t * p3x
+        by = mt2 * mt * p0y + 3.0 * mt2 * t * p1y + 3.0 * mt * t2 * p2y + t2 * t * p3y
+        qx = bx - px
+        qy = by - py
+        d2_cur = qx * qx + qy * qy
+
+        for _ in range(iters):
+            mt = 1.0 - t
+            mt2 = mt * mt
+            t2 = t * t
+            d1x = 3.0 * mt2 * v01x + 6.0 * mt * t * v12x + 3.0 * t2 * v23x
+            d1y = 3.0 * mt2 * v01y + 6.0 * mt * t * v12y + 3.0 * t2 * v23y
+            d2x = 6.0 * mt * a2x + 6.0 * t * b2x
+            d2y = 6.0 * mt * a2y + 6.0 * t * b2y
+
+            num = qx * d1x + qy * d1y
+            d1_2 = d1x * d1x + d1y * d1y
+            den = d1_2 + (qx * d2x + qy * d2y)
+            if den <= 1e-9:
+                den = d1_2
+            if den <= 1e-12:
+                break
+            dt = num / den
+            if dt > 0.15:
+                dt = 0.15
+            elif dt < -0.15:
+                dt = -0.15
+            t_new = t - dt
+            if t_new < 0.0:
+                t_new = 0.0
+            elif t_new > 1.0:
+                t_new = 1.0
+            if abs(t_new - t) < 1e-9:
+                break
+
+            mtn = 1.0 - t_new
+            mtn2 = mtn * mtn
+            tn2 = t_new * t_new
+            bxn = mtn2 * mtn * p0x + 3.0 * mtn2 * t_new * p1x + 3.0 * mtn * tn2 * p2x + tn2 * t_new * p3x
+            byn = mtn2 * mtn * p0y + 3.0 * mtn2 * t_new * p1y + 3.0 * mtn * tn2 * p2y + tn2 * t_new * p3y
+            qxn = bxn - px
+            qyn = byn - py
+            d2_new = qxn * qxn + qyn * qyn
+            if d2_new < d2_cur:
+                t = t_new
+                qx = qxn
+                qy = qyn
+                d2_cur = d2_new
+            else:
+                break
+        u[k] = t
+
+    for k in range(1, n - 1):
+        if u[k] < u[k - 1]:
+            u[k] = u[k - 1]
+    u[n - 1] = 1.0
+
+
+@JK.njit(nogil=True, cache=True)
+def _jit_reproject_all(
+    ctrls_arr: np.ndarray,
+    flat_subs: np.ndarray,
+    flat_us: np.ndarray,
+    sub_offsets: np.ndarray,
+    iters: int,
+) -> float:
+    """Reproject dense parameters orthogonally across all segments and return max error."""
+    M = ctrls_arr.shape[0]
+    max_d2 = 0.0
+    for k in range(M):
+        s0 = sub_offsets[k]
+        s1 = sub_offsets[k + 1]
+        if s1 - s0 >= 2:
+            _jit_reproject_segment(ctrls_arr[k], flat_subs[s0:s1], flat_us[s0:s1], iters)
+        p0x, p0y = ctrls_arr[k, 0, 0], ctrls_arr[k, 0, 1]
+        p1x, p1y = ctrls_arr[k, 1, 0], ctrls_arr[k, 1, 1]
+        p2x, p2y = ctrls_arr[k, 2, 0], ctrls_arr[k, 2, 1]
+        p3x, p3y = ctrls_arr[k, 3, 0], ctrls_arr[k, 3, 1]
+        for j in range(s0, s1):
+            t = flat_us[j]
+            mt = 1.0 - t
+            mt2 = mt * mt
+            t2 = t * t
+            bx = mt2 * mt * p0x + 3.0 * mt2 * t * p1x + 3.0 * mt * t2 * p2x + t2 * t * p3x
+            by = mt2 * mt * p0y + 3.0 * mt2 * t * p1y + 3.0 * mt * t2 * p2y + t2 * t * p3y
+            dx = bx - flat_subs[j, 0]
+            dy = by - flat_subs[j, 1]
+            d2 = dx * dx + dy * dy
+            if d2 > max_d2:
+                max_d2 = d2
+    return math.sqrt(max_d2)
+
+
+def reproject_params_newton(ctrl: np.ndarray, pts: np.ndarray, u: np.ndarray, iters: int = 2) -> np.ndarray:
+    """Return orthogonally reprojected parameters `u` for sample points `pts` onto cubic `ctrl`."""
+    ctrl_c = np.ascontiguousarray(ctrl, dtype=np.float64)
+    pts_c = np.ascontiguousarray(pts, dtype=np.float64)
+    u_out = np.ascontiguousarray(u, dtype=np.float64).copy()
+    _jit_reproject_segment(ctrl_c, pts_c, u_out, int(iters))
+    return u_out
+
+
+@JK.njit(nogil=True, cache=True)
+def _jit_global_g2_residuals(
+    x: np.ndarray,
+    M: int,
+    closed: bool,
+    lock_start_tan: bool,
+    lock_end_tan: bool,
+    node0: np.ndarray,
+    node_last: np.ndarray,
+    t_start: np.ndarray,
+    t_end: np.ndarray,
+    th_start: float,
+    th_end: float,
+    base_pts: np.ndarray,
+    base_th: np.ndarray,
+    base_n: np.ndarray,
+    flat_subs: np.ndarray,
+    flat_us: np.ndarray,
+    sub_offsets: np.ndarray,
+    S: float,
+    w_g2: float,
+    w_jerk: float,
+    w_bend: float,
+) -> np.ndarray:
+    """Scale-invariant residual evaluator for open and closed-loop G2 + jerk + bending optimization."""
+    n_g2 = M if closed else (M - 1)
+    res_out = np.empty(2 * flat_subs.shape[0] + 9 * M + n_g2, dtype=np.float64)
+    inv_S = 1.0 / S
+    Px = np.empty(M + 1, dtype=np.float64)
+    Py = np.empty(M + 1, dtype=np.float64)
+    Tx = np.empty(M + 1, dtype=np.float64)
+    Ty = np.empty(M + 1, dtype=np.float64)
+
+    if closed:
+        for k in range(M):
+            dn = x[k]
+            Px[k] = base_pts[k, 0] + dn * base_n[k, 0]
+            Py[k] = base_pts[k, 1] + dn * base_n[k, 1]
+            th = base_th[k] + x[M + k]
+            Tx[k] = math.cos(th)
+            Ty[k] = math.sin(th)
+        Px[M] = Px[0]
+        Py[M] = Py[0]
+        Tx[M] = Tx[0]
+        Ty[M] = Ty[0]
+        aa_off = 2 * M
+    else:
+        Px[0] = node0[0]
+        Py[0] = node0[1]
+        Px[M] = node_last[0]
+        Py[M] = node_last[1]
+        for k in range(M - 1):
+            dn = x[k]
+            Px[k + 1] = base_pts[k, 0] + dn * base_n[k, 0]
+            Py[k + 1] = base_pts[k, 1] + dn * base_n[k, 1]
+            th = base_th[k] + x[(M - 1) + k]
+            Tx[k + 1] = math.cos(th)
+            Ty[k + 1] = math.sin(th)
+        pos_x = 2 * (M - 1)
+        if lock_start_tan:
+            Tx[0] = t_start[0]
+            Ty[0] = t_start[1]
+        else:
+            th0 = th_start + x[pos_x]
+            Tx[0] = math.cos(th0)
+            Ty[0] = math.sin(th0)
+            pos_x += 1
+        if lock_end_tan:
+            Tx[M] = t_end[0]
+            Ty[M] = t_end[1]
+        else:
+            thM = th_end + x[pos_x]
+            Tx[M] = math.cos(thM)
+            Ty[M] = math.sin(thM)
+            pos_x += 1
+        aa_off = pos_x
+
+    k0_arr = np.empty(M, dtype=np.float64)
+    k1_arr = np.empty(M, dtype=np.float64)
+    pos = 0
+
+    for k in range(M):
+        p0x, p0y = Px[k], Py[k]
+        p3x, p3y = Px[k + 1], Py[k + 1]
+        a_l = x[aa_off + 2 * k]
+        a_r = x[aa_off + 2 * k + 1]
+        p1x = p0x + a_l * Tx[k]
+        p1y = p0y + a_l * Ty[k]
+        p2x = p3x - a_r * Tx[k + 1]
+        p2y = p3y - a_r * Ty[k + 1]
+
+        s0 = sub_offsets[k]
+        s1 = sub_offsets[k + 1]
+        for j in range(s0, s1):
+            t = flat_us[j]
+            mt = 1.0 - t
+            mt2 = mt * mt
+            t2 = t * t
+            b0 = mt2 * mt
+            b1 = 3.0 * mt2 * t
+            b2 = 3.0 * mt * t2
+            b3 = t2 * t
+            res_out[pos] = (b0 * p0x + b1 * p1x + b2 * p2x + b3 * p3x - flat_subs[j, 0]) * inv_S
+            res_out[pos + 1] = (b0 * p0y + b1 * p1y + b2 * p2y + b3 * p3y - flat_subs[j, 1]) * inv_S
+            pos += 2
+
+        v0x, v0y = p1x - p0x, p1y - p0y
+        v1x, v1y = p2x - p1x, p2y - p1y
+        v2x, v2y = p3x - p2x, p3y - p2y
+        n0 = math.hypot(v0x, v0y)
+        n2 = math.hypot(v2x, v2y)
+        if n0 < 1e-9 or n2 < 1e-9:
+            k0_arr[k] = 0.0
+            k1_arr[k] = 0.0
+        else:
+            k0_arr[k] = (2.0 / 3.0) * (v0x * v1y - v0y * v1x) / (n0 * n0 * n0)
+            k1_arr[k] = (2.0 / 3.0) * (v1x * v2y - v1y * v2x) / (n2 * n2 * n2)
+
+        a2x, a2y = p2x - 2.0 * p1x + p0x, p2y - 2.0 * p1y + p0y
+        b2x, b2y = p3x - 2.0 * p2x + p1x, p3y - 2.0 * p2y + p1y
+        prev_kap = 0.0
+        for idx in range(5):
+            t = 0.1 + 0.2 * idx
+            mt = 1.0 - t
+            mt2 = mt * mt
+            t2 = t * t
+            d1x = 3.0 * mt2 * v0x + 6.0 * mt * t * v1x + 3.0 * t2 * v2x
+            d1y = 3.0 * mt2 * v0y + 6.0 * mt * t * v1y + 3.0 * t2 * v2y
+            d2x = 6.0 * mt * a2x + 6.0 * t * b2x
+            d2y = 6.0 * mt * a2y + 6.0 * t * b2y
+            sp2 = d1x * d1x + d1y * d1y
+            sp = math.sqrt(sp2 if sp2 > 1e-9 else 1e-9)
+            den = sp * sp2
+            if den < 1e-9:
+                den = 1e-9
+            kap = (d1x * d2y - d1y * d2x) / den
+            res_out[pos] = w_bend * kap * math.sqrt(0.2 * sp * S)
+            pos += 1
+            if idx > 0:
+                res_out[pos] = w_jerk * (kap - prev_kap) * S
+                pos += 1
+            prev_kap = kap
+
+    for k in range(1, M):
+        res_out[pos] = w_g2 * (k1_arr[k - 1] - k0_arr[k]) * S
+        pos += 1
+    if closed:
+        res_out[pos] = w_g2 * (k1_arr[M - 1] - k0_arr[0]) * S
+        pos += 1
+
+    return res_out
+
+
+def _map_open_node_indices(segs: list[np.ndarray], Q: np.ndarray) -> list[int] | None:
+    """Monotonically map segment endpoints `[0..M]` onto open polyline `Q`."""
+    M = len(segs)
+    nQ = len(Q)
+    if nQ < M + 1:
+        return None
+    idx = [0]
+    for k in range(1, M):
+        lo = idx[-1] + 1
+        hi = nQ - (M - k)
+        if lo > hi:
+            return None
+        d2 = np.sum((Q[lo:hi + 1] - segs[k][0]) ** 2, axis=1)
+        idx.append(lo + int(np.argmin(d2)))
+    idx.append(nQ - 1)
+    return idx
+
+
+def _build_closed_unwrapped_q(segs: list[np.ndarray], Q: np.ndarray) -> np.ndarray | None:
+    """Roll closed polyline `Q` cleanly so index 0 aligns with `segs[0][0]`."""
+    if len(Q) < 4:
+        return None
+    closed_dup = float(np.hypot(*(Q[-1] - Q[0]))) < 1e-6
+    Q_base = Q[:-1] if closed_dup else Q
+    nQ = len(Q_base)
+    if nQ < len(segs) + 1:
+        return None
+    i0 = int(np.argmin(np.sum((Q_base - segs[0][0]) ** 2, axis=1)))
+    Q_rot = np.roll(Q_base, -i0, axis=0)
+    return np.vstack([Q_rot, Q_rot[:1]])
+
+
+def optimize_global_g2(
+    segs: list[np.ndarray],
+    Q: np.ndarray,
+    S: float = 4.0,
+    closed: bool = False,
+    max_node_shift: float = 0.30,
+    lam_g2: float = 0.42,
+    lam_jerk: float = 0.10,
+    lam_bend: float = 0.006,
+    lock_start_tan: bool = True,
+    lock_end_tan: bool = True,
+    outer_iters: int = 2,
+    max_nfev: int = 14,
+) -> list[np.ndarray]:
+    """Optimize G1/G2 continuity, clothoid jerk, bending energy, and orthogonal data error globally."""
+    M = len(segs)
+    if M < 2:
+        return segs
+
+    Q = np.asarray(Q, dtype=np.float64)
+    Q_use = _build_closed_unwrapped_q(segs, Q) if closed else Q
+    if Q_use is None:
+        return segs
+
+    if M > 16:
+        node_idx = _map_open_node_indices(segs, Q_use)
+        if node_idx is None:
+            return segs
+        cur = [c.copy() for c in segs]
+        win = 12
+        stride = 8
+        starts = list(range(0, M - win, stride))
+        if not starts or starts[-1] + win < M:
+            starts.append(M - win)
+        for i0 in starts:
+            i1 = i0 + win
+            Q_win = Q_use[node_idx[i0]:node_idx[i1] + 1]
+            ws_lock = lock_start_tan if (not closed and i0 == 0) else True
+            we_lock = lock_end_tan if (not closed and i1 == M) else True
+            cur[i0:i1] = optimize_global_g2(
+                cur[i0:i1], Q_win, S=S, closed=False,
+                max_node_shift=max_node_shift, lam_g2=lam_g2, lam_jerk=lam_jerk, lam_bend=lam_bend,
+                lock_start_tan=ws_lock, lock_end_tan=we_lock,
+                outer_iters=outer_iters, max_nfev=max_nfev,
+            )
+        if closed:
+            half = win // 2
+            Q_base = Q_use[:-1]
+            nB = len(Q_base)
+            s_start = node_idx[M - half] % nB
+            Q_seam_rot = np.roll(Q_base, -s_start, axis=0)
+            seam_segs = [c.copy() for c in (cur[M - half:] + cur[:half])]
+            # Locate end index on Q_seam_rot cleanly
+            end_i = int(np.argmin(np.sum((Q_seam_rot - seam_segs[-1][3]) ** 2, axis=1)))
+            if end_i > len(seam_segs):
+                Q_seam_slice = Q_seam_rot[:end_i + 1]
+                seam_opt = optimize_global_g2(
+                    seam_segs, Q_seam_slice, S=S, closed=False,
+                    max_node_shift=max_node_shift, lam_g2=lam_g2, lam_jerk=lam_jerk, lam_bend=lam_bend,
+                    lock_start_tan=True, lock_end_tan=True,
+                    outer_iters=1, max_nfev=max_nfev,
+                )
+                cur[M - half:] = seam_opt[:half]
+                cur[:half] = seam_opt[half:]
+                cur[-1][3] = cur[0][0].copy()
+        return cur
+
+    node_idx = _map_open_node_indices(segs, Q_use)
+    if node_idx is None:
+        return segs
+
+    sub_list = []
+    u_list = []
+    for k in range(M):
+        sub = Q_use[node_idx[k]:node_idx[k + 1] + 1]
+        if len(sub) < 2:
+            return segs
+        if len(sub) > 16:
+            idx_s = np.linspace(0, len(sub) - 1, 16).round().astype(int)
+            sub = sub[idx_s]
+        u_list.append(BF._chord_param(sub))
+        sub_list.append(sub)
+
+    flat_subs = np.ascontiguousarray(np.vstack(sub_list), dtype=np.float64)
+    flat_us = np.ascontiguousarray(np.concatenate(u_list), dtype=np.float64)
+    sub_offsets = np.zeros(M + 1, dtype=np.int32)
+    for k in range(M):
+        sub_offsets[k + 1] = sub_offsets[k] + len(sub_list[k])
+
+    segs_arr = np.ascontiguousarray(np.asarray(segs, dtype=np.float64))
+    err_before = float(_jit_reproject_all(segs_arr, flat_subs, flat_us, sub_offsets, 2))
+
+    # Build node frames and check smooth tangent joins
+    base_pts_list = []
+    base_th_list = []
+    base_n_list = []
+    a_init = []
+    a_hi = []
+
+    if closed:
+        join_indices = range(M)
+    else:
+        a_init.append(max(0.08 * S, float(np.hypot(*(segs[0][1] - segs[0][0])))))
+        a_hi.append(max(0.5 * S, 1.65 * float(np.hypot(*(segs[0][3] - segs[0][0])))))
+        join_indices = range(1, M)
+
+    for k in join_indices:
+        prev_seg = segs[(k - 1) % M]
+        next_seg = segs[k]
+        v_l = prev_seg[3] - prev_seg[2]
+        v_r = next_seg[1] - next_seg[0]
+        tl = _unit(v_l)
+        tr = _unit(v_r)
+        if float(tl @ tr) < 0.90:
+            return segs
+        tm = _unit(tl + tr)
+        base_pts_list.append(next_seg[0].copy())
+        base_th_list.append(float(math.atan2(tm[1], tm[0])))
+        base_n_list.append(np.array([-tm[1], tm[0]], dtype=np.float64))
+        ch_prev = float(np.hypot(*(prev_seg[3] - prev_seg[0])))
+        ch_next = float(np.hypot(*(next_seg[3] - next_seg[0])))
+        if closed:
+            # Ordered handle lengths per segment k: (a_k^+, a_k^-) mapped after loop for clarity
+            pass
+        else:
+            a_init.append(max(0.08 * S, float(np.hypot(*v_l))))
+            a_hi.append(max(0.5 * S, 1.65 * ch_prev))
+            a_init.append(max(0.08 * S, float(np.hypot(*v_r))))
+            a_hi.append(max(0.5 * S, 1.65 * ch_next))
+
+    if closed:
+        a_init = []
+        a_hi = []
+        for k in range(M):
+            ch_k = float(np.hypot(*(segs[k][3] - segs[k][0])))
+            hi_k = max(0.5 * S, 1.65 * ch_k)
+            a_init.append(max(0.08 * S, float(np.hypot(*(segs[k][1] - segs[k][0])))))
+            a_init.append(max(0.08 * S, float(np.hypot(*(segs[k][3] - segs[k][2])))))
+            a_hi.extend([hi_k, hi_k])
+    else:
+        a_init.append(max(0.08 * S, float(np.hypot(*(segs[-1][3] - segs[-1][2])))))
+        a_hi.append(max(0.5 * S, 1.65 * float(np.hypot(*(segs[-1][3] - segs[-1][0])))))
+
+    t_start = _unit(segs[0][1] - segs[0][0])
+    t_end = _unit(segs[-1][3] - segs[-1][2])
+    th_start = float(math.atan2(t_start[1], t_start[0]))
+    th_end = float(math.atan2(t_end[1], t_end[0]))
+    node0 = np.ascontiguousarray(segs[0][0], dtype=np.float64)
+    node_last = np.ascontiguousarray(segs[-1][3], dtype=np.float64)
+    base_pts_arr = np.ascontiguousarray(base_pts_list, dtype=np.float64)
+    base_th_arr = np.ascontiguousarray(base_th_list, dtype=np.float64)
+    base_n_arr = np.ascontiguousarray(base_n_list, dtype=np.float64)
+
+    n_nodes_var = M if closed else (M - 1)
+    n_end_th = 0 if closed else ((0 if lock_start_tan else 1) + (0 if lock_end_tan else 1))
+    shift_lim = max_node_shift * S
+
+    x0 = np.concatenate([
+        np.zeros(n_nodes_var, dtype=np.float64),
+        np.zeros(n_nodes_var, dtype=np.float64),
+        np.zeros(n_end_th, dtype=np.float64),
+        np.asarray(a_init, dtype=np.float64),
+    ])
+    lb = np.concatenate([
+        np.full(n_nodes_var, -shift_lim, dtype=np.float64),
+        np.full(n_nodes_var, -0.36, dtype=np.float64),
+        np.full(n_end_th, -0.10, dtype=np.float64),
+        np.full(2 * M, 0.04 * S, dtype=np.float64),
+    ])
+    ub = np.concatenate([
+        np.full(n_nodes_var, shift_lim, dtype=np.float64),
+        np.full(n_nodes_var, 0.36, dtype=np.float64),
+        np.full(n_end_th, 0.10, dtype=np.float64),
+        np.asarray(a_hi, dtype=np.float64),
+    ])
+    x0 = np.clip(x0, lb + 1e-6, ub - 1e-6)
+
+    def _unpack_arr(x: np.ndarray) -> np.ndarray:
+        Px = np.empty(M + 1, dtype=np.float64)
+        Py = np.empty(M + 1, dtype=np.float64)
+        Tx = np.empty(M + 1, dtype=np.float64)
+        Ty = np.empty(M + 1, dtype=np.float64)
+        if closed:
+            for k in range(M):
+                dn = x[k]
+                Px[k] = base_pts_arr[k, 0] + dn * base_n_arr[k, 0]
+                Py[k] = base_pts_arr[k, 1] + dn * base_n_arr[k, 1]
+                th = base_th_arr[k] + x[M + k]
+                Tx[k] = math.cos(th)
+                Ty[k] = math.sin(th)
+            Px[M], Py[M] = Px[0], Py[0]
+            Tx[M], Ty[M] = Tx[0], Ty[0]
+            aa_off = 2 * M
+        else:
+            Px[0], Py[0] = node0[0], node0[1]
+            Px[M], Py[M] = node_last[0], node_last[1]
+            for k in range(M - 1):
+                dn = x[k]
+                Px[k + 1] = base_pts_arr[k, 0] + dn * base_n_arr[k, 0]
+                Py[k + 1] = base_pts_arr[k, 1] + dn * base_n_arr[k, 1]
+                th = base_th_arr[k] + x[(M - 1) + k]
+                Tx[k + 1] = math.cos(th)
+                Ty[k + 1] = math.sin(th)
+            pos_x = 2 * (M - 1)
+            if lock_start_tan:
+                Tx[0], Ty[0] = t_start[0], t_start[1]
+            else:
+                th0 = th_start + x[pos_x]
+                Tx[0], Ty[0] = math.cos(th0), math.sin(th0)
+                pos_x += 1
+            if lock_end_tan:
+                Tx[M], Ty[M] = t_end[0], t_end[1]
+            else:
+                thM = th_end + x[pos_x]
+                Tx[M], Ty[M] = math.cos(thM), math.sin(thM)
+                pos_x += 1
+            aa_off = pos_x
+
+        out = np.empty((M, 4, 2), dtype=np.float64)
+        for k in range(M):
+            a_l = x[aa_off + 2 * k]
+            a_r = x[aa_off + 2 * k + 1]
+            out[k, 0, 0], out[k, 0, 1] = Px[k], Py[k]
+            out[k, 3, 0], out[k, 3, 1] = Px[k + 1], Py[k + 1]
+            out[k, 1, 0], out[k, 1, 1] = Px[k] + a_l * Tx[k], Py[k] + a_l * Ty[k]
+            out[k, 2, 0], out[k, 2, 1] = Px[k + 1] - a_r * Tx[k + 1], Py[k + 1] - a_r * Ty[k + 1]
+        return out
+
+    w_g2 = math.sqrt(max(lam_g2, 0.0)) * 3.1
+    w_jerk = math.sqrt(max(lam_jerk, 0.0)) * 1.6
+    w_bend = math.sqrt(max(lam_bend, 0.0))
+
+    def _residuals(x: np.ndarray) -> np.ndarray:
+        return _jit_global_g2_residuals(
+            x, M, bool(closed), bool(lock_start_tan), bool(lock_end_tan),
+            node0, node_last, t_start, t_end, th_start, th_end,
+            base_pts_arr, base_th_arr, base_n_arr,
+            flat_subs, flat_us, sub_offsets,
+            float(S), float(w_g2), float(w_jerk), float(w_bend),
+        )
+
+    try:
+        sol = least_squares(_residuals, x0, bounds=(lb, ub), method='trf', max_nfev=max_nfev, ftol=1e-4, xtol=1e-4)
+        cand_arr = _unpack_arr(sol.x)
+        err_after = float(_jit_reproject_all(cand_arr, flat_subs, flat_us, sub_offsets, 2))
+        if outer_iters >= 2 and float(np.max(np.abs(sol.x - x0))) > 1e-3:
+            sol2 = least_squares(
+                _residuals, sol.x, bounds=(lb, ub), method='trf',
+                max_nfev=max(8, max_nfev - 4), ftol=1e-4, xtol=1e-4,
+            )
+            cand2 = _unpack_arr(sol2.x)
+            err2 = float(_jit_reproject_all(cand2, flat_subs, flat_us, sub_offsets, 2))
+            if err2 <= max(err_before * 1.15, (0.44 if S >= 2.0 else 0.36) * S):
+                cand_arr, err_after = cand2, err2
+
+        if not np.all(np.isfinite(cand_arr)):
+            return segs
+        err_cap = max(err_before * 1.15, (0.44 if S >= 2.0 else 0.36) * S)
+        if err_after > err_cap:
+            return segs
+        for k in range(M):
+            c = cand_arr[k]
+            chL = float(np.hypot(*(c[3] - c[0])))
+            h1 = float(np.hypot(*(c[1] - c[0])))
+            h2 = float(np.hypot(*(c[3] - c[2])))
+            if chL > 1e-6 and (h1 > 1.70 * chL + 1e-6 or h2 > 1.70 * chL + 1e-6):
+                return segs
+        if closed:
+            cand_arr[-1, 3] = cand_arr[0, 0]
+        else:
+            cand_arr[0, 0] = node0
+            cand_arr[-1, 3] = node_last
+        return [cand_arr[k].copy() for k in range(M)]
+    except Exception:
+        return segs
+
+
+def reduce_smooth_knots(
+    segs: list[np.ndarray],
+    Q: np.ndarray,
+    S: float = 4.0,
+    err: float = 0.95,
+    closed: bool = False,
+    line_tol: float = 0.14,
+    arc_tol: float = 0.18,
+) -> tuple[list[np.ndarray], int]:
+    """Progressive global best-first knot removal grounded directly on dense reference `Q`."""
+    M = len(segs)
+    if M < 2 or (closed and M <= 3):
+        return segs, 0
+
+    Q = np.asarray(Q, dtype=np.float64)
+    Q_use = _build_closed_unwrapped_q(segs, Q) if closed else Q
+    if Q_use is None:
+        return segs, 0
+    node_idx = _map_open_node_indices(segs, Q_use)
+    if node_idx is None:
+        return segs, 0
+
+    cur_segs = [c.copy() for c in segs]
+    spans = [(node_idx[k], node_idx[k + 1] - node_idx[k]) for k in range(M)]
+    nQ_base = len(Q_use) - 1
+
+    lt = max(line_tol, 0.14 if S >= 2.0 else 0.11) * S
+    at = (arc_tol if S >= 2.0 else min(arc_tol, 0.16)) * S
+    err_lim = (0.64 if S >= 2.0 else 0.50) * err
+
+    def _slice_span(start_i: int, length: int, p_start: np.ndarray, p_end: np.ndarray) -> np.ndarray:
+        if not closed:
+            sub = Q_use[start_i:start_i + length + 1].copy()
+        else:
+            idxs = [(start_i + t) % nQ_base for t in range(length + 1)]
+            sub = Q_use[:-1][idxs].copy()
+        if len(sub) >= 2:
+            sub[0] = p_start
+            sub[-1] = p_end
+        if len(sub) > 33:
+            sub = sub[np.linspace(0, len(sub) - 1, 33).round().astype(int)]
+        return sub
+
+    def _eval_merge(k: int):
+        n = len(cur_segs)
+        if n < 2 or (closed and n <= 3):
+            return None
+        if not closed and k >= n - 1:
+            return None
+        nxt = (k + 1) % n
+        c1, c2 = cur_segs[k], cur_segs[nxt]
+        t1_e = _unit(c1[3] - c1[2])
+        t2_s = _unit(c2[1] - c2[0])
+        if float(t1_e @ t2_s) < 0.985:
+            return None
+
+        t_s = _unit(c1[1] - c1[0])
+        t_e = _unit(c2[3] - c2[2])
+        if float(t_s @ t_e) <= -0.45:
+            return None
+
+        ch = c2[3] - c1[0]
+        chL = float(np.hypot(ch[0], ch[1]))
+        if chL < 1e-6:
+            return None
+
+        pts_ref = _slice_span(spans[k][0], spans[k][1] + spans[nxt][1], c1[0], c2[3])
+        if len(pts_ref) < 3:
+            return None
+        arc_l = float(np.hypot(*np.diff(pts_ref, axis=0).T).sum())
+        if arc_l > 1.95 * chL:
+            return None
+
+        u_ch = ch / chL
+        n_ch = np.array([-u_ch[1], u_ch[0]], dtype=np.float64)
+        max_perp = float(np.abs((pts_ref - c1[0]) @ n_ch).max())
+
+        if max_perp <= lt and float(t_s @ u_ch) >= 0.996 and float(t_e @ u_ch) >= 0.996:
+            cand = np.array([c1[0], c1[0] + ch / 3.0, c1[0] + 2.0 * ch / 3.0, c2[3]], dtype=np.float64)
+            score = max_perp / max(err_lim, 1e-6)
+            return (score, cand)
+
+        arc = _fit_arc_endpoints(pts_ref)
+        if arc is not None:
+            cen, r, max_eA, _, t0_a, t1_a, sgn, span = arc
+            if 0.45 * S < r < 350.0 * S and max_eA <= at and span <= 0.85 * math.pi:
+                if float(t0_a @ t_s) > 0.996 and float(t1_a @ t_e) > 0.996:
+                    cand = _arc_to_cubic(c1[0], c2[3], cen, r, sgn, span)
+                    score = 0.04 + max_eA / max(err_lim, 1e-6)
+                    return (score, cand)
+
+        c_m, max_eC, _ = _fit_cubic_span(pts_ref, t_s, -t_e, err_lim)
+        if max_eC <= err_lim:
+            h1 = float(np.hypot(*(c_m[1] - c_m[0])))
+            h2 = float(np.hypot(*(c_m[3] - c_m[2])))
+            if h1 <= 1.55 * chL and h2 <= 1.55 * chL:
+                r1 = _cubic_curv_roughness(c1, S=S)
+                r2 = _cubic_curv_roughness(c2, S=S)
+                rm = _cubic_curv_roughness(c_m, S=S)
+                if rm <= 1.15 * (r1 + r2 + 0.25):
+                    score = 0.08 + max_eC / max(err_lim, 1e-6) + 0.05 * rm
+                    return (score, c_m)
+        return None
+
+    dropped = 0
+    cand_cache: dict[int, tuple[float, np.ndarray] | None] = {}
+    n_knots = len(cur_segs) if closed else (len(cur_segs) - 1)
+    for k in range(n_knots):
+        cand_cache[k] = _eval_merge(k)
+
+    while True:
+        best_k = -1
+        best_score = math.inf
+        best_cand = None
+        n_cur = len(cur_segs)
+        if n_cur < 2 or (closed and n_cur <= 3):
+            break
+        n_knots = n_cur if closed else (n_cur - 1)
+        for k in range(n_knots):
+            res = cand_cache.get(k)
+            if res is not None and res[0] < best_score:
+                best_score = res[0]
+                best_k = k
+                best_cand = res[1]
+        if best_k < 0 or best_cand is None:
+            break
+
+        nxt = (best_k + 1) % n_cur
+        cur_segs[best_k] = best_cand
+        spans[best_k] = (spans[best_k][0], spans[best_k][1] + spans[nxt][1])
+        cur_segs.pop(nxt)
+        spans.pop(nxt)
+        dropped += 1
+
+        n_new = len(cur_segs)
+        if n_new < 2 or (closed and n_new <= 3):
+            break
+        new_knots = n_new if closed else (n_new - 1)
+        # Re-index cached candidates cleanly around modified position
+        pivot = (best_k - 1) % n_new if (closed and best_k >= n_new) else best_k
+        new_cache: dict[int, tuple[float, np.ndarray] | None] = {}
+        dirty = {pivot, (pivot - 1) % n_new} if closed else {max(0, pivot - 1), min(new_knots - 1, pivot)}
+        for k in range(new_knots):
+            if k in dirty:
+                new_cache[k] = _eval_merge(k)
+            else:
+                old_idx = k if nxt > k else k + 1
+                new_cache[k] = cand_cache.get(old_idx)
+        cand_cache = new_cache
+
+    return cur_segs, dropped
+
+
+def _align_mild_g1(segs: list[np.ndarray], kinds: list[str] | None, closed: bool) -> None:
+    """Repair residual 4-22 deg tangent kinks across adjacent smooth (non-'L') segments."""
+    n = len(segs)
+    if n < 2:
+        return
+    pairs = range(n) if closed else range(n - 1)
+    for k in pairs:
+        nxt = (k + 1) % n
+        if kinds is not None and (kinds[k] == 'L' or kinds[nxt] == 'L'):
+            continue
+        c1, c2 = segs[k], segs[nxt]
+        v1 = c1[3] - c1[2]
+        v2 = c2[1] - c2[0]
+        n1 = float(np.hypot(v1[0], v1[1]))
+        n2 = float(np.hypot(v2[0], v2[1]))
+        if n1 > 1e-6 and n2 > 1e-6:
+            t1, t2 = v1 / n1, v2 / n2
+            dot = float(t1 @ t2)
+            if 0.927 < dot < 0.9975:
+                tm = _unit(t1 + t2)
+                c1[2] = c1[3] - n1 * tm
+                c2[1] = c2[0] + n2 * tm
+
+
+def optimize_smooth_run(
+    typed_segs: list[tuple[str, np.ndarray]],
+    Q: np.ndarray,
+    S: float = 4.0,
+    err: float = 0.95,
+    closed: bool = False,
+    fair_weight: float = 0.08,
+    max_node_shift: float = 0.30,
+    line_tol: float = 0.14,
+    arc_tol: float = 0.18,
+    lock_start_tan: bool = True,
+    lock_end_tan: bool = True,
+) -> list[np.ndarray]:
+    """Canonical-orientation global curve optimizer over smooth non-line runs in `typed_segs`."""
+    if not typed_segs:
+        return []
+    if len(typed_segs) == 1:
+        return [typed_segs[0][1].copy()]
+
+    Q = np.asarray(Q, dtype=np.float64)
+    smooth_kinds = ('C', 'A')
+    lam_g2 = 0.42 if S >= 2.0 else 0.30
+    lam_bend = 0.006 if S >= 2.0 else 0.002
+    mns_eff = max_node_shift if S >= 2.0 else min(max_node_shift, 0.22)
+
+    # Canonical orientation for open spans BEFORE promotion/solving -> bit-identical reversal symmetry
+    flip = False
+    if not closed and len(Q) >= 2:
+        p_start = (round(float(Q[0, 0]), 5), round(float(Q[0, 1]), 5))
+        p_end = (round(float(Q[-1, 0]), 5), round(float(Q[-1, 1]), 5))
+        flip = p_end < p_start
+        if p_end == p_start and len(Q) >= 3:
+            p_a = (round(float(Q[1, 0]), 5), round(float(Q[1, 1]), 5))
+            p_b = (round(float(Q[-2, 0]), 5), round(float(Q[-2, 1]), 5))
+            flip = p_b < p_a
+        if flip:
+            Q = Q[::-1].copy()
+            typed_segs = [(kind, c[::-1].copy()) for kind, c in reversed(typed_segs)]
+            lock_start_tan, lock_end_tan = lock_end_tan, lock_start_tan
+
+    def _is_locked_wall(c_k: np.ndarray) -> bool:
+        d = c_k[3] - c_k[0]
+        dx = abs(float(d[0]))
+        dy = abs(float(d[1]))
+        chL = math.hypot(dx, dy)
+        if chL > 16.0 * S:
+            return True
+        if chL >= 6.0 * S and min(dx, dy) <= 0.035 * chL:
+            return True
+        return False
+
+    # Promote non-locked curved 'L' micro-stubs & polygonal chord chains to 'C' so smooth curves
+    # (like curved hat brims or rounded corners) coalesce into clean arcs/G2 cubics against dense Q.
+    n_orig = len(typed_segs)
+    if n_orig >= 2:
+        promoted = list(typed_segs)
+        # Case 1: short smooth 'L' stub adjacent to a smooth curve ('C' or 'A')
+        for k, (kd, c_k) in enumerate(typed_segs):
+            if kd != 'L' or _is_locked_wall(c_k):
+                continue
+            chL = float(np.hypot(*(c_k[3] - c_k[0])))
+            if chL > 8.0 * S:
+                continue
+            has_smooth_nbr = (k > 0 and typed_segs[k - 1][0] in smooth_kinds) or (
+                k + 1 < n_orig and typed_segs[k + 1][0] in smooth_kinds
+            )
+            if not has_smooth_nbr:
+                continue
+            left_ok = (k == 0 and (lock_start_tan or (k + 1 < n_orig and typed_segs[k + 1][0] in smooth_kinds and float(_unit(c_k[3] - c_k[2]) @ _unit(typed_segs[k + 1][1][1] - typed_segs[k + 1][1][0])) >= 0.980))) or (
+                k > 0 and float(_unit(typed_segs[k - 1][1][3] - typed_segs[k - 1][1][2]) @ _unit(c_k[1] - c_k[0])) >= 0.965
+            )
+            right_ok = (k == n_orig - 1 and (lock_end_tan or (k > 0 and typed_segs[k - 1][0] in smooth_kinds and float(_unit(typed_segs[k - 1][1][3] - typed_segs[k - 1][1][2]) @ _unit(c_k[1] - c_k[0])) >= 0.980))) or (
+                k + 1 < n_orig and float(_unit(c_k[3] - c_k[2]) @ _unit(typed_segs[k + 1][1][1] - typed_segs[k + 1][1][0])) >= 0.965
+            )
+            if left_ok and right_ok:
+                promoted[k] = ('C', c_k)
+
+        # Case 2: contiguous polygonal curved-chord runs (>= 2 non-locked 'L's turning 1..12.8 deg per join)
+        k_run = 0
+        while k_run < n_orig:
+            kd, ck = promoted[k_run]
+            if kd != 'L' or _is_locked_wall(ck):
+                k_run += 1
+                continue
+            k_end = k_run
+            while k_end + 1 < n_orig and promoted[k_end + 1][0] == 'L' and not _is_locked_wall(promoted[k_end + 1][1]):
+                c_a = promoted[k_end][1]
+                c_b = promoted[k_end + 1][1]
+                dot_ab = float(_unit(c_a[3] - c_a[2]) @ _unit(c_b[1] - c_b[0]))
+                if not (0.975 <= dot_ab <= 0.99985):
+                    break
+                k_end += 1
+            if k_end > k_run:
+                for idx_p in range(k_run, k_end + 1):
+                    promoted[idx_p] = ('C', promoted[idx_p][1])
+                k_run = k_end + 1
+            else:
+                k_run += 1
+        typed_segs = promoted
+
+    # Fast closed-loop path when entire loop is smoothly joined
+    if closed and all(kind in smooth_kinds for kind, _ in typed_segs):
+        n_all = len(typed_segs)
+        all_smooth = True
+        for k in range(n_all):
+            c1 = typed_segs[k][1]
+            c2 = typed_segs[(k + 1) % n_all][1]
+            if float(_unit(c1[3] - c1[2]) @ _unit(c2[1] - c2[0])) < 0.965:
+                all_smooth = False
+                break
+        if all_smooth:
+            segs = [c.copy() for _, c in typed_segs]
+            segs = optimize_global_g2(
+                segs, Q, S=S, closed=True, max_node_shift=mns_eff,
+                lam_g2=lam_g2, lam_jerk=fair_weight, lam_bend=lam_bend,
+            )
+            segs, dropped = reduce_smooth_knots(
+                segs, Q, S=S, err=err, closed=True, line_tol=line_tol, arc_tol=arc_tol,
+            )
+            if dropped > 0 and len(segs) >= 2:
+                segs = optimize_global_g2(
+                    segs, Q, S=S, closed=True, max_node_shift=mns_eff,
+                    lam_g2=lam_g2, lam_jerk=fair_weight, lam_bend=lam_bend,
+                    outer_iters=1, max_nfev=10,
+                )
+            _align_mild_g1(segs, None, closed=True)
+            return segs
+
+    out: list[np.ndarray] = []
+    out_kinds: list[str] = []
+    n = len(typed_segs)
+    i = 0
+    q_cursor = 0
+
+    def _find_idx_after(pt: np.ndarray, start_pos: int, tail_reserve: int) -> int:
+        hi = max(start_pos, len(Q) - 1 - tail_reserve)
+        if start_pos >= hi:
+            return start_pos
+        d2 = np.sum((Q[start_pos:hi + 1] - pt) ** 2, axis=1)
+        return start_pos + int(np.argmin(d2))
+
+    while i < n:
+        kind, ctrl = typed_segs[i]
+        if kind not in smooth_kinds:
+            out.append(ctrl.copy())
+            out_kinds.append(kind)
+            q_cursor = _find_idx_after(ctrl[3], q_cursor, n - 1 - i)
+            i += 1
+            continue
+
+        j = i + 1
+        while j < n and typed_segs[j][0] in smooth_kinds:
+            c_prev = typed_segs[j - 1][1]
+            c_next = typed_segs[j][1]
+            if float(_unit(c_prev[3] - c_prev[2]) @ _unit(c_next[1] - c_next[0])) < 0.965:
+                break
+            j += 1
+
+        run = [typed_segs[k][1].copy() for k in range(i, j)]
+        is_ = 0 if i == 0 else _find_idx_after(run[0][0], q_cursor, n - i)
+        ie_ = (len(Q) - 1) if j == n else _find_idx_after(run[-1][3], is_ + len(run), n - j)
+        q_cursor = ie_
+
+        if len(run) >= 2 and ie_ > is_ + len(run):
+            Q_run = Q[is_:ie_ + 1]
+            l_s = True if (i > 0 or lock_start_tan or S < 2.0) else False
+            l_e = True if (j < n or lock_end_tan or S < 2.0) else False
+            run = optimize_global_g2(
+                run, Q_run, S=S, closed=False, max_node_shift=mns_eff,
+                lam_g2=lam_g2, lam_jerk=fair_weight, lam_bend=lam_bend,
+                lock_start_tan=l_s, lock_end_tan=l_e,
+            )
+            run, dropped = reduce_smooth_knots(
+                run, Q_run, S=S, err=err, closed=False, line_tol=line_tol, arc_tol=arc_tol,
+            )
+            if dropped > 0 and len(run) >= 2:
+                run = optimize_global_g2(
+                    run, Q_run, S=S, closed=False, max_node_shift=mns_eff,
+                    lam_g2=lam_g2, lam_jerk=fair_weight, lam_bend=lam_bend,
+                    lock_start_tan=l_s, lock_end_tan=l_e,
+                    outer_iters=1, max_nfev=10,
+                )
+            for c_r in run:
+                out.append(c_r)
+                out_kinds.append('C')
+        else:
+            for k_r in range(i, j):
+                out.append(typed_segs[k_r][1].copy())
+                out_kinds.append(typed_segs[k_r][0])
+        i = j
+
+    _align_mild_g1(out, out_kinds, closed=False)
+
+    if flip:
+        out = [c[::-1].copy() for c in reversed(out)]
+    return out
