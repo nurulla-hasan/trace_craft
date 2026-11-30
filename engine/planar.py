@@ -704,6 +704,7 @@ def merge_blur_transitions_mdl(L, cols, den, S=4):
 
             case1 = (
                 dc < 46.0 and d_de < 18.5
+                and area1[b] < 220.0 and area1[b] <= 0.26 * area1[a]
                 and ((sa > 30.0 and sb > 30.0 and dh <= 20.0) or max(sa, sb) <= 32.0)
                 and sharp < 0.46 and g_med < 16.5
             )
@@ -904,17 +905,23 @@ def self_critic_repair(L, cols, raw_crop_bgr, pad=8, S=4):
 
     # Check 2: Extreme flat-interior color drift repair
     for cid in list(cols_out):
-        if not (L_crop == cid).any():
+        reg_m = L_crop == cid
+        if not reg_m.any():
             continue
-        m_1x = (L_crop.reshape(h, S, w, S) == cid).mean(axis=(1, 3)) >= 0.90
+        c_cur = np.asarray(cols_out[cid], np.float32)
+        lum_cur = float(0.299 * c_cur[0] + 0.587 * c_cur[1] + 0.114 * c_cur[2])
+        m_1x = reg_m.reshape(h, S, w, S).mean(axis=(1, 3)) >= 0.90
         if int(m_1x.sum()) < 9:
             continue
         m_core = cv2.erode(m_1x.astype(np.uint8), k3) > 0
         if int(m_core.sum()) >= 6:
             pix_rgb = raw_crop_bgr[m_core][:, ::-1].astype(np.float32)
             raw_med = np.median(pix_rgb, axis=0)
+            raw_lum = float(0.299 * raw_med[0] + 0.587 * raw_med[1] + 0.114 * raw_med[2])
+            if lum_cur < 45.0 and raw_lum >= 38.0:
+                continue
             iqr = float((np.percentile(pix_rgb, 75, axis=0) - np.percentile(pix_rgb, 25, axis=0)).max())
-            if iqr < 22.0 and float(np.linalg.norm(np.asarray(cols_out[cid], np.float32) - raw_med)) >= 34.0:
+            if iqr < 22.0 and float(np.linalg.norm(c_cur - raw_med)) >= 34.0:
                 cols_out[cid] = raw_med.astype(float)
                 stats['color_fixes'] += 1
 
@@ -1541,8 +1548,12 @@ def _merge_collinear_line_segs(segs, S=4, closed=False):
             return False
         u = d / L_tot
         nn = np.array([-u[1], u[0]], dtype=np.float64)
-        dev_lim = min(0.68 * S, max(0.28 * S, 0.012 * L_tot))
-        cos_lim = math.cos(math.radians(9.5))
+        if L_tot < 45.0 * S:
+            dev_lim = min(0.32 * S, max(0.22 * S, 0.009 * L_tot))
+            cos_lim = math.cos(math.radians(5.0))
+        else:
+            dev_lim = min(0.68 * S, 0.010 * L_tot)
+            cos_lim = math.cos(math.radians(6.5))
         for sk in run:
             dk = sk[3] - sk[0]
             Lk = float(np.hypot(dk[0], dk[1]))
@@ -2319,8 +2330,14 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
         for ci, c in enumerate(chains):
             if not c['closed'] or ep_count[c['v'][0]] != 2: continue
             is_island = (c['left'] >= 0 and chain_count[c['left']] == 1) or (c['right'] >= 0 and chain_count[c['right']] == 1)
-            eff_tol = max(prim_tol, 0.38) if is_island else max(prim_tol, 0.42)
-            pr = fit_primitive(c['pts'], S=S, tol=eff_tol, allow_capsule=is_island)
+            per = float(np.hypot(*np.diff(np.asarray(c['pts'], float), axis=0).T).sum())
+            if (not is_island) and per >= 40.0 * S:
+                eff_tol = min(prim_tol, 0.20)
+                allow_cap = False
+            else:
+                eff_tol = max(prim_tol, 0.38) if is_island else max(prim_tol, 0.42)
+                allow_cap = is_island
+            pr = fit_primitive(c['pts'], S=S, tol=eff_tol, allow_capsule=allow_cap)
             if pr is not None:
                 if raw_crop is not None and den is not None:
                     pr = dehallucinate_rect_radius_1x(pr, L, pal_rgb, raw_crop, pad=pad, S=S)

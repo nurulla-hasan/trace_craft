@@ -1154,6 +1154,62 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         self.assertLess(float(np.hypot(*(merged[0][0] - pts_chain[0]))), 1e-6)
         self.assertLess(float(np.hypot(*(merged[0][3] - pts_chain[-1]))), 1e-6)
 
+    def test_phase8_audit_regression_guards(self):
+        import cv2
+        from engine import segment as SEG, planar as PL
+        S = 4
+
+        # (a) self_critic_repair Check 2 must not overwrite dark outline with adjacent fur/fill
+        raw_crop = np.full((60, 60, 3), 255, dtype=np.uint8)
+        raw_crop[10:16, 10:16] = [59, 51, 67]  # BGR -> RGB [67, 51, 59]
+        pad = 8
+        L_sc = np.full(((60 + 2 * pad) * S, (60 + 2 * pad) * S), -1, dtype=np.int32)
+        y0, x0 = pad * S, pad * S
+        # Thick 6x6 1x patch + multiple 2-px thin outline strips totaling >= 400 1x-px
+        L_sc[y0 + 10 * S:y0 + 16 * S, x0 + 10 * S:x0 + 16 * S] = 0
+        for row_1x in (20, 26, 32, 38, 44, 50):
+            L_sc[y0 + row_1x * S:y0 + (row_1x + 2) * S, x0 + 4 * S:x0 + 56 * S] = 0
+        cols_sc = {0: np.array([24.0, 11.0, 15.0], dtype=float)}
+        _, cols_sc_out, _ = PL.self_critic_repair(L_sc, cols_sc, raw_crop, pad=pad, S=S)
+        self.assertLess(float(cols_sc_out[0][0]), 35.0, f"Dark outline hijacked by Check 2: {cols_sc_out[0]}")
+
+        # (b) merge_blur_transitions_mdl case1 must preserve large deliberate cel-shading regions
+        L_bl = np.zeros((160, 160), dtype=np.int32)
+        L_bl[40:120, 40:120] = 1  # 400 1x-px (>= 220 1x-px) shaded region inside 1200 1x-px body
+        den_bl = np.zeros((160, 160, 3), dtype=np.uint8)
+        den_bl[L_bl == 0] = [34, 58, 118]
+        den_bl[L_bl == 1] = [26, 43, 95]
+        den_bl = cv2.GaussianBlur(den_bl, (9, 9), 2.5)
+        cols_bl = {0: np.array([118.0, 58.0, 34.0]), 1: np.array([95.0, 43.0, 26.0])}
+        _, cols_bl_out = PL.merge_blur_transitions_mdl(L_bl, cols_bl, den_bl, S=S)
+        self.assertEqual(len(cols_bl_out), 2, f"Expected large cel-shading region preserved, got {cols_bl_out}")
+
+        # (c) _merge_collinear_line_segs must preserve gentle circular curves (sag ~ 0.60 1x-px)
+        R_arc = 260.0 * S
+        dtheta = (12.0 * S) / R_arc
+        thetas = [k * dtheta for k in range(4)]
+        pts_arc = np.array([[R_arc * np.cos(t), R_arc * np.sin(t)] for t in thetas], dtype=np.float64)
+        segs_arc = [
+            np.array([p0, p0 + (p1 - p0) / 3.0, p0 + 2.0 * (p1 - p0) / 3.0, p1], dtype=np.float64)
+            for p0, p1 in zip(pts_arc[:-1], pts_arc[1:])
+        ]
+        arc_out = PL._merge_collinear_line_segs(segs_arc, S=S, closed=False)
+        self.assertEqual(len(arc_out), 3, f"Expected gentle curve preserved as 3 segs, got {len(arc_out)}")
+
+        # (d) complementary-hue neutral grey AA triangle suppression between red and teal
+        H, W = 80, 80
+        pal_bgr = np.array([[40, 40, 220], [180, 190, 40], [115, 118, 128]], dtype=np.uint8)
+        seed_g = np.full((H, W), -1, dtype=np.int32)
+        seed_g[:, :38] = 0
+        seed_g[:, 42:] = 1
+        seed_g[38:42, 39:42] = 2  # tiny 12-px grey AA bridge seeded between red & teal
+        den_g = np.zeros((H, W, 3), dtype=np.uint8)
+        den_g[seed_g == 0] = pal_bgr[0]
+        den_g[seed_g == 1] = pal_bgr[1]
+        den_g[:, 38:42] = pal_bgr[2]
+        L_g = SEG.unmix_edges(den_g, np.ones((H, W), dtype=bool), seed_g, pal_bgr, smooth_sigma=0.0)
+        self.assertNotEqual(int(L_g[40, 40]), 2, f"Expected complementary neutral AA triangle suppressed, got {int(L_g[40, 40])}")
+
 
 if __name__ == "__main__":
     unittest.main()

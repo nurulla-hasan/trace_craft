@@ -1309,6 +1309,67 @@ def unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.65, max_pair_dist=2
                     br_lbl = np.where(al_kb >= 0.50, kb, kd)
                     L[cy, cx] = np.where(m_corr, kb, np.where(m_br, br_lbl, lm))
 
+        # Complementary-hue neutral AA ghost suppressor:
+        # Removes low-chroma grey intermediate blobs (<= 80 4x-px) or unseeded AA strips caught strictly
+        # between two high-chroma opposing-hue regions (e.g. red & teal party-hat stripes).
+        pal_f_g = pal_bgr.astype(np.float32)
+        den_f_g = den.astype(np.float32)
+        active_g = [k for k in range(K) if (clean_seed == k).any()]
+        if len(active_g) >= 3:
+            hsv_p = cv2.cvtColor(np.clip(np.round(pal_f_g), 0, 255).astype(np.uint8).reshape(-1, 1, 3), cv2.COLOR_BGR2HSV).reshape(-1, 3)
+            H_deg = hsv_p[:, 0].astype(np.float32) * 2.0
+            S_val = hsv_p[:, 1].astype(np.float32)
+            hue_triples = []
+            for ii, ka in enumerate(active_g):
+                if S_val[ka] < 65.0:
+                    continue
+                for kb in active_g[ii + 1:]:
+                    if S_val[kb] < 65.0:
+                        continue
+                    dh_ab = min(abs(float(H_deg[ka] - H_deg[kb])), 360.0 - abs(float(H_deg[ka] - H_deg[kb])))
+                    if dh_ab < 50.0:
+                        continue
+                    s_lim = min(float(S_val[ka]), float(S_val[kb])) - 28.0
+                    v_ab = pal_f_g[kb] - pal_f_g[ka]
+                    vv_ab = float((v_ab * v_ab).sum())
+                    if vv_ab <= 1e-6:
+                        continue
+                    for lm in active_g:
+                        if lm == ka or lm == kb or S_val[lm] >= 45.0 or S_val[lm] >= s_lim:
+                            continue
+                        t_p = float(((pal_f_g[lm] - pal_f_g[ka]) * v_ab).sum()) / vv_ab
+                        if 0.15 <= t_p <= 0.85:
+                            perp_g = float(np.linalg.norm(pal_f_g[lm] - (pal_f_g[ka] + t_p * v_ab)))
+                            if perp_g <= 24.0:
+                                hue_triples.append((ka, lm, kb))
+            if hue_triples:
+                D_hue = {}
+                tiny_cache = {}
+                for ka, lm, kb in hue_triples:
+                    for kk in (ka, kb):
+                        if kk not in D_hue:
+                            D_hue[kk] = _edt(~(clean_seed == kk))
+                    if lm not in tiny_cache:
+                        lm_m = (L == lm) & mask
+                        if lm_m.any():
+                            _, cc_lm, st_lm, _ = cv2.connectedComponentsWithStats(lm_m.astype(np.uint8), connectivity=8)
+                            lut_lm = st_lm[:, 4] <= 80
+                            lut_lm[0] = False
+                            tiny_cache[lm] = lut_lm[cc_lm]
+                        else:
+                            tiny_cache[lm] = np.zeros((H, W), dtype=bool)
+                    cand_g = mask & (L == lm) & ((clean_seed < 0) | tiny_cache[lm]) & (D_hue[ka] <= 10.0) & (D_hue[kb] <= 10.0)
+                    if cand_g.any():
+                        gy, gx = np.where(cand_g)
+                        ip_g = den_f_g[gy, gx]
+                        v_ab = pal_f_g[kb] - pal_f_g[ka]
+                        vv_ab = float((v_ab * v_ab).sum()) + 1e-6
+                        al_b = np.clip(((ip_g - pal_f_g[ka]) * v_ab[None, :]).sum(axis=1) / vv_ab, 0.0, 1.0)
+                        res_ab = ((ip_g - (pal_f_g[ka] + al_b[:, None] * v_ab[None, :])) ** 2).sum(axis=1)
+                        hit_g = res_ab < np.float32(18.0 ** 2)
+                        if hit_g.any():
+                            L[gy[hit_g], gx[hit_g]] = np.where(al_b[hit_g] >= 0.50, kb, ka)
+
     # Ultra-gentle boundary polish (removes 4x pixel staircasing WITHOUT shrinking thin lines or needing dark_bias!)
     if smooth_sigma > 0 and K > 0:
         best_p = cv2.GaussianBlur(((L == 0) & mask).astype(np.float32), (0, 0), smooth_sigma)
