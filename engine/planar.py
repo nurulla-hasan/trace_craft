@@ -599,7 +599,145 @@ def merge_similar(L, cols, tol):
     return L3, {remap[u]: col[u] for u in uniq}
 
 
-def simplify_regions(L, cols, lam, S=4, a_small=0.0, max_dc=75.0, min_protect_area=1.6):
+def _compute_crack_sharpness(L, N, den):
+    """Median 3-px cross-boundary RGB gradient magnitude in `den` per unordered pair `(min(a,b), max(a,b))`."""
+    if den is None or N <= 1 or L.shape[0] < 4 or L.shape[1] < 4:
+        return {}
+    den_f = den.astype(np.float32)
+    codes_all = []
+    grads_all = []
+    mv = (L[:, 1:-2] != L[:, 2:-1]) & (L[:, 1:-2] >= 0) & (L[:, 2:-1] >= 0)
+    if mv.any():
+        gx = np.linalg.norm(den_f[:, 3:] - den_f[:, :-3], axis=2)
+        a = L[:, 1:-2][mv].astype(np.int64)
+        b = L[:, 2:-1][mv].astype(np.int64)
+        codes_all.append(np.minimum(a, b) * N + np.maximum(a, b))
+        grads_all.append(gx[mv])
+    mh = (L[1:-2, :] != L[2:-1, :]) & (L[1:-2, :] >= 0) & (L[2:-1, :] >= 0)
+    if mh.any():
+        gy = np.linalg.norm(den_f[3:, :] - den_f[:-3, :], axis=2)
+        a = L[1:-2, :][mh].astype(np.int64)
+        b = L[2:-1, :][mh].astype(np.int64)
+        codes_all.append(np.minimum(a, b) * N + np.maximum(a, b))
+        grads_all.append(gy[mh])
+    if not codes_all:
+        return {}
+    codes = np.concatenate(codes_all)
+    grads = np.concatenate(grads_all)
+    order = np.argsort(codes, kind='mergesort')
+    sc = codes[order]
+    sg = grads[order]
+    uniq, idx = np.unique(sc, return_index=True)
+    ends = np.append(idx[1:], len(sc))
+    out = {}
+    for k_i in range(len(uniq)):
+        cd = int(uniq[k_i])
+        out[(cd // N, cd % N)] = float(np.median(sg[idx[k_i]:ends[k_i]]))
+    return out
+
+
+def merge_blur_transitions_mdl(L, cols, den, S=4):
+    """Boundary-sharpness MDL region merge: eliminates smooth JPEG/gradient puddles and trapped same-hue
+    specks whose boundary gradient in `den` is diffuse (`sharp < 0.46..0.62`), while preserving crisp step edges."""
+    if den is None or len(cols) < 2:
+        return L, cols
+    L = L.copy()
+    for _pass in range(3):
+        ids = sorted(cols)
+        if len(ids) < 2:
+            break
+        N = max(ids) + 1
+        area4 = np.bincount(L[L >= 0].ravel(), minlength=N).astype(float)
+        area1 = area4 / (S * S)
+        adj = defaultdict(lambda: defaultdict(int))
+        touches_bg = np.zeros(N, dtype=bool)
+        for a_s, b_s in ((L[:, :-1], L[:, 1:]), (L[:-1, :], L[1:, :])):
+            m = (a_s != b_s) & (a_s >= 0) & (b_s >= 0)
+            if m.any():
+                codes, cnt = np.unique(a_s[m].astype(np.int64) * N + b_s[m], return_counts=True)
+                for cd, c in zip(codes.tolist(), cnt.tolist()):
+                    x, y = cd // N, cd % N
+                    adj[x][y] += c; adj[y][x] += c
+            m_abg = (a_s >= 0) & (b_s < 0)
+            if m_abg.any():
+                touches_bg[np.unique(a_s[m_abg])] = True
+            m_bbg = (b_s >= 0) & (a_s < 0)
+            if m_bbg.any():
+                touches_bg[np.unique(b_s[m_bbg])] = True
+        g_med_map = _compute_crack_sharpness(L, N, den)
+        col = {i: np.asarray(cols[i], float) for i in ids if area4[i] > 0}
+        keys = list(col.keys())
+        if len(keys) < 2:
+            break
+        rgb_u8 = np.array([np.clip(np.round(col[i]), 0, 255) for i in keys], np.uint8)
+        hsv_arr = cv2.cvtColor(rgb_u8.reshape(-1, 1, 3), cv2.COLOR_RGB2HSV).reshape(-1, 3).astype(float)
+        lab_arr = cv2.cvtColor((rgb_u8.astype(np.float32) / 255.0).reshape(-1, 1, 3), cv2.COLOR_RGB2Lab).reshape(-1, 3).astype(float)
+        hsv_m = {keys[idx]: hsv_arr[idx] for idx in range(len(keys))}
+        lab_m = {keys[idx]: lab_arr[idx] for idx in range(len(keys))}
+        lum_m = {i: 0.299 * col[i][0] + 0.587 * col[i][1] + 0.114 * col[i][2] for i in keys}
+
+        changed = False
+        parent = {i: i for i in keys}
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]; x = parent[x]
+            return x
+
+        pairs = sorted(g_med_map.keys(), key=lambda pr: g_med_map[pr] / max(float(np.linalg.norm(col.get(pr[0], 0) - col.get(pr[1], 0))), 1.0))
+        for u0, v0 in pairs:
+            if adj[u0].get(v0, 0) < 6:
+                continue
+            a, b = find(u0), find(v0)
+            if a == b or a not in col or b not in col:
+                continue
+            if area4[b] > area4[a]:
+                a, b = b, a
+            if min(lum_m[a], lum_m[b]) < 26.0:
+                continue
+            dc = float(np.linalg.norm(col[a] - col[b]))
+            d_de = float(np.linalg.norm(lab_m[a] - lab_m[b]))
+            g_med = g_med_map.get((min(u0, v0), max(u0, v0)), dc)
+            sharp = g_med / max(dc, 1.0)
+            ha, sa, _ = hsv_m[a]
+            hb, sb, _ = hsv_m[b]
+            dh = min(abs(ha - hb), 180.0 - abs(ha - hb)) * 2.0
+
+            case1 = (
+                dc < 46.0 and d_de < 18.5
+                and ((sa > 30.0 and sb > 30.0 and dh <= 20.0) or max(sa, sb) <= 32.0)
+                and sharp < 0.46 and g_med < 16.5
+            )
+            case2 = (
+                len(adj[b]) == 1 and (not touches_bg[b]) and area1[b] < 16.0
+                and sa > 35.0 and sb > 35.0 and dh <= 16.0
+                and (lum_m[a] - 50.0) < lum_m[b] < (lum_m[a] - 6.0)
+                and dc < 48.0 and sharp < 0.62
+            )
+            if not (case1 or case2):
+                continue
+            wa, wb = area4[a], area4[b]
+            if not case2 and wa < 2.5 * wb:
+                col[a] = (col[a] * wa + col[b] * wb) / max(wa + wb, 1.0)
+                lum_m[a] = 0.299 * col[a][0] + 0.587 * col[a][1] + 0.114 * col[a][2]
+            area4[a] = wa + wb; area4[b] = 0.0; parent[b] = a; changed = True
+
+        if not changed:
+            break
+        root = np.arange(N, dtype=np.int32)
+        for i in keys:
+            root[i] = find(i)
+        L = np.where(L >= 0, root[np.clip(L, 0, None)], -1).astype(np.int32)
+        uniq = sorted(set(int(root[i]) for i in keys))
+        remap = {u: k for k, u in enumerate(uniq)}
+        lut = np.full(N, -1, np.int32)
+        for u in uniq:
+            lut[u] = remap[u]
+        L = np.where(L >= 0, lut[np.clip(L, 0, None)], -1).astype(np.int32)
+        cols = {remap[u]: col[u] for u in uniq}
+    return L, cols
+
+
+def simplify_regions(L, cols, lam, S=4, a_small=0.0, max_dc=75.0, min_protect_area=1.6, den=None):
     """Ward-style agglomeration: merge the pair (a, b) of ADJACENT regions with the lowest cost
          cost = (A_a * A_b / (A_a + A_b)) * |c_a - c_b|^2        (areas in 1x pixels)
     until the cheapest merge costs more than `lam`.
@@ -627,6 +765,11 @@ def simplify_regions(L, cols, lam, S=4, a_small=0.0, max_dc=75.0, min_protect_ar
         if m_bbg.any():
             touches_bg[np.unique(b[m_bbg])] = True
     col = {i: np.asarray(cols[i], float) for i in cols}
+    g_med_map = _compute_crack_sharpness(L, N, den) if den is not None else {}
+    adj_g = defaultdict(dict)
+    for (x_g, y_g), gv in g_med_map.items():
+        adj_g[x_g][y_g] = gv
+        adj_g[y_g][x_g] = gv
     alive = {i: True for i in cols}; ver = defaultdict(int); parent = {i: i for i in cols}; deleted = set()
     cost = lambda a, b: area[a] * area[b] / (area[a] + area[b] + 1e-9) * float(((col[a] - col[b]) ** 2).sum())
     heap = []
@@ -643,6 +786,10 @@ def simplify_regions(L, cols, lam, S=4, a_small=0.0, max_dc=75.0, min_protect_ar
             dc = float(np.linalg.norm(col[a] - col[b]))
             if area[b] >= 22.0 and dc >= 22.0:
                 continue
+            if den is not None and area[b] >= 5.0 and dc >= 30.0:
+                g_ab = adj_g[a].get(b, 0.0)
+                if (g_ab / max(dc, 1.0)) >= 0.78:
+                    continue
             # True enclosed islands (button holes, eye highlights, Beluga dorsal shine, pearl highlight) are NEVER
             # AA slivers -> protect them down to gentle contrast (34 RGB); exterior border scraps get normal max_dc.
             is_enclosed_island = (len(adj[b]) == 1) and (not touches_bg[b])
@@ -668,6 +815,8 @@ def simplify_regions(L, cols, lam, S=4, a_small=0.0, max_dc=75.0, min_protect_ar
         for n, cnt in list(adj[b].items()):
             if n == a: continue
             adj[a][n] += cnt; adj[n][a] += cnt; adj[n].pop(b, None)
+            gv = max(adj_g[a].get(n, 0.0), adj_g[b].get(n, 0.0))
+            adj_g[a][n] = gv; adj_g[n][a] = gv; adj_g[n].pop(b, None)
         adj[a].pop(b, None); del adj[b]
         for n in adj[a]:
             if alive.get(n): heapq.heappush(heap, (cost(a, n), min(a, n), max(a, n), ver[min(a, n)], ver[max(a, n)]))
@@ -1094,6 +1243,182 @@ def smooth_parallel_ribbon_chains(chains, L, S=4.0, max_shift=0.24):
     return chains
 
 
+def straighten_collinear_tjunctions(chains, S=4.0, line_tol=0.36, min_span_len=7.0, skip_chains=None):
+    """Align collinear chains meeting across degree-3 T-junctions onto a single straight line.
+
+    At borders where vertical ribs/dividers meet a straight diagonal/H/V wall (e.g. chocolate bar
+    foil edge or striped wrapper), `extract_chains` splits the continuous wall into multiple short
+    chains pinned to quantized vertices. Fitting maximal collinear spans keeps outer junctions fixed,
+    projects interior T-junction vertices identically across all 3 incident chains -> 100% watertight."""
+    if not chains:
+        return chains
+    skip = skip_chains or set()
+    inc = defaultdict(list)
+    for ci, c in enumerate(chains):
+        if ci in skip or c['closed'] or len(c['pts']) < 2 or c['v'][0] == c['v'][-1]:
+            continue
+        inc[c['v'][0]].append((ci, False))
+        inc[c['v'][-1]].append((ci, True))
+
+    def _inward_tan(ci, at_end):
+        pts = np.asarray(chains[ci]['pts'], dtype=np.float64)
+        k = min(8, len(pts) - 1)
+        vec = (pts[-1 - k] - pts[-1]) if at_end else (pts[k] - pts[0])
+        n = float(np.hypot(vec[0], vec[1]))
+        return (vec / n) if n > 1e-9 else None
+
+    partner = {}   # (ci, at_end) -> (ci_other, other_at_end)
+    stem_at = {}   # v_id -> (ci_stem, stem_at_end)
+    for v_id in sorted(inc):
+        lst = inc[v_id]
+        if len(lst) != 3:
+            continue
+        tans = [_inward_tan(ci, end) for ci, end in lst]
+        if any(t is None for t in tans):
+            continue
+        best = None
+        for i_a, i_b, i_s in ((0, 1, 2), (0, 2, 1), (1, 2, 0)):
+            ci_a, _ = lst[i_a]
+            ci_b, _ = lst[i_b]
+            if ci_a == ci_b:
+                continue
+            regs_a = {chains[ci_a]['left'], chains[ci_a]['right']}
+            regs_b = {chains[ci_b]['left'], chains[ci_b]['right']}
+            if not (regs_a & regs_b):
+                continue
+            dot_ab = float(tans[i_a] @ tans[i_b])
+            if dot_ab >= -0.90:
+                continue
+            stem_perp = max(abs(float(tans[i_s] @ tans[i_a])), abs(float(tans[i_s] @ tans[i_b])))
+            if stem_perp >= 0.85:
+                continue
+            if best is None or dot_ab < best[0]:
+                best = (dot_ab, i_a, i_b, i_s)
+        if best is not None:
+            _, i_a, i_b, i_s = best
+            ea, eb, es = lst[i_a], lst[i_b], lst[i_s]
+            partner[ea] = eb
+            partner[eb] = ea
+            stem_at[v_id] = es
+
+    if not partner:
+        return chains
+
+    used_chains = set()
+    pinned_ends = set()
+    lt = line_tol * S
+    min_len = min_span_len * S
+
+    def _trace_seq(start_ci, start_at_end):
+        # Trace full maximal doubly-linked collinear sequence through `start_ci`
+        seq_fwd = [(start_ci, not start_at_end)]  # forward goes toward `end` if start_at_end==False
+        seen = {start_ci}
+        # Extend forward from tail of seq_fwd
+        while True:
+            cur_ci, cur_fwd = seq_fwd[-1]
+            cur_exit_end = cur_fwd  # if fwd=True, exits at v[-1] (at_end=True)
+            nxt = partner.get((cur_ci, cur_exit_end))
+            if nxt is None or nxt[0] in seen:
+                break
+            seq_fwd.append((nxt[0], not nxt[1]))
+            seen.add(nxt[0])
+        # Extend backward from head of seq_fwd
+        while True:
+            cur_ci, cur_fwd = seq_fwd[0]
+            cur_enter_end = not cur_fwd
+            prv = partner.get((cur_ci, cur_enter_end))
+            if prv is None or prv[0] in seen:
+                break
+            seq_fwd.insert(0, (prv[0], prv[1]))
+            seen.add(prv[0])
+        return seq_fwd
+
+    for ci_s in range(len(chains)):
+        if ci_s in used_chains:
+            continue
+        has_link = ((ci_s, False) in partner) or ((ci_s, True) in partner)
+        if not has_link:
+            continue
+        seq = _trace_seq(ci_s, False)
+        for ci, _ in seq:
+            used_chains.add(ci)
+        if len(seq) < 2:
+            continue
+
+        # Concatenate sequence polylines cleanly
+        pts_chunks = []
+        chain_slices = []  # (s_idx, e_idx, ci, fwd)
+        joins = []         # (m_idx, v_id, join_idx) between chain m_idx and m_idx+1
+        cur_idx = 0
+        for m_idx, (ci, fwd) in enumerate(seq):
+            p_arr = np.asarray(chains[ci]['pts'], dtype=np.float64)
+            ori = p_arr if fwd else p_arr[::-1]
+            if m_idx == 0:
+                pts_chunks.append(ori.copy())
+                s_idx = 0
+                cur_idx = len(ori) - 1
+            else:
+                v_join = chains[ci]['v'][0] if fwd else chains[ci]['v'][-1]
+                joins.append((m_idx - 1, v_join, cur_idx))
+                pts_chunks.append(ori[1:].copy())
+                s_idx = cur_idx
+                cur_idx += len(ori) - 1
+            chain_slices.append((s_idx, cur_idx, ci, fwd))
+        P_sup = np.vstack(pts_chunks)
+
+        # Greedily straighten maximal spans of >= 2 consecutive chains whose combined polyline fits a line within `lt`
+        n_c = len(chain_slices)
+        a = 0
+        while a < n_c - 1:
+            best_b = None
+            sa = chain_slices[a][0]
+            for b in range(a + 1, n_c):
+                eb = chain_slices[b][1]
+                sub = P_sup[sa:eb + 1]
+                ch = sub[-1] - sub[0]
+                chL = float(np.hypot(ch[0], ch[1]))
+                if chL < 1e-6:
+                    continue
+                u = ch / chL
+                nn = np.array([-u[1], u[0]], dtype=np.float64)
+                max_perp = float(np.abs((sub - sub[0]) @ nn).max())
+                if max_perp <= lt and chL >= min_len:
+                    best_b = b
+            if best_b is not None:
+                sa = chain_slices[a][0]
+                eb = chain_slices[best_b][1]
+                p0 = P_sup[sa].copy()
+                p1 = P_sup[eb].copy()
+                u = (p1 - p0) / max(float(np.hypot(*(p1 - p0))), 1e-9)
+                for idx_p in range(sa + 1, eb):
+                    P_sup[idx_p] = p0 + float((P_sup[idx_p] - p0) @ u) * u
+                for m_idx in range(a, best_b + 1):
+                    ms, me, ci, fwd = chain_slices[m_idx]
+                    sl = P_sup[ms:me + 1].copy()
+                    if ms == sa and (ci, not fwd) in pinned_ends:
+                        sl[0] = np.asarray(chains[ci]['pts'], dtype=np.float64)[-1 if (not fwd) else 0]
+                    if me == eb and (ci, fwd) in pinned_ends:
+                        sl[-1] = np.asarray(chains[ci]['pts'], dtype=np.float64)[-1 if fwd else 0]
+                    chains[ci]['pts'] = sl if fwd else sl[::-1].copy()
+                for m_idx, v_join, j_idx in joins:
+                    if a <= m_idx < best_b and v_join in stem_at:
+                        st_ci, st_end = stem_at[v_join]
+                        new_pt = P_sup[j_idx].copy()
+                        st_pts = np.asarray(chains[st_ci]['pts'], dtype=np.float64).copy()
+                        old_pt = st_pts[-1 if st_end else 0].copy()
+                        delta = new_pt - old_pt
+                        st_pts[-1 if st_end else 0] = new_pt
+                        if len(st_pts) >= 4:
+                            st_pts[-2 if st_end else 1] += 0.5 * delta
+                        chains[st_ci]['pts'] = st_pts
+                        pinned_ends.add((st_ci, st_end))
+                a = best_b + 1
+            else:
+                a += 1
+
+    return chains
+
+
 def subpixel_refine_chains(chains, pal_rgb=None, den=None, max_shift=0.50, phi_sigma=0.0):
     """Zero-bias geometric sub-pixel de-staircasing for integer 4x pixel-crack chains.
 
@@ -1146,6 +1471,20 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
     smooth = int(min(smooth, (n / 6.0) ** 2))
     if smooth > 0 and n >= 12:
         R = BF.de_notch(R, closed=False, iters=2 if fair else 1)
+    lk_set = set()
+    if mdl_solver and tot >= 14.0:
+        ps_f = (round(float(R[0, 0]), 5), round(float(R[0, 1]), 5))
+        pe_f = (round(float(R[-1, 0]), 5), round(float(R[-1, 1]), 5))
+        flip_s = pe_f < ps_f
+        R_in = R[::-1].copy() if flip_s else R
+        R_sh, lk_raw = CS.sharpen_subpixel_corners(
+            R_in, closed=False, S=S, line_tol=0.14, min_run_len=2.2, max_bevel=2.4, corner_deg=42.0
+        )
+        if lk_raw:
+            R = R_sh[::-1].copy() if flip_s else R_sh
+            R[0] = P[0]; R[-1] = P[-1]
+            n = len(R)
+            lk_set = {(n - 1 - idx if flip_s else idx) for idx in lk_raw if 0 < idx < n - 1}
     Rs = BF.taubin(R, 3, False, max_dev=max_dev)
     ang = np.zeros(n)
     ang_m = np.zeros(n)
@@ -1161,10 +1500,11 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
         vm1 = b - Rs[i_lo]; vm2 = Rs[i_hi] - b
         cm = vm1[:, 0] * vm2[:, 1] - vm1[:, 1] * vm2[:, 0]; dm = (vm1 * vm2).sum(1)
         ang_m[idx] = np.abs(np.degrees(np.arctan2(cm, dm)))
+    cand_c = set(int(i) for i in np.where(((ang > corner_deg) & (ang_m > 26.0)) | ((ang > 38.0) & (ang_m > 56.0)))[0]) | lk_set
     corners = []
-    for i in np.where((ang > corner_deg) & (ang_m > 26.0))[0]:
+    for i in sorted(cand_c):
         lo = max(0, i - win); hi = min(n, i + win + 1)
-        if ang[i] >= ang[lo:hi].max() and (not corners or i - corners[-1] > win):
+        if (i in lk_set or ang[i] >= ang[lo:hi].max()) and (not corners or i - corners[-1] > win):
             corners.append(int(i))
     cuts = [0] + corners + [n - 1]
     segs = []
@@ -1180,16 +1520,18 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
             if np.abs((Q - Q[0]) @ nn).max() < lt:
                 segs.append(np.array([Q[0], Q[0] + ch / 3, Q[0] + 2 * ch / 3, Q[-1]])); continue
         m_q = len(Q)
-        use_f = smooth > 0 and m_q >= 12
-        if use_f:
-            sm_q = max(smooth, min(64 if fair else 48, int(m_q * (1.5 if fair else 1.2))))
-            md_q = min(max_dev, 1.75 if fair else 1.55) if max_dev is not None else None
-            err_q = max(err, 1.45 if fair else 1.25) if m_q >= 14 else err
+        if fair:
+            sm_q = min(36, max(smooth, int(m_q * 1.2))) if (smooth > 0 and m_q >= 12) else smooth
+            md_q = min(max_dev, 1.35) if max_dev is not None else 1.35
+            err_q = max(err, 1.18) if m_q >= 14 else err
         else:
-            sm_q, md_q, err_q = smooth, max_dev, err
+            # Keep interior boundaries crisp so subtle sharp corners & narrow features never melt
+            sm_q = min(smooth, 12) if (smooth > 0 and m_q >= 12) else smooth
+            md_q = min(max_dev, 0.85) if max_dev is not None else 0.85
+            err_q = err
         if mdl_solver and m_q >= 14:
-            fw = (0.18 if fair else 0.12)
-            mns = (0.40 if fair else 0.30)
+            fw = 0.16 if fair else 0.08
+            mns = 0.36 if fair else 0.24
             segs += CS.fit_span_locking_straight_runs(
                 Q, sm_q, md_q, err_q, S=S, lt_eff=lt_eff, at_eff=at_eff,
                 fair_weight=fw, max_node_shift=mns, closed_loop=False,
@@ -1223,31 +1565,40 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
             use_fair = not small
             if use_fair and sm_eff > 0:
                 P = BF.de_notch(P, closed=True, iters=2 if fair else 1)
+            lk_loop = set()
+            if use_fair and per >= 16.0 * S:
+                P_sh, lk_raw = CS.sharpen_subpixel_corners(
+                    P, closed=True, S=S, line_tol=0.14, min_run_len=2.2, max_bevel=2.4, corner_deg=42.0
+                )
+                if lk_raw and len(P_sh) >= 8:
+                    P = P_sh
+                    lk_loop = lk_raw
             n = len(P)
             Ps = BF.taubin(P, 3, True, max_dev=max_dev)
             ang = BF.turning_angles(Ps, 3)
             win_m = min(6, max(3, n // 5))
             ang_m = BF.turning_angles(Ps, win_m) if win_m > 3 else ang
-            cand = np.where((ang > cdeg) & (ang_m > 26.0))[0]
+            cand = set(int(i) for i in np.where(((ang > cdeg) & (ang_m > 26.0)) | ((ang > 38.0) & (ang_m > 56.0)))[0]) | lk_loop
             corners = []
-            for i in cand:
+            for i in sorted(cand):
                 lo = [(i + k) % n for k in range(-3, 4)]
-                if ang[i] >= ang[lo].max():
+                if i in lk_loop or ang[i] >= ang[lo].max():
                     if not corners or ((i - corners[-1]) % n > 3 and (corners[0] - i) % n > 3):
                         corners.append(int(i))
             out = []
             if len(corners) == 0:
                 s = int(np.argmax(ang))
-                use_f = use_fair and n >= 12 and sm_eff > 0
-                if use_f:
-                    sm_c = max(sm_eff, min(64 if fair else 48, int(n * (1.5 if fair else 1.15))))
-                    md_c = min(max_dev, 1.75 if fair else 1.55) if (n >= 16 and max_dev is not None) else max_dev
-                    err_c = max(err, 1.45 if fair else 1.25) if n >= 14 else err
+                if use_fair and fair:
+                    sm_c = min(36, max(sm_eff, int(n * 1.2))) if (n >= 12 and sm_eff > 0) else sm_eff
+                    md_c = min(max_dev, 1.35) if (n >= 16 and max_dev is not None) else 1.35
+                    err_c = max(err, 1.18) if n >= 14 else err
                 else:
-                    sm_c, md_c, err_c = sm_eff, max_dev, err
+                    sm_c = min(sm_eff, 14) if (use_fair and n >= 12 and sm_eff > 0) else sm_eff
+                    md_c = min(max_dev, 0.90) if max_dev is not None else 0.90
+                    err_c = err
                 Pr_raw = np.roll(P, -s, axis=0)
-                fw = (0.18 if fair else 0.12) if use_f else 0.06
-                mns = (0.40 if fair else 0.30) if use_f else 0.24
+                fw = 0.16 if (use_fair and fair) else 0.08
+                mns = 0.36 if (use_fair and fair) else 0.24
                 if use_fair and n >= 14:
                     out = CS.fit_span_locking_straight_runs(
                         Pr_raw, sm_c, md_c, err_c, S=S, lt_eff=lt_eff, at_eff=at_eff,
@@ -1272,16 +1623,17 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                         if np.abs((Q_raw - Q_raw[0]) @ nn).max() < lt:
                             out.append(np.array([Q_raw[0], Q_raw[0] + ch / 3, Q_raw[0] + 2 * ch / 3, Q_raw[-1]]))
                             continue
-                    use_f = use_fair and m >= 12 and sm_eff > 0
-                    if use_f:
-                        sm_c = max(sm_eff, min(64 if fair else 48, int(m * (1.5 if fair else 1.15))))
-                        md_c = min(max_dev, 1.75 if fair else 1.55) if (m >= 16 and max_dev is not None) else max_dev
-                        err_c = max(err, 1.45 if fair else 1.25) if m >= 14 else err
+                    if use_fair and fair:
+                        sm_c = min(36, max(sm_eff, int(m * 1.2))) if (m >= 12 and sm_eff > 0) else sm_eff
+                        md_c = min(max_dev, 1.35) if (m >= 16 and max_dev is not None) else 1.35
+                        err_c = max(err, 1.18) if m >= 14 else err
                     else:
-                        sm_c, md_c, err_c = sm_eff, max_dev, err
+                        sm_c = min(sm_eff, 14) if (use_fair and m >= 12 and sm_eff > 0) else sm_eff
+                        md_c = min(max_dev, 0.90) if max_dev is not None else 0.90
+                        err_c = err
                     if use_fair and m >= 14:
-                        fw = (0.18 if fair else 0.12)
-                        mns = (0.40 if fair else 0.30)
+                        fw = 0.16 if fair else 0.08
+                        mns = 0.36 if fair else 0.24
                         out += CS.fit_span_locking_straight_runs(
                             Q_raw, sm_c, md_c, err_c, S=S, lt_eff=lt_eff, at_eff=at_eff,
                             fair_weight=fw, max_node_shift=mns, closed_loop=False,
@@ -1293,8 +1645,8 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                         k_t = min(3, len(Q) - 1)
                         ta = BF._unit(Q[k_t] - Q[0]); tb = BF._unit(Q[-1 - k_t] - Q[-1])
                         if len(Q) >= 8:
-                            fw = (0.18 if fair else 0.12) if use_f else 0.06
-                            mns = (0.40 if fair else 0.30) if use_f else 0.24
+                            fw = 0.16 if (use_fair and fair) else 0.08
+                            mns = 0.36 if (use_fair and fair) else 0.24
                             out += CS.solve_smooth_span(Q, ta, tb, err=err_c, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
                         else:
                             out += BF.fit_cubic(Q, ta, tb, err_c)
@@ -1311,7 +1663,7 @@ def _signed_area(P):
     return 0.5 * float(np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1]))
 
 
-def fit_primitive(pts, S=4, tol=0.32):
+def fit_primitive(pts, S=4, tol=0.32, allow_capsule=True):
     """Test if a closed loop fits a <circle>, <ellipse>, or rounded <rect rx> within `tol` 1x-pixels.
     Returns None or dict(kind='circle'|'ellipse'|'rect', ...) in 4x pixel coordinates."""
     P = np.asarray(pts[:-1], float)
@@ -1423,7 +1775,7 @@ def fit_primitive(pts, S=4, tol=0.32):
                 if best_r is not None:
                     _, err_r, p90_r, r_best, f_best, cx_f, cy_f, w_f, h_f = best_r
                     ok_std = err_r < tol * S
-                    ok_cap = (ratio >= 2.2 and f_best >= 0.70 and p90_r < 0.28 * S and err_r < 1.05 * S)
+                    ok_cap = allow_capsule and (ratio >= 2.2 and f_best >= 0.70 and p90_r < 0.28 * S and err_r < 1.05 * S)
                     if ok_std or ok_cap:
                         final_ang = float(angle)
                         for target_ang in (-90.0, -45.0, 0.0, 45.0, 90.0):
@@ -1432,7 +1784,7 @@ def fit_primitive(pts, S=4, tol=0.32):
                                 if snap_r is not None:
                                     _, s_err, s_p90, s_rb, s_fb, s_cx, s_cy, s_w, s_h = snap_r
                                     s_ok_std = s_err < tol * S
-                                    s_ok_cap = (ratio >= 2.2 and s_fb >= 0.70 and s_p90 < 0.28 * S and s_err < 1.05 * S)
+                                    s_ok_cap = allow_capsule and (ratio >= 2.2 and s_fb >= 0.70 and s_p90 < 0.28 * S and s_err < 1.05 * S)
                                     if s_ok_std or s_ok_cap:
                                         final_ang = float(target_ang)
                                         r_best, cx_f, cy_f, w_f, h_f = s_rb, s_cx, s_cy, s_w, s_h
@@ -1670,8 +2022,10 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
             cols = {remap[u]: cols[u] for u in uniq}
         if merge_tol > 0:
             L, cols = merge_similar(L, cols, merge_tol)
+        if halo_clean:
+            L, cols = merge_blur_transitions_mdl(L, cols, den, S=S)
         if simplify > 0:
-            L, cols = simplify_regions(L, cols, simplify, S, max_dc=max_dc)
+            L, cols = simplify_regions(L, cols, simplify, S, max_dc=max_dc, den=den)
         if raw_crop is not None:
             L, cols, c_stats = self_critic_repair(L, cols, raw_crop, pad=pad, S=S)
             if critic_stats_out is not None:
@@ -1690,7 +2044,6 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
         subpixel_refine_chains(chains, pal_rgb, den)
         if raw_crop is not None:
             refine_chains_1x_coverage(chains, pal_rgb, raw_crop, pad=pad, S=S)
-        smooth_parallel_ribbon_chains(chains, L, S=S)
     # Build region-to-chain map first (including -1 exterior silhouette for exact seam clipPath!)
     starts = {l: defaultdict(list) for l in np.unique(L) if l >= 0}
     bg_starts = defaultdict(list)
@@ -1713,10 +2066,17 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
         for ci, c in enumerate(chains):
             if not c['closed'] or ep_count[c['v'][0]] != 2: continue
             is_island = (c['left'] >= 0 and chain_count[c['left']] == 1) or (c['right'] >= 0 and chain_count[c['right']] == 1)
-            if is_island:
-                pr = fit_primitive(c['pts'], S=S, tol=prim_tol)
-                if pr is not None:
-                    prims[ci] = pr
+            eff_tol = max(prim_tol, 0.38) if is_island else max(prim_tol, 0.42)
+            pr = fit_primitive(c['pts'], S=S, tol=eff_tol, allow_capsule=is_island)
+            if pr is not None:
+                prims[ci] = pr
+    if subpixel and den is not None:
+        saved_prim_pts = {ci: chains[ci]['pts'].copy() for ci in prims}
+        smooth_parallel_ribbon_chains(chains, L, S=S, max_shift=0.14)
+        for ci, p_orig in saved_prim_pts.items():
+            chains[ci]['pts'] = p_orig
+    if subpixel:
+        straighten_collinear_tjunctions(chains, S=S, skip_chains=set(prims))
     fits = []
     for ci, c in enumerate(chains):
         if ci in prims:

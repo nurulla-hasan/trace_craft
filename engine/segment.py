@@ -861,6 +861,24 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                                 break
                 if is_aa_blob:
                     continue
+                # Reject weak-step-edge darkened blur puddles/ringing of an existing flat-core same-hue fill
+                if area < 480 and flat_ratio < 0.35 and float(med_p[0]) >= 22.0 and ch_p >= 14.0 and ring_sub.any():
+                    hue_b = float(np.degrees(np.arctan2(med_p[2], med_p[1])))
+                    ring_med_bgr = np.median(den[y0_b:y1_b, x0_b:x1_b][ring_sub].astype(np.float32), axis=0)
+                    step_bgr = float(np.linalg.norm(med_bgr - ring_med_bgr))
+                    for ci_ex, c_ex in enumerate(C_arr):
+                        if not from_flat[ci_ex]:
+                            continue
+                        ch_ex = float(np.hypot(c_ex[1], c_ex[2]))
+                        dL_ex = float(c_ex[0] - med_p[0])
+                        if ch_ex >= 14.0 and 4.0 < dL_ex < 20.0:
+                            hue_ex = float(np.degrees(np.arctan2(c_ex[2], c_ex[1])))
+                            dh_ex = abs((hue_b - hue_ex + 180.0) % 360.0 - 180.0)
+                            if dh_ex <= 16.0 and (step_bgr < 22.0 or flat_ratio < 0.12):
+                                is_aa_blob = True
+                                break
+                if is_aa_blob:
+                    continue
             # Reject desaturated JPEG-4:2:0 exterior filament ghosts of an existing flat-core chromatic cluster
             if body_open is not None and flat_ratio < 0.15 and med_p[0] >= 18.0:
                 ext_frac = float((m_blob & ~body_open).sum()) / max(area, 1)

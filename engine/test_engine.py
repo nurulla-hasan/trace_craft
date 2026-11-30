@@ -833,6 +833,219 @@ class TestTraceCraftEngineV4(unittest.TestCase):
                     long_lines.append((L, dev))
         self.assertEqual(len(long_lines), 0, f"Circle should never be flattened into straight lines: {long_lines}")
 
+    def test_phase7_blur_transition_mdl_merges_puddles_keeps_stripes(self) -> None:
+        from . import planar as PL
+
+        # Build a 200x200 4x canvas matching Wrapped Candy / PB Cup geometry:
+        # 0: black outline (#0f0606), 1: tan bottom panel (#d4843b), 2: orange top fill (#ec7c1f)
+        # 3: diffuse blurred gradient puddle (#d86314, area1=108, sharp < 0.35) -> MUST merge into orange!
+        # 4: diffuse enclosed darker same-hue speck (#d26016, area1=9, dc~38) -> MUST merge into orange!
+        # 5,6,7: three crisp step-edge vertical stripes (#9b4b1a, area1=10.5 each, dc~65, sharp~1.0) -> MUST survive!
+        L = np.full((200, 200), -1, np.int32)
+        L[16:184, 16:184] = 0
+        L[28:100, 28:172] = 2
+        L[100:172, 28:172] = 1
+        L[76:100, 28:100] = 3
+        L[40:52, 130:142] = 4
+        for idx_s, x0 in enumerate((48, 86, 124), start=5):
+            L[148:172, x0:x0 + 6] = idx_s
+
+        den = np.full((200, 200, 3), 255, np.uint8)
+        den[L == 0] = (6, 6, 15)        # #0f0606 BGR
+        den[L == 1] = (59, 132, 212)    # #d4843b BGR
+        den[L == 2] = (31, 124, 236)    # #ec7c1f BGR
+
+        # Apply smooth vertical ramp into puddle L==3 & blurred speck L==4 while leaving crisp stripes untouched
+        orange_band = np.full((72, 144, 3), (31, 124, 236), np.float32)
+        orange_band[48:72, 0:72] = (20, 99, 216)   # #d86314 puddle core
+        orange_band[12:24, 102:114] = (22, 96, 210)  # #d26016 speck core
+        # Blur boundary around puddle (y=40..56) and speck (10..26, 100..116)
+        blurred = cv2.GaussianBlur(orange_band, (0, 0), 4.2)
+        den[68:84, 28:100] = np.clip(np.round(blurred[40:56, 0:72]), 0, 255).astype(np.uint8)
+        den[84:100, 28:100] = (20, 99, 216)
+        den[34:58, 124:148] = np.clip(np.round(blurred[6:30, 96:120]), 0, 255).astype(np.uint8)
+
+        # Crisp unblurred step-edge stripes (dc ~ 66 vs tan, cost ~ 39k < simplify=50k)
+        for idx_s in (5, 6, 7):
+            den[L == idx_s] = (26, 85, 165)  # #a5551a BGR
+
+        pal_rgb = np.array(
+            [
+                [15, 6, 6],
+                [212, 132, 59],
+                [236, 124, 31],
+                [216, 99, 20],
+                [210, 96, 22],
+                [165, 75, 26],
+                [165, 75, 26],
+                [165, 75, 26],
+            ],
+            dtype=np.uint8,
+        )
+        _, _, regs = PL.planar_group(
+            L,
+            pal_rgb,
+            S=4,
+            err=0.95,
+            smooth=24,
+            max_dev=1.4,
+            den=den,
+            return_regions=True,
+            snap_tol=16.0,
+            merge_tol=13.0,
+            simplify=50e3,
+            max_dc=70.0,
+            prim_tol=0.32,
+            halo_clean=True,
+            subpixel=True,
+            mdl_solver=True,
+        )
+
+        rgbs = [
+            (np.array([int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)], dtype=np.float32), area)
+            for h, area in regs
+        ]
+        # Diffuse puddle (#d86314 -> 216,99,20) and fake speck (#d26016 -> 210,96,22) MUST merge into orange (#ec7c1f)
+        puddle_rgb = np.array([216.0, 99.0, 20.0], dtype=np.float32)
+        self.assertTrue(
+            all(float(np.linalg.norm(c - puddle_rgb)) >= 14.0 for c, _ in rgbs),
+            f"Expected diffuse blur puddle & speck merged into orange, got: {regs}",
+        )
+        # Sharp vertical stripes (#a5551a -> 165,85,26) MUST all survive intact (~432 4x-px)
+        stripe_rgb = np.array([165.0, 85.0, 26.0], dtype=np.float32)
+        stripe_area = sum(a for c, a in rgbs if float(np.linalg.norm(c - stripe_rgb)) < 15.0)
+        self.assertGreaterEqual(
+            stripe_area,
+            380,
+            f"Expected all 3 sharp vertical stripes to survive (~432 4x-px), got stripe_area={stripe_area} in {regs}",
+        )
+
+    def test_phase7_hollow_square_ring_and_beveled_90deg_corners(self) -> None:
+        import re as _re
+        from . import planar as PL
+
+        # 1. Hollow rectangular frame at exact Chocolate Bar scale (outer 56x76, inner 38x58 4x-px; wall 9 4x-px -> triggers ribbon smoother)
+        S = 4
+        L = np.full((120, 120), -1, np.int32)
+        L[10:110, 10:110] = 0
+
+        def _rrect_mask(cx, cy, hw, hh, r):
+            yy, xx = np.mgrid[0:120, 0:120]
+            qx = np.abs(xx - cx) - (hw - r)
+            qy = np.abs(yy - cy) - (hh - r)
+            return (np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r) <= 0.0
+
+        L[_rrect_mask(60.0, 60.0, 28.0, 38.0, 4.0)] = 1
+        L[_rrect_mask(60.0, 60.0, 19.0, 29.0, 2.0)] = 2
+
+        den = np.full((120, 120, 3), 255, np.uint8)
+        den[L == 0] = (33, 52, 107)   # #6b3421 BGR
+        den[L == 1] = (16, 35, 78)    # #4e2310 BGR
+        den[L == 2] = (33, 52, 107)   # #6b3421 BGR
+
+        pal_rgb = np.array([[107, 52, 33], [78, 35, 16], [107, 52, 33]], dtype=np.uint8)
+        svg_out, _ = PL.planar_group(
+            L,
+            pal_rgb,
+            S=S,
+            err=0.95,
+            smooth=24,
+            max_dev=1.4,
+            den=den,
+            prim_tol=0.36,
+            subpixel=True,
+            mdl_solver=True,
+            seams=False,
+        )
+        m_ring = _re.search(r'<path fill="#4e2310" d="([^"]+)"/>', svg_out)
+        self.assertIsNotNone(m_ring, f"Expected #4e2310 hollow frame path in: {svg_out}")
+        assert m_ring is not None
+        d_ring = m_ring.group(1)
+        n_lines = len(_re.findall(r"[lL]", d_ring))
+        n_arcs = len(_re.findall(r"[aA]", d_ring))
+        n_cubics = len(_re.findall(r"[cC]", d_ring))
+        self.assertGreaterEqual(n_lines, 8, f"Expected >= 8 straight walls on hollow square frame, got d={d_ring}")
+        self.assertEqual(n_arcs, 8, f"Expected 8 exact circular corner arcs on hollow square frame, got d={d_ring}")
+        self.assertEqual(n_cubics, 0, f"Expected 0 cubic walls on hollow square frame, got d={d_ring}")
+
+        # 2. Open U-shaped rectangular bracket with beveled 90-deg corners (`ang3 < 52`, `ang6 > 58`)
+        L_u = np.full((140, 140), -1, np.int32)
+        L_u[36:104, 24:100] = 0
+        L_u[104:124, 16:108] = 1
+        u_chains = PL.extract_chains(L_u)
+        PL.subpixel_refine_chains(u_chains)
+        u_open = max((c for c in u_chains if (not c["closed"]) and len(c["pts"]) > 40), key=lambda c: len(c["pts"]))
+        pts_b = u_open["pts"].copy()
+        for _ in range(8):
+            pts_b[1:-1] = 0.5 * pts_b[1:-1] + 0.25 * (pts_b[:-2] + pts_b[2:])
+        segs_u = PL.fit_chain(
+            pts_b, err=0.95, smooth=24, max_dev=1.4, S=S, fair=False, mdl_solver=True, line_tol=0.10, arc_tol=0.14
+        )
+        self.assertEqual(len(segs_u), 3, f"Expected 3 crisp straight segments for U-bracket, got {len(segs_u)}")
+        for s in segs_u:
+            ch = s[3] - s[0]
+            L_s = float(np.hypot(*ch))
+            nn = np.array([-ch[1], ch[0]]) / max(L_s, 1e-6)
+            dev = max(abs(float((s[1] - s[0]) @ nn)), abs(float((s[2] - s[0]) @ nn)))
+            self.assertLess(dev, 0.05, f"Expected straight segment in U-bracket, got dev={dev}")
+
+    def test_phase7_collinear_tjunction_straightens_through_line(self) -> None:
+        from . import planar as PL
+
+        # 160x240 4x label grid with a continuous diagonal border (slope 0.22) between
+        # dark region 0 below and 4 vertical stripe regions 1..4 above (3 degree-3 T-junctions!).
+        L = np.full((160, 240), -1, np.int32)
+        yy, xx = np.mgrid[0:160, 0:240]
+        y_line = 80.0 + 0.22 * (xx - 20.0)
+        box_m = (xx >= 20) & (xx < 220) & (yy >= 30) & (yy < 140)
+        above = box_m & (yy < y_line)
+        below = box_m & (yy >= y_line)
+        L[below] = 0
+        L[above & (xx < 70)] = 1
+        L[above & (xx >= 70) & (xx < 120)] = 2
+        L[above & (xx >= 120) & (xx < 170)] = 3
+        L[above & (xx >= 170)] = 4
+
+        chains = PL.extract_chains(L)
+        PL.subpixel_refine_chains(chains)
+        PL.straighten_collinear_tjunctions(chains, S=4.0)
+
+        # Collect the 4 open chains along the diagonal border (region 0 on one side, {1,2,3,4} on other)
+        diag_chains = [
+            c for c in chains
+            if (not c["closed"]) and (
+                (c["left"] == 0 and c["right"] in (1, 2, 3, 4))
+                or (c["right"] == 0 and c["left"] in (1, 2, 3, 4))
+            )
+        ]
+        self.assertEqual(len(diag_chains), 4, f"Expected 4 diagonal T-junction sub-chains, got {len(diag_chains)}")
+
+        all_pts = np.vstack([c["pts"] for c in diag_chains])
+        cen = all_pts.mean(axis=0)
+        _, _, vt = np.linalg.svd(all_pts - cen, full_matrices=False)
+        u_dir = vt[0]
+        n_dir = np.array([-u_dir[1], u_dir[0]])
+        max_perp = float(np.abs((all_pts - cen) @ n_dir).max())
+        self.assertLess(
+            max_perp,
+            0.12,
+            f"Expected all 4 T-junction diagonal sub-chains collinear within <0.12 4x-px, got max_perp={max_perp:.3f}",
+        )
+
+        # Verify 100% watertight T-junctions: vertical stem chain endpoints MUST match shared diagonal endpoints!
+        by_v = {}
+        for c in chains:
+            if c["closed"]:
+                continue
+            by_v.setdefault(c["v"][0], []).append(c["pts"][0])
+            by_v.setdefault(c["v"][-1], []).append(c["pts"][-1])
+        tj_count = sum(1 for pts_v in by_v.values() if len(pts_v) == 3)
+        self.assertGreaterEqual(tj_count, 3)
+        for v_id, pts_v in by_v.items():
+            if len(pts_v) == 3:
+                for p_b in pts_v[1:]:
+                    self.assertLess(float(np.hypot(*(p_b - pts_v[0]))), 1e-9, f"T-junction {v_id} split apart!")
+
 
 if __name__ == "__main__":
     unittest.main()
