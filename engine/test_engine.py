@@ -1046,6 +1046,114 @@ class TestTraceCraftEngineV4(unittest.TestCase):
                 for p_b in pts_v[1:]:
                     self.assertLess(float(np.hypot(*(p_b - pts_v[0]))), 1e-9, f"T-junction {v_id} split apart!")
 
+    def test_phase7b_corridor_overshoot_sharp_rect_rx_and_no_double_chamfer(self):
+        from engine import segment as SEG, planar as PL
+        import cv2
+        # (a) Corridor overshoot rescue: warm chocolate pixel strip between dark frame and outline
+        H, W = 80, 80
+        den = np.zeros((H, W, 3), dtype=np.uint8)
+        pal_bgr = np.array([[36, 56, 116], [21, 32, 75], [4, 5, 26]], dtype=np.uint8)
+        seed_lbl = np.full((H, W), -1, dtype=np.int32)
+        seed_lbl[:, :25] = 0
+        seed_lbl[10:24, 25:56] = 1
+        seed_lbl[56:70, 25:56] = 1
+        seed_lbl[24:56, 25:44] = 1
+        seed_lbl[:, 56:] = 2
+        for k in range(3):
+            den[seed_lbl == k] = pal_bgr[k]
+        den[24:56, 44:56] = [31, 45, 98]
+        mask = np.ones((H, W), dtype=bool)
+        L = SEG.unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.0)
+        self.assertEqual(int(L[40, 49]), 0, f"Expected corridor label 0, got {int(L[40, 49])}")
+
+        # (b) Sharp rounded rectangle rx must not be over-rounded by bonus bias
+        img_r = np.zeros((96, 68), dtype=np.uint8)
+        r_true = 3.5
+        x0, y0, x1, y1 = 12.0, 16.0, 56.0, 80.0
+        poly = []
+        for a in np.linspace(np.pi, 1.5 * np.pi, 6):
+            poly.append([x0 + r_true + r_true * np.cos(a), y0 + r_true + r_true * np.sin(a)])
+        for a in np.linspace(-np.pi / 2, 0, 6):
+            poly.append([x1 - r_true + r_true * np.cos(a), y0 + r_true + r_true * np.sin(a)])
+        for a in np.linspace(0, np.pi / 2, 6):
+            poly.append([x1 - r_true + r_true * np.cos(a), y1 - r_true + r_true * np.sin(a)])
+        for a in np.linspace(np.pi / 2, np.pi, 6):
+            poly.append([x0 + r_true + r_true * np.cos(a), y1 - r_true + r_true * np.sin(a)])
+        cv2.fillPoly(img_r, [np.round(np.asarray(poly)).astype(np.int32)], 255)
+        img_r = cv2.GaussianBlur(img_r, (5, 5), 1.4)
+        _, bw = cv2.threshold(img_r, 127, 255, cv2.THRESH_BINARY)
+        cnts, _ = cv2.findContours(bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        cnt = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+        P_rect = np.vstack([cnt, cnt[:1]])
+        pr = PL.fit_primitive(P_rect, S=4)
+        self.assertIsNotNone(pr)
+        self.assertEqual(pr["kind"], "rect")
+        self.assertLessEqual(pr["r"], 5.2, f"Expected crisp rect r<=5.2, got {pr['r']:.2f}")
+
+        # (c) U-arch open chain with r=10 4x-px 90-deg bevels -> 3 straight sides, no 45-deg chamfers
+        u_pts = []
+        for y in np.linspace(140.0, 40.0, 26):
+            u_pts.append([30.0, y])
+        for t in np.linspace(0.2, 0.8, 4):
+            u_pts.append([30.0 + 10.0 * t, 40.0 - 10.0 * t])
+        for x in np.linspace(40.0, 160.0, 31):
+            u_pts.append([x, 30.0])
+        for t in np.linspace(0.2, 0.8, 4):
+            u_pts.append([160.0 + 10.0 * t, 30.0 + 10.0 * t])
+        for y in np.linspace(40.0, 140.0, 26):
+            u_pts.append([170.0, y])
+        segs = PL.fit_chain(np.asarray(u_pts, dtype=np.float64), err=0.6, smooth=14, step=2.0, S=4, fair=True, mdl_solver=True)
+        self.assertEqual(len(segs), 3, f"Expected 3 U-arch segments without double-cut chamfers, got {len(segs)}")
+
+    def test_phase7c_optical_corridor_sharp_1x_rect_and_collinear_merge(self):
+        from engine import segment as SEG, planar as PL
+        # (a1) 3-tone collinear palette corridor rescue (even when AI-darkened corridor seeded as midtone 1)
+        H, W = 80, 80
+        den = np.zeros((H, W, 3), dtype=np.uint8)
+        pal_bgr = np.array([[35, 56, 115], [25, 36, 82], [6, 7, 29]], dtype=np.uint8)
+        seed_lbl = np.full((H, W), -1, dtype=np.int32)
+        seed_lbl[:, :30] = 0
+        seed_lbl[20:60, 44:52] = 1
+        seed_lbl[:, 54:] = 2
+        den[:] = pal_bgr[2]
+        den[seed_lbl == 0] = pal_bgr[0]
+        den[seed_lbl == 1] = pal_bgr[1]
+        den[20:60, 30:52] = [29, 46, 98]
+        mask = np.ones((H, W), dtype=bool)
+        L = SEG.unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.0)
+        self.assertEqual(int(L[40, 48]), 0, f"Expected optical corridor pixel rescued to 0, got {int(L[40, 48])}")
+
+        # (a2) False midtone AA bridge removal between 0 and 2 far from true midtone seed 1
+        seed_b = np.full((H, W), -1, dtype=np.int32)
+        seed_b[:, :50] = 0
+        seed_b[:, 54:] = 2
+        seed_b[2:14, 42:54] = 1
+        den_b = np.zeros((H, W, 3), dtype=np.uint8)
+        den_b[seed_b == 0] = pal_bgr[0]
+        den_b[seed_b == 2] = pal_bgr[2]
+        den_b[seed_b == 1] = pal_bgr[1]
+        den_b[25:75, 50:54] = [18, 32, 73]
+        L_b = SEG.unmix_edges(den_b, mask, seed_b, pal_bgr, smooth_sigma=0.0)
+        self.assertNotEqual(int(L_b[50, 52]), 1, f"Expected no false midtone bridge at (50,52), got {int(L_b[50, 52])}")
+
+        # (b) Collinear multi-piece straight chain merges cleanly into 1 straight cubic
+        S = 4.0
+        pts_chain = np.array([
+            [87.34, 67.54],
+            [83.79, 67.15],
+            [64.17, 63.79],
+            [63.24, 63.56],
+            [17.00, 54.14],
+        ], dtype=np.float64) * S
+        segs_in = [
+            np.array([p0, p0 + (p1 - p0) / 3.0, p0 + 2.0 * (p1 - p0) / 3.0, p1], dtype=np.float64)
+            for p0, p1 in zip(pts_chain[:-1], pts_chain[1:])
+        ]
+        merged = PL._merge_collinear_line_segs(segs_in, S=S, closed=False)
+        self.assertEqual(len(merged), 1, f"Expected 1 merged straight segment, got {len(merged)}")
+        self.assertLess(float(np.hypot(*(merged[0][0] - pts_chain[0]))), 1e-6)
+        self.assertLess(float(np.hypot(*(merged[0][3] - pts_chain[-1]))), 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

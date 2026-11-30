@@ -1243,7 +1243,7 @@ def smooth_parallel_ribbon_chains(chains, L, S=4.0, max_shift=0.24):
     return chains
 
 
-def straighten_collinear_tjunctions(chains, S=4.0, line_tol=0.36, min_span_len=7.0, skip_chains=None):
+def straighten_collinear_tjunctions(chains, S=4.0, line_tol=0.42, min_span_len=7.0, skip_chains=None):
     """Align collinear chains meeting across degree-3 T-junctions onto a single straight line.
 
     At borders where vertical ribs/dividers meet a straight diagonal/H/V wall (e.g. chocolate bar
@@ -1262,7 +1262,7 @@ def straighten_collinear_tjunctions(chains, S=4.0, line_tol=0.36, min_span_len=7
 
     def _inward_tan(ci, at_end):
         pts = np.asarray(chains[ci]['pts'], dtype=np.float64)
-        k = min(8, len(pts) - 1)
+        k = min(12, len(pts) - 1)
         vec = (pts[-1 - k] - pts[-1]) if at_end else (pts[k] - pts[0])
         n = float(np.hypot(vec[0], vec[1]))
         return (vec / n) if n > 1e-9 else None
@@ -1287,10 +1287,10 @@ def straighten_collinear_tjunctions(chains, S=4.0, line_tol=0.36, min_span_len=7
             if not (regs_a & regs_b):
                 continue
             dot_ab = float(tans[i_a] @ tans[i_b])
-            if dot_ab >= -0.90:
+            if dot_ab >= -0.78:
                 continue
             stem_perp = max(abs(float(tans[i_s] @ tans[i_a])), abs(float(tans[i_s] @ tans[i_b])))
-            if stem_perp >= 0.85:
+            if stem_perp >= 0.88:
                 continue
             if best is None or dot_ab < best[0]:
                 best = (dot_ab, i_a, i_b, i_s)
@@ -1392,6 +1392,42 @@ def straighten_collinear_tjunctions(chains, S=4.0, line_tol=0.36, min_span_len=7
                 u = (p1 - p0) / max(float(np.hypot(*(p1 - p0))), 1e-9)
                 for idx_p in range(sa + 1, eb):
                     P_sup[idx_p] = p0 + float((P_sup[idx_p] - p0) @ u) * u
+                active_joins = [(m_idx, v_join, j_idx) for (m_idx, v_join, j_idx) in joins if a <= m_idx < best_b and v_join in stem_at]
+                stem_hook_fix = {}
+                nodes = [sa] + [j_idx for _, _, j_idx in active_joins] + [eb]
+                for idx_k, (m_idx, v_join, j_idx) in enumerate(active_joins):
+                    st_ci, st_end = stem_at[v_join]
+                    st_pts = np.asarray(chains[st_ci]['pts'], dtype=np.float64)
+                    if len(st_pts) >= 7:
+                        k_lo = min(6, len(st_pts) // 3)
+                        k_hi = min(24, len(st_pts) - 1)
+                        trunk = st_pts[-1 - k_hi:-k_lo] if st_end else st_pts[k_lo:k_hi + 1]
+                        if len(trunk) >= 4:
+                            ch_tr = trunk[-1] - trunk[0]
+                            L_tr = float(np.hypot(ch_tr[0], ch_tr[1]))
+                            if L_tr >= 2.2 * S:
+                                u_tr = ch_tr / L_tr
+                                nn_tr = np.array([-u_tr[1], u_tr[0]], dtype=np.float64)
+                                perp_tr = float(np.abs((trunk - trunk[0]) @ nn_tr).max())
+                                if perp_tr <= 0.35 * S and abs(float(u_tr @ u)) <= 0.58:
+                                    det = u_tr[1] * u[0] - u_tr[0] * u[1]
+                                    if abs(det) > 1e-9:
+                                        tm = trunk.mean(axis=0)
+                                        s1 = ((p0[0] - tm[0]) * (-u[1]) - (p0[1] - tm[1]) * (-u[0])) / det
+                                        ix_tj = tm + s1 * u_tr
+                                        s_ix = float((ix_tj - p0) @ u)
+                                        s_cur = float((P_sup[j_idx] - p0) @ u)
+                                        s_prev = float((P_sup[nodes[idx_k]] - p0) @ u)
+                                        s_next = float((P_sup[nodes[idx_k + 2]] - p0) @ u)
+                                        s_lo, s_hi = min(s_prev, s_next), max(s_prev, s_next)
+                                        if abs(s_ix - s_cur) <= 2.2 * S and (s_lo + 1.0 * S) <= s_ix <= (s_hi - 1.0 * S):
+                                            P_sup[j_idx] = p0 + s_ix * u
+                                            stem_hook_fix[v_join] = k_lo
+                if active_joins:
+                    for i0_n, i1_n in zip(nodes[:-1], nodes[1:]):
+                        if i1_n > i0_n + 1:
+                            ts = np.linspace(0.0, 1.0, i1_n - i0_n + 1)[:, None]
+                            P_sup[i0_n:i1_n + 1] = P_sup[i0_n][None, :] + ts * (P_sup[i1_n] - P_sup[i0_n])[None, :]
                 for m_idx in range(a, best_b + 1):
                     ms, me, ci, fwd = chain_slices[m_idx]
                     sl = P_sup[ms:me + 1].copy()
@@ -1400,18 +1436,41 @@ def straighten_collinear_tjunctions(chains, S=4.0, line_tol=0.36, min_span_len=7
                     if me == eb and (ci, fwd) in pinned_ends:
                         sl[-1] = np.asarray(chains[ci]['pts'], dtype=np.float64)[-1 if fwd else 0]
                     chains[ci]['pts'] = sl if fwd else sl[::-1].copy()
-                for m_idx, v_join, j_idx in joins:
-                    if a <= m_idx < best_b and v_join in stem_at:
-                        st_ci, st_end = stem_at[v_join]
-                        new_pt = P_sup[j_idx].copy()
-                        st_pts = np.asarray(chains[st_ci]['pts'], dtype=np.float64).copy()
-                        old_pt = st_pts[-1 if st_end else 0].copy()
-                        delta = new_pt - old_pt
+                for m_idx, v_join, j_idx in active_joins:
+                    st_ci, st_end = stem_at[v_join]
+                    new_pt = P_sup[j_idx].copy()
+                    st_pts = np.asarray(chains[st_ci]['pts'], dtype=np.float64).copy()
+                    old_pt = st_pts[-1 if st_end else 0].copy()
+                    delta = new_pt - old_pt
+                    st_pts[-1 if st_end else 0] = new_pt
+                    if v_join in stem_hook_fix:
+                        k_lo = stem_hook_fix[v_join]
+                        anchor = st_pts[-1 - k_lo].copy() if st_end else st_pts[k_lo].copy()
+                        ts_s = np.linspace(0.0, 1.0, k_lo + 1)[:, None]
+                        if st_end:
+                            st_pts[-1 - k_lo:] = anchor[None, :] + ts_s * (new_pt - anchor)[None, :]
+                        else:
+                            st_pts[:k_lo + 1] = new_pt[None, :] + ts_s * (anchor - new_pt)[None, :]
                         st_pts[-1 if st_end else 0] = new_pt
-                        if len(st_pts) >= 4:
-                            st_pts[-2 if st_end else 1] += 0.5 * delta
-                        chains[st_ci]['pts'] = st_pts
-                        pinned_ends.add((st_ci, st_end))
+                    elif len(st_pts) >= 4:
+                        st_pts[-2 if st_end else 1] += 0.5 * delta
+                        k_tail = min(8, len(st_pts) - 1)
+                        if k_tail >= 3:
+                            tail = st_pts[-1 - k_tail:] if st_end else st_pts[:k_tail + 1]
+                            ch_t = tail[-1] - tail[0]
+                            L_t = float(np.hypot(ch_t[0], ch_t[1]))
+                            if L_t > 1e-6:
+                                u_t = ch_t / L_t
+                                nn_t = np.array([-u_t[1], u_t[0]], dtype=np.float64)
+                                if float(np.abs((tail - tail[0]) @ nn_t).max()) < 0.55 * S:
+                                    proj_t = tail[0] + (((tail - tail[0]) @ u_t)[:, None]) * u_t[None, :]
+                                    if st_end:
+                                        st_pts[-1 - k_tail:] = proj_t
+                                    else:
+                                        st_pts[:k_tail + 1] = proj_t
+                                    st_pts[-1 if st_end else 0] = new_pt
+                    chains[st_ci]['pts'] = st_pts
+                    pinned_ends.add((st_ci, st_end))
                 a = best_b + 1
             else:
                 a += 1
@@ -1459,6 +1518,111 @@ def _resample_open(P, step):
     return np.stack([np.interp(s, cum, P[:, 0]), np.interp(s, cum, P[:, 1])], 1), tot
 
 
+def _is_line_seg(s, S=4):
+    d = s[3] - s[0]
+    L = float(np.hypot(d[0], d[1]))
+    if L < 1e-6:
+        return True
+    nn = np.array([-d[1], d[0]], dtype=np.float64) / L
+    return max(abs(float((s[1] - s[0]) @ nn)), abs(float((s[2] - s[0]) @ nn))) <= 0.06 * S
+
+
+def _merge_collinear_line_segs(segs, S=4, closed=False):
+    """Collapse consecutive micro-stepped straight line cubics onto one exact single straight cubic."""
+    if not segs or len(segs) < 2:
+        return segs
+
+    def _can_merge(run):
+        p0 = run[0][0]
+        p1 = run[-1][3]
+        d = p1 - p0
+        L_tot = float(np.hypot(d[0], d[1]))
+        if L_tot < 3.0 * S:
+            return False
+        u = d / L_tot
+        nn = np.array([-u[1], u[0]], dtype=np.float64)
+        dev_lim = min(0.68 * S, max(0.28 * S, 0.012 * L_tot))
+        cos_lim = math.cos(math.radians(9.5))
+        for sk in run:
+            dk = sk[3] - sk[0]
+            Lk = float(np.hypot(dk[0], dk[1]))
+            if Lk > 1e-6 and float(dk @ u) <= 0.0:
+                return False
+            if Lk >= 2.0 * S and float((dk / Lk) @ u) < cos_lim:
+                return False
+        for sk in run[:-1]:
+            if abs(float((sk[3] - p0) @ nn)) > dev_lim:
+                return False
+        return True
+
+    out = []
+    n = len(segs)
+    i = 0
+    while i < n:
+        if not _is_line_seg(segs[i], S):
+            out.append(segs[i])
+            i += 1
+            continue
+        best_j = i
+        j = i + 1
+        while j < n and _is_line_seg(segs[j], S):
+            if _can_merge(segs[i:j + 1]):
+                best_j = j
+            j += 1
+        if best_j > i:
+            p0 = segs[i][0]
+            p1 = segs[best_j][3]
+            d = p1 - p0
+            out.append(np.array([p0, p0 + d / 3.0, p0 + 2.0 * d / 3.0, p1], dtype=np.float64))
+            i = best_j + 1
+        else:
+            out.append(segs[i])
+            i += 1
+    if closed and len(out) >= 2 and _is_line_seg(out[-1], S) and _is_line_seg(out[0], S):
+        if _can_merge([out[-1], out[0]]):
+            p0 = out[-1][0]
+            p1 = out[0][3]
+            d = p1 - p0
+            out[0] = np.array([p0, p0 + d / 3.0, p0 + 2.0 * d / 3.0, p1], dtype=np.float64)
+            out.pop()
+    return out
+
+
+def _select_corners(n, ang, ang_m, lk_set, corner_deg, win=3, closed=False):
+    """Pick crisp corner indices while excluding double-cuts near sharpened corners or wide bevels."""
+    raw = {
+        int(i)
+        for i in np.where(((ang > corner_deg) & (ang_m > 26.0)) | ((ang > 38.0) & (ang_m > 56.0)))[0]
+    }
+    if lk_set:
+        if closed:
+            raw = {i for i in raw if all(min((i - l) % n, (l - i) % n) > 7 for l in lk_set)}
+        else:
+            raw = {i for i in raw if all(abs(i - l) > 7 for l in lk_set)}
+    cand = raw | set(lk_set)
+    score = ang_m + 0.35 * ang
+    min_sep = max(6, win * 2)
+    ordered = sorted(cand, key=lambda i: (0 if i in lk_set else 1, -float(score[i]), i))
+    kept = []
+    for i in ordered:
+        if closed:
+            if any(min((i - k) % n, (k - i) % n) < min_sep for k in kept):
+                continue
+            if i not in lk_set:
+                lo = [(i + k) % n for k in range(-win, win + 1)]
+                if ang[i] < ang[lo].max():
+                    continue
+        else:
+            if any(abs(i - k) < min_sep for k in kept):
+                continue
+            if i not in lk_set:
+                lo = max(0, i - win); hi = min(n, i + win + 1)
+                if ang[i] < ang[lo:hi].max():
+                    continue
+        kept.append(int(i))
+    return sorted(kept)
+
+
 def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev=None, S=4, fair=False, mdl_solver=False, line_tol=None, arc_tol=None):
     lt_eff = LINE_TOL if line_tol is None else line_tol
     at_eff = ARC_TOL if arc_tol is None else arc_tol
@@ -1478,7 +1642,7 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
         flip_s = pe_f < ps_f
         R_in = R[::-1].copy() if flip_s else R
         R_sh, lk_raw = CS.sharpen_subpixel_corners(
-            R_in, closed=False, S=S, line_tol=0.14, min_run_len=2.2, max_bevel=2.4, corner_deg=42.0
+            R_in, closed=False, S=S, line_tol=0.14, min_run_len=2.2, max_bevel=3.6, corner_deg=42.0
         )
         if lk_raw:
             R = R_sh[::-1].copy() if flip_s else R_sh
@@ -1500,12 +1664,7 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
         vm1 = b - Rs[i_lo]; vm2 = Rs[i_hi] - b
         cm = vm1[:, 0] * vm2[:, 1] - vm1[:, 1] * vm2[:, 0]; dm = (vm1 * vm2).sum(1)
         ang_m[idx] = np.abs(np.degrees(np.arctan2(cm, dm)))
-    cand_c = set(int(i) for i in np.where(((ang > corner_deg) & (ang_m > 26.0)) | ((ang > 38.0) & (ang_m > 56.0)))[0]) | lk_set
-    corners = []
-    for i in sorted(cand_c):
-        lo = max(0, i - win); hi = min(n, i + win + 1)
-        if (i in lk_set or ang[i] >= ang[lo:hi].max()) and (not corners or i - corners[-1] > win):
-            corners.append(int(i))
+    corners = _select_corners(n, ang, ang_m, lk_set, corner_deg, win=win, closed=False)
     cuts = [0] + corners + [n - 1]
     segs = []
     for a_, b_ in zip(cuts[:-1], cuts[1:]):
@@ -1544,6 +1703,7 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
                 segs += CS.solve_smooth_span(Q, ta, tb, err=err_q, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=0.08, max_node_shift=0.24)
             else:
                 segs += BF.fit_hybrid(Q, ta, tb, err_q, S=S) if len(Q) >= 16 else BF.fit_cubic(Q, ta, tb, err_q)
+    segs = _merge_collinear_line_segs(segs, S=S, closed=False)
     if mdl_solver and len(segs) >= 3:
         segs = CS.snap_hv_open_segs(segs, S=S, angle_deg=1.8, min_len=4.0, line_tol=max(lt_eff, 0.16))
     return segs
@@ -1568,7 +1728,7 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
             lk_loop = set()
             if use_fair and per >= 16.0 * S:
                 P_sh, lk_raw = CS.sharpen_subpixel_corners(
-                    P, closed=True, S=S, line_tol=0.14, min_run_len=2.2, max_bevel=2.4, corner_deg=42.0
+                    P, closed=True, S=S, line_tol=0.14, min_run_len=2.2, max_bevel=3.6, corner_deg=42.0
                 )
                 if lk_raw and len(P_sh) >= 8:
                     P = P_sh
@@ -1578,13 +1738,7 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
             ang = BF.turning_angles(Ps, 3)
             win_m = min(6, max(3, n // 5))
             ang_m = BF.turning_angles(Ps, win_m) if win_m > 3 else ang
-            cand = set(int(i) for i in np.where(((ang > cdeg) & (ang_m > 26.0)) | ((ang > 38.0) & (ang_m > 56.0)))[0]) | lk_loop
-            corners = []
-            for i in sorted(cand):
-                lo = [(i + k) % n for k in range(-3, 4)]
-                if i in lk_loop or ang[i] >= ang[lo].max():
-                    if not corners or ((i - corners[-1]) % n > 3 and (corners[0] - i) % n > 3):
-                        corners.append(int(i))
+            corners = _select_corners(n, ang, ang_m, lk_loop, cdeg, win=3, closed=True)
             out = []
             if len(corners) == 0:
                 s = int(np.argmax(ang))
@@ -1651,6 +1805,7 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                         else:
                             out += BF.fit_cubic(Q, ta, tb, err_c)
             if out:
+                out = _merge_collinear_line_segs(out, S=S, closed=True)
                 return CS.snap_hv_closed_segs(out, S=S, angle_deg=1.8, min_len=3.5, line_tol=max(lt_eff, 0.16))
     fit = BF.fit_contour(np.asarray(pts[:-1], float), err, step, cdeg, win=3, smooth=sm_eff, max_dev=max_dev, fair=(fair and not small), S=S)
     if fit is None:                                     # tiny island: keep as a polygon of straight cubics
@@ -1758,15 +1913,20 @@ def fit_primitive(pts, S=4, tol=0.32, allow_capsule=True):
                     au_a = np.abs(u0_a); av_a = np.abs(v0_a)
                     hw_a, hh_a = w_a / 2.0, h_a / 2.0
                     best_a = None
-                    for frac in np.linspace(0.0, 1.0, 21):
+                    for frac in np.linspace(0.0, 1.0, 41):
                         r_try = frac * hh_a
                         qx = au_a - (hw_a - r_try); qy = av_a - (hh_a - r_try)
                         sdf = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r_try
                         ad = np.abs(sdf)
                         err_r = float(ad.max())
                         p90_r = float(np.percentile(ad, 90))
-                        bonus = (0.11 * S if h_a < 4.5 * S else 0.06 * S) if 0.18 <= frac <= 0.48 else 0.0
-                        score = (p90_r if (ratio >= 2.2 and frac >= 0.70) else err_r) - bonus
+                        rms_r = float(np.sqrt(np.mean(ad * ad)))
+                        if err_r < tol * S:
+                            score = rms_r
+                        elif allow_capsule and ratio >= 2.2 and frac >= 0.70:
+                            score = p90_r + 1.0 * S
+                        else:
+                            score = err_r + 10.0 * S
                         if best_a is None or score < best_a[0]:
                             best_a = (score, err_r, p90_r, float(r_try), float(frac), cx_a, cy_a, w_a, h_a)
                     return best_a
@@ -2004,6 +2164,99 @@ def _rgb_hex(rgb):
     return '#%02x%02x%02x' % tuple(int(round(min(255.0, max(0.0, float(v))))) for v in rgb)
 
 
+def dehallucinate_rect_radius_1x(pr, L, pal_rgb, raw_crop, pad=8, S=4):
+    """Test crisp 1x rounded-rect corner radii against original un-upscaled 1x corner pixels."""
+    if pr is None or pr['kind'] != 'rect' or raw_crop is None or L is None or not pal_rgb:
+        return pr
+    if min(abs(pr['rot'] - a) for a in (-90.0, 0.0, 90.0)) > 3.0:
+        return pr
+    min_dim = min(pr['w'], pr['h'])
+    if min_dim > 30.0 * S or not (0.75 * S < pr['r'] < 0.68 * min_dim / 2.0):
+        return pr
+
+    rad = np.radians(pr['rot'])
+    ca, sa = np.cos(rad), np.sin(rad)
+    hw, hh = pr['w'] / 2.0, pr['h'] / 2.0
+    H_l, W_l = L.shape
+
+    def _sample_lbl(u, v):
+        x4 = int(round(pr['cx'] + u * ca - v * sa))
+        y4 = int(round(pr['cy'] + u * sa + v * ca))
+        if 0 <= x4 < W_l and 0 <= y4 < H_l:
+            return int(L[y4, x4])
+        return -1
+
+    in_off = min(2.5, 0.25 * hw)
+    in_off_h = min(2.5, 0.25 * hh)
+    in_pts = [(hw - in_off, 0.0), (-(hw - in_off), 0.0), (0.0, hh - in_off_h), (0.0, -(hh - in_off_h))]
+    out_pts = [(hw + 2.5, 0.0), (-(hw + 2.5), 0.0), (0.0, hh + 2.5), (0.0, -(hh + 2.5))]
+    in_lbls = [l for u, v in in_pts if (l := _sample_lbl(u, v)) >= 0]
+    out_lbls = [l for u, v in out_pts if (l := _sample_lbl(u, v)) >= 0]
+    if not in_lbls or not out_lbls:
+        return pr
+    lbl_in = max(set(in_lbls), key=in_lbls.count)
+    lbl_out = max(set(out_lbls), key=out_lbls.count)
+    if lbl_in == lbl_out or lbl_in >= len(pal_rgb) or lbl_out >= len(pal_rgb):
+        return pr
+    c_in = np.asarray(pal_rgb[lbl_in], dtype=np.float64)
+    c_out = np.asarray(pal_rgb[lbl_out], dtype=np.float64)
+    if float(np.linalg.norm(c_in - c_out)) < 12.0:
+        return pr
+
+    H_raw, W_raw = raw_crop.shape[:2]
+    cx_1x = pr['cx'] / S - pad
+    cy_1x = pr['cy'] / S - pad
+    hw_1x = hw / S
+    hh_1x = hh / S
+    r_cur_1x = pr['r'] / S
+
+    px_set = set()
+    for sx in (-1.0, 1.0):
+        for sy in (-1.0, 1.0):
+            u_c = sx * hw_1x
+            v_c = sy * hh_1x
+            xc = cx_1x + u_c * ca - v_c * sa
+            yc = cy_1x + u_c * sa + v_c * ca
+            if not (0.0 <= xc < W_raw and 0.0 <= yc < H_raw):
+                return pr
+            px0, py0 = int(round(xc)), int(round(yc))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    px, py = px0 + dx, py0 + dy
+                    if 0 <= px < W_raw and 0 <= py < H_raw:
+                        px_set.add((px, py))
+    if not px_set:
+        return pr
+
+    pxs = np.array([p[0] for p in sorted(px_set)], dtype=np.int32)
+    pys = np.array([p[1] for p in sorted(px_set)], dtype=np.int32)
+    raw_obs = raw_crop[pys, pxs, ::-1].astype(np.float64)
+    offs = np.array([0.125, 0.375, 0.625, 0.875], dtype=np.float64)
+    ox_g, oy_g = np.meshgrid(offs, offs)
+    sub_dx = ox_g.ravel()[None, :]
+    sub_dy = oy_g.ravel()[None, :]
+    xs_sub = pxs[:, None] + sub_dx - cx_1x
+    ys_sub = pys[:, None] + sub_dy - cy_1x
+    au_s = np.abs(xs_sub * ca + ys_sub * sa)
+    av_s = np.abs(-xs_sub * sa + ys_sub * ca)
+
+    cands = [r_c for r_c in (0.45, 0.70, 0.95, 1.25, 1.60) if r_c < r_cur_1x] + [r_cur_1x]
+    best_sc = None
+    best_r = r_cur_1x
+    for r_1x in cands:
+        qx = au_s - (hw_1x - r_1x)
+        qy = av_s - (hh_1x - r_1x)
+        sdf = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r_1x
+        cov = (sdf <= 0.0).mean(axis=1)
+        pred = cov[:, None] * c_in[None, :] + (1.0 - cov[:, None]) * c_out[None, :]
+        rms = float(np.sqrt(np.mean(np.sum((pred - raw_obs) ** 2, axis=1))))
+        sc = rms + 0.35 * r_1x
+        if best_sc is None or sc < best_sc:
+            best_sc = sc
+            best_r = r_1x
+    return dict(pr, r=float(best_r * S))
+
+
 def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=14, seams=True, den=None, snap_tol=0.0, thin_mean=False, return_regions=False, merge_tol=0.0, simplify=0.0, max_dev=None, max_dc=75.0, prim_tol=0.0, halo_clean=False, seam_tokens=False, clip_id=None, subpixel=True, mdl_solver=False, raw_crop=None, pad=8, critic_stats_out=None, line_tol=None, arc_tol=None, quad_tol=None):
     L = clean_labels(L, min_area)
     if den is not None:
@@ -2069,6 +2322,8 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
             eff_tol = max(prim_tol, 0.38) if is_island else max(prim_tol, 0.42)
             pr = fit_primitive(c['pts'], S=S, tol=eff_tol, allow_capsule=is_island)
             if pr is not None:
+                if raw_crop is not None and den is not None:
+                    pr = dehallucinate_rect_radius_1x(pr, L, pal_rgb, raw_crop, pad=pad, S=S)
                 prims[ci] = pr
     if subpixel and den is not None:
         saved_prim_pts = {ci: chains[ci]['pts'].copy() for ci in prims}

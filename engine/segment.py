@@ -1195,6 +1195,120 @@ def unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.65, max_pair_dist=2
 
             L[ys, xs] = chosen
 
+    # Rescue poorly explained boundary/corridor pixels (2/3-way AA or max_pair_dist overshoot):
+    # if a nearby seed (<= 28px) directly explains the color or is the dominant linear AA contributor, rescue it.
+    if K >= 3:
+        unk_m = mask & (clean_seed < 0) & (L >= 0)
+        if unk_m.any():
+            pal_f = pal_bgr.astype(np.float32)
+            ys_u, xs_u = np.where(unk_m)
+            ip_u = den[ys_u, xs_u].astype(np.float32)
+            la_u = L[ys_u, xs_u]
+            res_u = ((ip_u - pal_f[la_u]) ** 2).sum(axis=1)
+            bad = res_u > (21.0 ** 2)
+            if bad.any():
+                by = ys_u[bad]
+                bx = xs_u[bad]
+                ip_b = ip_u[bad]
+                la_b = la_u[bad]
+                res_b = res_u[bad]
+                pa_b = pal_f[la_b]
+                best_dir_lbl = np.full(len(by), -1, dtype=np.int32)
+                best_dir_d2 = np.minimum(res_b * 0.52, np.float32(24.0 ** 2))
+                best_aa_lbl = np.full(len(by), -1, dtype=np.int32)
+                best_aa_sc = np.full(len(by), np.float32(1e9), dtype=np.float32)
+                for k in range(K):
+                    seed_k = clean_seed == k
+                    if not seed_k.any():
+                        continue
+                    dk = _edt(~seed_k)[by, bx]
+                    idx_n = np.where((dk <= 28.0) & (la_b != k))[0]
+                    if not len(idx_n):
+                        continue
+                    pk = pal_f[k]
+                    ip_n = ip_b[idx_n]
+                    d2_k = ((ip_n - pk) ** 2).sum(axis=1)
+                    hit_dir = d2_k < best_dir_d2[idx_n]
+                    if hit_dir.any():
+                        upd = idx_n[hit_dir]
+                        best_dir_lbl[upd] = k
+                        best_dir_d2[upd] = d2_k[hit_dir]
+                    pa_n = pa_b[idx_n]
+                    v_ak = pk[None, :] - pa_n
+                    vv_ak = (v_ak * v_ak).sum(axis=1) + 1e-6
+                    al_k = np.clip(((ip_n - pa_n) * v_ak).sum(axis=1) / vv_ak, 0.0, 1.0)
+                    proj_k = pa_n + al_k[:, None] * v_ak
+                    res_mix = ((ip_n - proj_k) ** 2).sum(axis=1)
+                    aa_sc = res_mix + (1.0 - al_k) * np.float32(100.0)
+                    hit_aa = (al_k >= 0.46) & (res_mix < np.float32(14.0 ** 2)) & (d2_k < res_b[idx_n]) & (aa_sc < best_aa_sc[idx_n])
+                    if hit_aa.any():
+                        upd = idx_n[hit_aa]
+                        best_aa_lbl[upd] = k
+                        best_aa_sc[upd] = aa_sc[hit_aa]
+                rescued = np.where(best_dir_lbl >= 0, best_dir_lbl, np.where(best_aa_lbl >= 0, best_aa_lbl, la_b))
+                L[by, bx] = rescued
+
+        # 3-tone optical corridor rescue & false midtone AA bridge removal:
+        # When midtone `lm` sits collinearly between bright `kb` and dark `kd` in BGR/luma space,
+        # unmixing/AI-darkened seeds can trap bright-dark corridors in `lm` or leave false `lm` bridges.
+        pal_f = pal_bgr.astype(np.float32)
+        PY = 0.114 * pal_f[:, 0] + 0.587 * pal_f[:, 1] + 0.299 * pal_f[:, 2]
+        active_k = [k for k in range(K) if (clean_seed == k).any()]
+        triples = []
+        for kb in active_k:
+            for lm in active_k:
+                if lm == kb or PY[kb] - PY[lm] < 14.0:
+                    continue
+                for kd in active_k:
+                    if kd == kb or kd == lm or PY[lm] - PY[kd] < 18.0:
+                        continue
+                    v_bd = pal_f[kb] - pal_f[kd]
+                    vv_bd = float((v_bd * v_bd).sum())
+                    if vv_bd <= 1e-6:
+                        continue
+                    t_proj = float(np.clip(float(((pal_f[lm] - pal_f[kd]) * v_bd).sum()) / vv_bd, 0.0, 1.0))
+                    perp_d = float(np.linalg.norm(pal_f[lm] - (pal_f[kd] + t_proj * v_bd)))
+                    if perp_d <= 10.0:
+                        triples.append((kb, lm, kd))
+        if triples:
+            D_seed = {}
+            for kb, lm, kd in triples:
+                for kk in (kb, lm, kd):
+                    if kk not in D_seed:
+                        D_seed[kk] = _edt(~(clean_seed == kk))
+            den_f = den.astype(np.float32)
+            Y_den = 0.114 * den_f[:, :, 0] + 0.587 * den_f[:, :, 1] + 0.299 * den_f[:, :, 2]
+            for kb, lm, kd in triples:
+                cand_m = mask & (L == lm) & (D_seed[kd] <= 13.0) & (D_seed[kb] <= 28.0)
+                if not cand_m.any():
+                    continue
+                cy, cx = np.where(cand_m)
+                ip = den_f[cy, cx]
+                res_lm = ((ip - pal_f[lm]) ** 2).sum(axis=1)
+                v_bd = pal_f[kb] - pal_f[kd]
+                vv_bd = float((v_bd * v_bd).sum()) + 1e-6
+                al_kb = np.clip(((ip - pal_f[kd]) * v_bd[None, :]).sum(axis=1) / vv_bd, 0.0, 1.0)
+                res_bd = ((ip - (pal_f[kd] + al_kb[:, None] * v_bd[None, :])) ** 2).sum(axis=1)
+                m_corr = (
+                    (Y_den[cy, cx] > PY[lm] + 7.5)
+                    & (res_lm > np.float32(14.5 ** 2))
+                    & (al_kb >= 0.50)
+                    & (res_bd < np.minimum(np.float32(6.5 ** 2), np.float32(0.18) * res_lm))
+                )
+                d_kb = D_seed[kb][cy, cx]
+                d_kd = D_seed[kd][cy, cx]
+                d_lm = D_seed[lm][cy, cx]
+                m_br = (
+                    (clean_seed[cy, cx] < 0)
+                    & (d_kb <= 10.0)
+                    & (d_kd <= 10.0)
+                    & (d_lm > np.maximum(d_kb, d_kd) + 2.5)
+                    & (res_bd < np.float32(12.5 ** 2))
+                )
+                if m_corr.any() or m_br.any():
+                    br_lbl = np.where(al_kb >= 0.50, kb, kd)
+                    L[cy, cx] = np.where(m_corr, kb, np.where(m_br, br_lbl, lm))
+
     # Ultra-gentle boundary polish (removes 4x pixel staircasing WITHOUT shrinking thin lines or needing dark_bias!)
     if smooth_sigma > 0 and K > 0:
         best_p = cv2.GaussianBlur(((L == 0) & mask).astype(np.float32), (0, 0), smooth_sigma)

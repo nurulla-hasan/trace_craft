@@ -112,6 +112,55 @@ def sharpen_subpixel_corners(P, closed=True, S=1.0, line_tol=0.11, min_run_len=3
             else:
                 i += 1
 
+    def _max_chord_dev(pts_seg):
+        if len(pts_seg) < 3:
+            return 0.0
+        ch = pts_seg[-1] - pts_seg[0]
+        L_c = float(np.hypot(ch[0], ch[1]))
+        if L_c < 1e-6:
+            return 0.0
+        nn = np.array([-ch[1], ch[0]], dtype=np.float64) / L_c
+        return float(np.abs((pts_seg - pts_seg[0]) @ nn).max())
+
+    def _oriented_dir(r):
+        i0_r, i1_r, _, u_r = r
+        chord = Pw_ext[i1_r] - Pw_ext[i0_r]
+        return -u_r if float(chord @ u_r) < 0.0 else u_r
+
+    if len(runs) >= 3 and max_bevel > 2.5:
+        # Filter out short FLAT diagonal bevel-bridge runs (<= max_bevel * S) between two long walls
+        # (>= 4.5 * S each, never circular arc chords) whose forward projections meet at a single corner.
+        drop_bevel = set()
+        n_r = len(runs)
+        for k in range(n_r):
+            if not closed and (k == 0 or k == n_r - 1):
+                continue
+            r_prev = runs[(k - 1) % n_r]
+            r_cur = runs[k]
+            r_nxt = runs[(k + 1) % n_r]
+            if r_cur[1] > r_cur[0] and (closed or (r_prev[1] <= r_cur[0] and r_cur[1] <= r_nxt[0])):
+                len_cur = _arclen(Pw_ext[r_cur[0]:r_cur[1] + 1])
+                len_prev = _arclen(Pw_ext[r_prev[0]:r_prev[1] + 1])
+                len_nxt = _arclen(Pw_ext[r_nxt[0]:r_nxt[1] + 1])
+                if len_cur <= max_bevel * S and len_prev >= 4.5 * S and len_nxt >= 4.5 * S:
+                    if closed and r_nxt[0] < r_prev[1]:
+                        span_pts = np.vstack([Pw_ext[r_prev[1]:m - 1], Pw_ext[:r_nxt[0] + 1]])
+                    else:
+                        span_pts = Pw_ext[r_prev[1]:r_nxt[0] + 1]
+                    if _arclen(span_pts) <= max_bevel * S and _max_chord_dev(span_pts) <= 0.36 * S:
+                        u1, u2 = _oriented_dir(r_prev), _oriented_dir(r_nxt)
+                        turn_pn = abs(float(np.degrees(np.arctan2(u1[0] * u2[1] - u1[1] * u2[0], float(u1 @ u2)))))
+                        if corner_deg <= turn_pn <= 140.0:
+                            ix_pn = _line_intersect(r_prev[2], u1, r_nxt[2], u2)
+                            if ix_pn is not None:
+                                fwd1 = float((ix_pn - Pw_ext[r_prev[1]]) @ u1)
+                                fwd2 = float((Pw_ext[r_nxt[0]] - ix_pn) @ u2)
+                                mid_pn = 0.5 * (Pw_ext[r_prev[1]] + Pw_ext[r_nxt[0]])
+                                if fwd1 >= -0.25 * S and fwd2 >= -0.25 * S and float(np.hypot(*(ix_pn - mid_pn))) <= 1.95 * S:
+                                    drop_bevel.add(k)
+        if drop_bevel:
+            runs = [r for k, r in enumerate(runs) if k not in drop_bevel]
+
     if len(runs) < 2:
         return P, set()
 
@@ -136,13 +185,17 @@ def sharpen_subpixel_corners(P, closed=True, S=1.0, line_tol=0.11, min_run_len=3
         gap_len = _arclen(gap_pts) if len(gap_pts) >= 2 else 0.0
         if gap_len > max_bevel * S:
             continue
-        u1, u2 = r1[3], r2[3]
+        if gap_len > 2.4 * S and _max_chord_dev(gap_pts) > 0.36 * S:
+            continue
+        u1, u2 = _oriented_dir(r1), _oriented_dir(r2)
         turn = abs(float(np.degrees(np.arctan2(u1[0] * u2[1] - u1[1] * u2[0], float(u1 @ u2)))))
         if corner_deg <= turn <= 162.0:
             ix = _line_intersect(r1[2], u1, r2[2], u2)
             if ix is not None:
+                fwd1 = float((ix - Pw_ext[i1_end]) @ u1)
+                fwd2 = float((Pw_ext[i2_start] - ix) @ u2)
                 mid = 0.5 * (Pw_ext[i1_end] + Pw_ext[i2_start])
-                if float(np.hypot(*(ix - mid))) <= 1.25 * S:
+                if fwd1 >= -0.25 * S and fwd2 >= -0.25 * S and float(np.hypot(*(ix - mid))) <= (1.95 if max_bevel > 2.5 else 1.25) * S:
                     replacements.append((k, i1_end, i2_start, ix))
 
     if not replacements:
