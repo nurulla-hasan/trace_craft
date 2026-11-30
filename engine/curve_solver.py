@@ -148,7 +148,7 @@ def sharpen_subpixel_corners(P, closed=True, S=1.0, line_tol=0.11, min_run_len=3
                         span_pts = np.vstack([Pw_ext[r_prev[1]:m - 1], Pw_ext[:r_nxt[0] + 1]])
                     else:
                         span_pts = Pw_ext[r_prev[1]:r_nxt[0] + 1]
-                    if _arclen(span_pts) <= max_bevel * S and _max_chord_dev(span_pts) <= 0.36 * S:
+                    if _arclen(span_pts) <= max_bevel * S and _max_chord_dev(span_pts) <= 0.24 * S:
                         u1, u2 = _oriented_dir(r_prev), _oriented_dir(r_nxt)
                         turn_pn = abs(float(np.degrees(np.arctan2(u1[0] * u2[1] - u1[1] * u2[0], float(u1 @ u2)))))
                         if corner_deg <= turn_pn <= 140.0:
@@ -186,7 +186,7 @@ def sharpen_subpixel_corners(P, closed=True, S=1.0, line_tol=0.11, min_run_len=3
         gap_len = _arclen(gap_pts) if len(gap_pts) >= 2 else 0.0
         if gap_len > max_bevel * S:
             continue
-        if gap_len > 2.4 * S and _max_chord_dev(gap_pts) > 0.36 * S:
+        if gap_len > 0.9 * S and len(gap_pts) >= 4 and _max_chord_dev(gap_pts) > max(0.06 * S, 0.045 * gap_len):
             continue
         u1, u2 = _oriented_dir(r1), _oriented_dir(r2)
         turn = abs(float(np.degrees(np.arctan2(u1[0] * u2[1] - u1[1] * u2[0], float(u1 @ u2)))))
@@ -235,10 +235,13 @@ def sharpen_subpixel_corners(P, closed=True, S=1.0, line_tol=0.11, min_run_len=3
         else:
             _push(Pw_ext[i0])
         n_vec = np.array([-u[1], u[0]], dtype=np.float64)
+        flanks_corner = (k in start_override) or (k in end_override)
         for idx in range(i0 + 1, i1):
             pt_raw = Pw_ext[idx]
-            pt_proj = pt_raw - float((pt_raw - c) @ n_vec) * n_vec
-            _push(pt_proj)
+            if flanks_corner:
+                _push(pt_raw - float((pt_raw - c) @ n_vec) * n_vec)
+            else:
+                _push(pt_raw)
         if k in end_override:
             _push(end_override[k], is_lock=True)
             consumed_until = runs[(k + 1) % n_runs][0] if (k + 1 < n_runs) else m

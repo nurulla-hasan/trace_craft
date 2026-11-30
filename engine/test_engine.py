@@ -1423,6 +1423,119 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         d_brim = np.sqrt(((Q_brim[:, None, :] - dens_brim[None, :, :]) ** 2).sum(axis=2)).min(axis=1)
         self.assertLessEqual(float(d_brim.max()), 0.45 * S)
 
+    def test_phase9b_rounded_corner_preservation_and_concentric_buckle_rects(self):
+        import re
+        from engine import curve_solver as CS, planar as PL
+
+        S = 4.0
+
+        def _make_rrect_pts(w_1x, h_1x, r_1x, n_edge=12, n_arc=10):
+            hw, hh, r = 0.5 * w_1x * S, 0.5 * h_1x * S, r_1x * S
+            pts = []
+            # Top edge (x from -hw+r to hw-r, y=-hh)
+            for x in np.linspace(-hw + r, hw - r, n_edge, endpoint=False):
+                pts.append([x, -hh])
+            # Top-right arc (-pi/2 to 0)
+            for a in np.linspace(-0.5 * np.pi, 0.0, n_arc, endpoint=False):
+                pts.append([hw - r + r * np.cos(a), -hh + r + r * np.sin(a)])
+            # Right edge
+            for y in np.linspace(-hh + r, hh - r, n_edge, endpoint=False):
+                pts.append([hw, y])
+            # Bottom-right arc (0 to pi/2)
+            for a in np.linspace(0.0, 0.5 * np.pi, n_arc, endpoint=False):
+                pts.append([hw - r + r * np.cos(a), hh - r + r * np.sin(a)])
+            # Bottom edge
+            for x in np.linspace(hw - r, -hw + r, n_edge, endpoint=False):
+                pts.append([x, hh])
+            # Bottom-left arc (pi/2 to pi)
+            for a in np.linspace(0.5 * np.pi, np.pi, n_arc, endpoint=False):
+                pts.append([-hw + r + r * np.cos(a), hh - r + r * np.sin(a)])
+            # Left edge
+            for y in np.linspace(hh - r, -hh + r, n_edge, endpoint=False):
+                pts.append([-hw, y])
+            # Top-left arc (pi to 1.5*pi)
+            for a in np.linspace(np.pi, 1.5 * np.pi, n_arc, endpoint=False):
+                pts.append([-hw + r + r * np.cos(a), -hh + r + r * np.sin(a)])
+            return np.asarray(pts, dtype=np.float64)
+
+        # (1a) Rounded corners r=2.0*S and r=3.5*S must NEVER lock sharp corners
+        for w1, h1, r1 in [(14.0, 14.0, 2.0), (20.0, 20.0, 3.5)]:
+            P_rr = _make_rrect_pts(w1, h1, r1)
+            _, lk = CS.sharpen_subpixel_corners(
+                P_rr, closed=True, S=S, line_tol=0.14, min_run_len=4.2, max_bevel=3.6, corner_deg=56.0
+            )
+            self.assertEqual(len(lk), 0, f"Rounded rect r={r1}*S falsely locked corners: {lk}")
+
+        # (1b) Open polyline: flat 90-deg bevel at start sharpens, smooth r=4.5*S shoulder later stays untouched
+        pts_open = []
+        for y in np.linspace(40.0 * S, 1.5 * S, 18):
+            pts_open.append([0.0, y])
+        for t in (0.33, 0.67):
+            pts_open.append([1.5 * S * t, 1.5 * S * (1.0 - t)])  # flat 45-deg bevel
+        for x in np.linspace(1.5 * S, 16.0 * S, 14):
+            pts_open.append([x, 0.0])
+        R_sh = 4.5 * S
+        cen_sh = np.array([16.0 * S, R_sh])
+        arc_angs = np.linspace(-0.5 * np.pi, 0.0, 14)[1:]
+        shoulder_pts = np.column_stack([cen_sh[0] + R_sh * np.cos(arc_angs), cen_sh[1] + R_sh * np.sin(arc_angs)])
+        pts_open.extend(shoulder_pts.tolist())
+        for y in np.linspace(R_sh, 26.0 * S, 12)[1:]:
+            pts_open.append([cen_sh[0] + R_sh, y])
+        P_open = np.asarray(pts_open, dtype=np.float64)
+        P_sharp, lk_open = CS.sharpen_subpixel_corners(
+            P_open, closed=False, S=S, line_tol=0.14, min_run_len=4.2, max_bevel=3.6, corner_deg=56.0
+        )
+        self.assertEqual(len(lk_open), 1, f"Expected exactly 1 sharpened 90-deg corner, got {lk_open}")
+        # Smooth shoulder points must retain their exact circular radius (never flattened!)
+        cand_sh = P_sharp[(P_sharp[:, 0] > 16.5 * S) & (P_sharp[:, 0] < 20.4 * S) & (P_sharp[:, 1] < 4.4 * S)]
+        self.assertGreaterEqual(len(cand_sh), 6)
+        radial_err = np.abs(np.hypot(cand_sh[:, 0] - cen_sh[0], cand_sh[:, 1] - cen_sh[1]) - R_sh)
+        self.assertLess(float(radial_err.max()), 0.05 * S, f"Shoulder arc flattened: radial_err={radial_err.max():.3f}")
+
+        # (2) Robust near-square rounded-rect fit with 0.42*S localized bump
+        P_bumpy = _make_rrect_pts(20.0, 20.0, 3.5, n_edge=14, n_arc=12)
+        bump_idx = len(P_bumpy) // 3
+        P_bumpy[bump_idx, 0] += 0.42 * S
+        pr_b = PL.fit_primitive(np.vstack([P_bumpy, P_bumpy[:1]]), S=S, tol=0.42, allow_capsule=False)
+        self.assertIsNotNone(pr_b, "Expected near-square rect with single 0.42*S bump to fit rect primitive")
+        self.assertEqual(pr_b["kind"], "rect")
+        self.assertLessEqual(abs(pr_b["r"] / S - 3.5), 0.6)
+        self.assertAlmostEqual(pr_b["rot"], 0.0, places=1)
+
+        # (3) Concentric hollow buckle frames in planar_group -> smooth A / rect primitives (no polygonal corners)
+        L_bk = np.full((160, 200), -1, dtype=np.int32)
+        yy, xx = np.mgrid[0:160, 0:200]
+        cx0, cy0 = 100.0, 80.0
+
+        def _rr_mask(hw, hh, r):
+            qx = np.abs(xx - cx0) - (hw - r)
+            qy = np.abs(yy - cy0) - (hh - r)
+            return np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r <= 0.0
+
+        L_bk[_rr_mask(15.0 * S, 13.0 * S, 4.5 * S)] = 0   # outer dark outline
+        L_bk[_rr_mask(10.2 * S, 10.0 * S, 3.5 * S)] = 1   # hollow yellow buckle
+        L_bk[_rr_mask(7.0 * S, 6.75 * S, 1.5 * S)] = 2    # hollow inner dark frame
+        L_bk[_rr_mask(4.3 * S, 4.0 * S, 0.5 * S)] = 3     # green center square
+        pal_bk = [(18, 8, 8), (252, 206, 23), (18, 8, 8), (121, 204, 70)]
+        svg_bk, _ = PL.planar_group(
+            L_bk, pal_bk, S=S, err=0.95, smooth=24, max_dev=1.4, prim_tol=0.32, mdl_solver=True, subpixel=True
+        )
+        # Yellow outer buckle fill (#fcce17) & dark inner frame (#120808) must use smooth 'A' arcs
+        m_yellow = re.search(r'<path fill="#fcce17" d="([^"]+)"', svg_bk)
+        self.assertIsNotNone(m_yellow, f"Expected #fcce17 hollow buckle path in SVG:\n{svg_bk}")
+        self.assertGreaterEqual(len(re.findall(r"[aA]", m_yellow.group(1))), 8, f"Expected 8 rounded-rect A arcs in hollow yellow buckle, got: {m_yellow.group(1)}")
+
+        # (4) _merge_collinear_line_segs must NOT merge a tilted corner-entry stub into a long exact H/V wall
+        y_w = 8.83 * S
+        p_w0 = np.array([83.11 * S, y_w], dtype=np.float64)
+        p_w1 = np.array([21.60 * S, y_w], dtype=np.float64)
+        p_w2 = np.array([20.17 * S, 9.15 * S], dtype=np.float64)
+        c_hv = np.array([p_w0, p_w0 + (p_w1 - p_w0) / 3.0, p_w0 + 2.0 * (p_w1 - p_w0) / 3.0, p_w1], dtype=np.float64)
+        c_stub = np.array([p_w1, p_w1 + (p_w2 - p_w1) / 3.0, p_w1 + 2.0 * (p_w2 - p_w1) / 3.0, p_w2], dtype=np.float64)
+        kept = PL._merge_collinear_line_segs([c_hv, c_stub], S=S, closed=False)
+        self.assertEqual(len(kept), 2, "Expected exact H/V wall not tilted/merged with 1.5*S corner-entry stub")
+        self.assertLess(abs(float(kept[0][3, 1]) - y_w), 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

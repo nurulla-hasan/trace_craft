@@ -79,6 +79,13 @@ def _merge_collinear_line_segs(segs, S=4, closed=False):
                 return False
             if Lk >= 2.0 * S and float((dk / Lk) @ u) < cos_lim:
                 return False
+            if 1.0 * S <= Lk < 2.0 * S and float((dk / Lk) @ u) < math.cos(math.radians(10.0)):
+                return False
+            if Lk >= 8.0 * S:
+                if abs(float(dk[1])) < 1e-4 and (abs(float(p0[1] - sk[0, 1])) > 0.08 * S or abs(float(p1[1] - sk[0, 1])) > 0.08 * S):
+                    return False
+                if abs(float(dk[0])) < 1e-4 and (abs(float(p0[0] - sk[0, 0])) > 0.08 * S or abs(float(p1[0] - sk[0, 0])) > 0.08 * S):
+                    return False
         for sk in run[:-1]:
             if abs(float((sk[3] - p0) @ nn)) > dev_lim:
                 return False
@@ -169,7 +176,7 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
         flip_s = pe_f < ps_f
         R_in = R[::-1].copy() if flip_s else R
         R_sh, lk_raw = CS.sharpen_subpixel_corners(
-            R_in, closed=False, S=S, line_tol=0.14, min_run_len=2.2, max_bevel=3.6, corner_deg=42.0
+            R_in, closed=False, S=S, line_tol=0.14, min_run_len=4.2, max_bevel=3.6, corner_deg=56.0
         )
         if lk_raw:
             R = R_sh[::-1].copy() if flip_s else R_sh
@@ -202,7 +209,7 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
         if chL > 1e-6:
             nn = np.array([-ch[1], ch[0]]) / chL
             # Snap straight walls, diagonal stripes, and geometric edges cleanly to exact straight lines
-            lt = (0.28 if chL >= 5.0 * S else max(lt_eff, 0.16)) * S
+            lt = (0.22 if chL >= 5.0 * S else max(lt_eff, 0.16)) * S
             if np.abs((Q - Q[0]) @ nn).max() < lt:
                 segs.append(np.array([Q[0], Q[0] + ch / 3, Q[0] + 2 * ch / 3, Q[-1]])); continue
         m_q = len(Q)
@@ -254,7 +261,7 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
             lk_loop = set()
             if use_fair and per >= 16.0 * S:
                 P_sh, lk_raw = CS.sharpen_subpixel_corners(
-                    P, closed=True, S=S, line_tol=0.14, min_run_len=2.2, max_bevel=3.6, corner_deg=42.0
+                    P, closed=True, S=S, line_tol=0.14, min_run_len=4.2, max_bevel=3.6, corner_deg=56.0
                 )
                 if lk_raw and len(P_sh) >= 8:
                     P = P_sh
@@ -299,7 +306,7 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                     ch = Q_raw[-1] - Q_raw[0]; chL = np.hypot(*ch)
                     if chL > 1e-6:
                         nn = np.array([-ch[1], ch[0]]) / chL
-                        lt = (0.28 if chL >= 5.0 * S else max(lt_eff, 0.16)) * S
+                        lt = (0.22 if chL >= 5.0 * S else max(lt_eff, 0.16)) * S
                         if np.abs((Q_raw - Q_raw[0]) @ nn).max() < lt:
                             out.append(np.array([Q_raw[0], Q_raw[0] + ch / 3, Q_raw[0] + 2 * ch / 3, Q_raw[-1]]))
                             continue
@@ -400,9 +407,10 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
     if prim_tol > 0:
         for ci, c in enumerate(chains):
             if not c['closed'] or ep_count[c['v'][0]] != 2: continue
+            is_ext = (c['left'] < 0 or c['right'] < 0)
             is_island = (c['left'] >= 0 and chain_count[c['left']] == 1) or (c['right'] >= 0 and chain_count[c['right']] == 1)
             per = float(np.hypot(*np.diff(np.asarray(c['pts'], float), axis=0).T).sum())
-            if (not is_island) and per >= 40.0 * S:
+            if (is_ext and per >= 40.0 * S) or ((not is_island) and per >= 140.0 * S):
                 eff_tol = min(prim_tol, 0.20)
                 allow_cap = False
             else:
