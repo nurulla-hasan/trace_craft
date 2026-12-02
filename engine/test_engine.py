@@ -1899,6 +1899,131 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         out_c = PL._cleanup_open_end_notches([_line_cubic(c0, c1), _line_cubic(c1, c2)], S=S)
         self.assertEqual(len(out_c), 2, "Exact H wall + corner-entry stub must NOT be absorbed")
 
+    def test_phase11c_discover_sheet_palette_extracts_canonical_colors(self) -> None:
+        from . import palette as PAL
+
+        sheet = np.full((240, 360, 3), 255, dtype=np.uint8)
+        icons = [
+            ((20, 20, 95, 95), (17, 125, 255)),     # orange #ff7d11
+            ((130, 20, 205, 95), (20, 127, 252)),   # orange with slight JPEG drift
+            ((240, 20, 315, 95), (179, 75, 143)),   # purple #8f4bb3
+            ((20, 130, 95, 205), (177, 77, 145)),   # purple with slight drift
+            ((130, 130, 205, 205), (70, 205, 120)), # green #78cd46
+            ((240, 130, 315, 205), (23, 206, 253)), # yellow #fdce17
+        ]
+        for (x0, y0, x1, y1), fill_bgr in icons:
+            sheet[y0:y1, x0:x1] = (4, 4, 30)  # dark outline #1e0404
+            sheet[y0 + 10:y1 - 10, x0 + 10:x1 - 10] = fill_bgr
+
+        sh_bgr, sh_lab = PAL.discover_sheet_palette(sheet, merge_de=5.5, is_ai=True)
+        self.assertIsNotNone(sh_bgr)
+        self.assertIsNotNone(sh_lab)
+        self.assertGreaterEqual(len(sh_bgr), 4)
+        self.assertLessEqual(len(sh_bgr), 7)
+        for target in [(17, 125, 255), (179, 75, 143), (70, 205, 120), (4, 4, 30)]:
+            t_arr = np.array(target, dtype=np.float32)
+            dmin = float(np.linalg.norm(sh_bgr.astype(np.float32) - t_arr, axis=1).min())
+            self.assertLess(dmin, 16.0, f"Missing canonical anchor near {target} in {sh_bgr.tolist()}")
+
+    def test_phase11c_sheet_palette_snaps_drifted_small_fill_without_collapsing_cel_shade(self) -> None:
+        from . import palette as PAL
+
+        H, W = 128, 128
+        den = np.full((H, W, 3), 255, dtype=np.uint8)
+        mask = np.zeros((H, W), dtype=bool)
+        mask[12:116, 12:116] = True
+        den[12:116, 12:116] = (17, 125, 255)    # large orange base #ff7d11
+        den[60:112, 16:64] = (8, 98, 224)      # cel-shade orange #e06208 (same sticker!)
+        den[20:48, 84:112] = (204, 67, 188)    # small drifted purple #bc43cc (~784 px)
+
+        lab = PAL.bgr_to_lab_f32(den)
+        fc = np.zeros((H, W), dtype=bool)
+        fc[14:114, 14:114] = True
+        fc[58:62, 14:66] = False
+        fc[58:114, 62:66] = False
+        fc[18:50, 82:114] = False
+        fc[22:46, 86:110] = True
+        ridge = np.zeros((H, W), dtype=bool)
+
+        sh_bgr = np.array([[17, 125, 255], [181, 60, 162]], dtype=np.float32)
+        sh_lab = PAL.bgr_to_lab_f32(sh_bgr.reshape(-1, 1, 3).astype(np.uint8)).reshape(-1, 3)
+
+        _, pal_bgr = PAL.build_adaptive_palette(
+            den, lab, fc, ridge, merge_de=8.0, dark_de=15.5, comp_de=10.0, comp_min=14,
+            is_ai=True, mask=mask, sheet_palette=(sh_bgr, sh_lab),
+        )
+        self.assertEqual(len(pal_bgr), 3, f"Expected all 3 fills preserved (cel-shade intact), got {pal_bgr.tolist()}")
+        canon_purple = np.array([181.0, 60.0, 162.0], dtype=np.float32)
+        d_purple = float(np.linalg.norm(pal_bgr.astype(np.float32) - canon_purple, axis=1).min())
+        self.assertLess(d_purple, 4.0, f"Small purple fill did not snap to sheet canonical #a23cb5: {pal_bgr.tolist()}")
+
+    def test_phase11c_consolidate_colors_lab_tail_cie94_preserves_seams_and_large_shades(self) -> None:
+        from . import build_planar as BP
+
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'
+            '<path stroke="SEAM:#c8500e:#c15e1f" fill="none" d="M0 0L10 0"/>'
+            '<path fill="#a23cb5" d="M0 0"/><path fill="#fa5361" d="M1 0"/>'
+            '<path fill="#517c2b" d="M2 0"/><path fill="#ed8f3e" d="M3 0"/>'
+            '<path fill="#c8500e" d="M4 0"/><path fill="#592d23" d="M5 0"/>'
+            '<path fill="#c55f26" d="M6 0"/><path fill="#dd6366" d="M7 0"/>'
+            '<path fill="#617e3b" d="M8 0"/><path fill="#d08d4e" d="M9 0"/>'
+            '<path fill="#4a2018" d="M10 0"/><path fill="#c15e1f" d="M11 0"/>'
+            '</svg>'
+        )
+        regions = [
+            ("#ed8f3e", 15000),
+            ("#a23cb5", 14000),
+            ("#fa5361", 12000),
+            ("#592d23", 12000),
+            ("#517c2b", 10000),
+            ("#c8500e", 10000),
+            ("#dd6366", 2200),
+            ("#c55f26", 2000),
+            ("#617e3b", 1800),
+            ("#4a2018", 1400),
+            ("#c15e1f", 1200),
+            ("#d08d4e", 900),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#c55f26"], "#c8500e", f"Tail orange failed to merge: {cmap}")
+        self.assertEqual(cmap["#dd6366"], "#fa5361", f"Tail coral failed to merge: {cmap}")
+        self.assertEqual(cmap["#617e3b"], "#517c2b", f"Tail green failed to merge: {cmap}")
+        self.assertEqual(cmap["#d08d4e"], "#ed8f3e", f"1-path outlier tan failed to merge: {cmap}")
+        self.assertEqual(cmap["#4a2018"], "#592d23", f"Tail dark-medium brown failed to merge: {cmap}")
+        self.assertEqual(cmap["#c15e1f"], "#c15e1f", f"Seam-separated shade collapsed: {cmap}")
+
+    def test_phase11c_high_chroma_yellow_and_medium_tail_consolidation(self) -> None:
+        from . import build_planar as BP
+
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'
+            '<path stroke="SEAM:#fdce17:#fdd44a" fill="none" d="M0 0L10 0"/>'
+            '<path fill="#fdce17" d="M0 0"/><path fill="#fdcf34" d="M1 0"/>'
+            '<path fill="#592d23" d="M2 0"/><path fill="#602c1a" d="M3 0"/>'
+            '<path fill="#2b161b" d="M4 0"/><path fill="#321112" d="M5 0"/>'
+            '<path fill="#fbb408" d="M6 0"/><path fill="#feb637" d="M7 0"/>'
+            '<path fill="#fdd44a" d="M8 0"/>'
+            '</svg>'
+        )
+        regions = [
+            ("#fdce17", 25000),
+            ("#592d23", 18000),
+            ("#2b161b", 12000),
+            ("#fbb408", 10000),
+            ("#fdcf34", 8000),
+            ("#602c1a", 7500),
+            ("#fdd44a", 5000),
+            ("#feb637", 4000),
+            ("#321112", 800),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#fdcf34"], "#fdce17", f"High-chroma yellow #fdcf34 failed to merge: {cmap}")
+        self.assertEqual(cmap["#feb637"], "#fbb408", f"High-chroma amber tail #feb637 failed to merge: {cmap}")
+        self.assertEqual(cmap["#321112"], "#2b161b", f"1-path dark-body stray #321112 failed to merge: {cmap}")
+        self.assertEqual(cmap["#602c1a"], "#592d23", f"Medium-dark non-ink drift #602c1a failed to merge: {cmap}")
+        self.assertEqual(cmap["#fdd44a"], "#fdd44a", f"Seam-protected yellow #fdd44a collapsed: {cmap}")
+
 
 if __name__ == "__main__":
     unittest.main()

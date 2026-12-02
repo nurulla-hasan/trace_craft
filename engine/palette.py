@@ -183,7 +183,107 @@ def detect_flat_and_ridges(den, lab, mask, flat_grad=2.6, flat_span=10.0, ridge_
 
     return flat_core, ridge
 
-def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.0, comp_de=10.5, comp_min=20, is_ai=False, mask=None, raw_4x=None):
+
+def _is_dark_ink_lab(lab_c, is_ai=False):
+    """Identify dark outline ink clusters while preserving rich chromatic dark fills."""
+    ch = float(np.hypot(lab_c[1], lab_c[2]))
+    if is_ai:
+        return (lab_c[0] < 8.5) or (lab_c[0] < 17.5 and ch < 9.0)
+    return (lab_c[0] < 14.0) or (lab_c[0] < 22.0 and ch > 18.0) or (lab_c[0] < 19.0 and ch < 16.0)
+
+
+def discover_sheet_palette(img_bgr, merge_de=5.5, max_samples=45000, is_ai=True):
+    """Discover sheet-wide canonical flat-interior palette anchors `(sh_bgr, sh_lab)` across multi-sticker sheets."""
+    sub = img_bgr[::4, ::4] if max(img_bgr.shape[:2]) > 2000 else img_bgr
+    fg = (255 - sub.min(axis=2)) >= 20
+    k3 = np.ones((3, 3), np.uint8)
+    grad = (cv2.dilate(sub, k3) - cv2.erode(sub, k3)).max(axis=2)
+    flat = fg & (grad <= 14)
+    n_flat = int(flat.sum())
+    if n_flat < 200:
+        return None, None
+
+    pts_bgr = sub[flat]
+    rng = np.random.RandomState(42)
+    n_s = min(n_flat, int(max_samples))
+    idx = rng.choice(n_flat, n_s, replace=False) if n_flat > n_s else np.arange(n_flat)
+    samp_bgr = pts_bgr[idx]
+    samp_lab = bgr_to_lab_f32(samp_bgr.reshape(-1, 1, 3)).reshape(-1, 3).astype(np.float32)
+
+    k_init = min(72, max(8, n_flat // 180))
+    if _TC is not None:
+        klabels, centers = _TC.kmeans_lab_rs(
+            np.ascontiguousarray(samp_lab, dtype=np.float32), int(k_init), 35, 2, 0.25, 42
+        )
+    else:
+        cv2.setRNGSeed(42)
+        _, klabels, centers = cv2.kmeans(
+            samp_lab, k_init, None,
+            (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 35, 0.25),
+            2, cv2.KMEANS_PP_CENTERS,
+        )
+    counts = np.bincount(klabels.ravel(), minlength=k_init).astype(np.float64)
+    order = np.argsort(-counts)
+    C = [centers[i].astype(np.float64) for i in order if counts[i] > 0]
+    W = [float(counts[i]) for i in order if counts[i] > 0]
+
+    while len(C) > 1:
+        best = None
+        n_c = len(C)
+        for a in range(n_c):
+            ca = math.hypot(float(C[a][1]), float(C[a][2]))
+            da_dk = _is_dark_ink_lab(C[a], is_ai=is_ai)
+            for b in range(a + 1, n_c):
+                cb = math.hypot(float(C[b][1]), float(C[b][2]))
+                db_dk = _is_dark_ink_lab(C[b], is_ai=is_ai)
+                de = float(delta_e94(C[a], C[b]))
+                neutral_mis = ((ca < 9.0) != (cb < 9.0)) and (max(ca, cb) > 14.0)
+                both_dk = da_dk and db_dk
+                if both_dk:
+                    thr = 14.0
+                elif da_dk != db_dk:
+                    thr = 4.5
+                elif neutral_mis:
+                    thr = 4.2
+                else:
+                    thr = merge_de
+                if de < thr and (best is None or de < best[0]):
+                    best = (de, a, b, both_dk)
+        if best is None:
+            break
+        _, a, b, both_dk = best
+        if both_dk:
+            ca = float(np.hypot(C[a][1], C[a][2]))
+            cb = float(np.hypot(C[b][1], C[b][2]))
+            C[a] = C[a] if (C[a][0] + 0.35 * ca) <= (C[b][0] + 0.35 * cb) else C[b]
+            W[a] += W[b]
+        else:
+            C[a] = (C[a] * W[a] + C[b] * W[b]) / (W[a] + W[b])
+            W[a] += W[b]
+        C.pop(b)
+        W.pop(b)
+
+    min_w = max(25.0, 0.0005 * len(samp_lab))
+    kept = [C[i] for i in range(len(C)) if W[i] >= min_w]
+    if not kept:
+        kept = [C[0]]
+    C_kept = np.asarray(kept, dtype=np.float32)
+
+    assign = delta_e94(samp_lab[:, None, :], C_kept[None, :, :]).argmin(axis=1)
+    sh_bgr_list = []
+    for k in range(len(C_kept)):
+        mk = assign == k
+        if mk.any():
+            sh_bgr_list.append(np.median(samp_bgr[mk].astype(np.float32), axis=0))
+        else:
+            bgr_fb = np.clip(cv2.cvtColor(C_kept[k:k + 1].reshape(1, 1, 3), cv2.COLOR_Lab2BGR)[0, 0] * 255.0, 0.0, 255.0)
+            sh_bgr_list.append(bgr_fb.astype(np.float32))
+    sh_bgr = np.asarray(sh_bgr_list, dtype=np.float32)
+    sh_lab = bgr_to_lab_f32(sh_bgr.reshape(-1, 1, 3).clip(0, 255).astype(np.uint8)).reshape(-1, 3).astype(np.float32)
+    return sh_bgr, sh_lab
+
+
+def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.0, comp_de=10.5, comp_min=20, is_ai=False, mask=None, raw_4x=None, sheet_palette=None):
     """Discover the icon's true adaptive palette strictly from pure interior & ridge pixels (no forced k=16)."""
     pure_seeds = flat_core | ridge
     if pure_seeds.sum() < 100:
@@ -215,12 +315,7 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
     W = [float(counts[i]) for i in order if counts[i] > 0]
 
     def _is_dark_ink(lab_c):
-        # Unify true ink (L < 13.5) and low-chroma near-black charcoal/maroon ink (L < 19.0, ch < 16.0),
-        # while keeping rich dark-brown / dark-purple chromatic fills (e.g. #763a22 L=31.7 ch=32, #413545 L=23.6) separate.
-        ch = float(np.hypot(lab_c[1], lab_c[2]))
-        if is_ai:
-            return (lab_c[0] < 8.5) or (lab_c[0] < 17.5 and ch < 9.0)
-        return (lab_c[0] < 14.0) or (lab_c[0] < 22.0 and ch > 18.0) or (lab_c[0] < 19.0 and ch < 16.0)
+        return _is_dark_ink_lab(lab_c, is_ai=is_ai)
 
     def _merge_clusters(C, W):
         # Greedy perceptual CIE94 agglomerative merging (closest pair first)
@@ -678,5 +773,39 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                     if re_mask.any():
                         ys_w, xs_w = np.where(m_w)
                         seed_lbl[ys_w[re_mask], xs_w[re_mask]] = best_other[re_mask]
+
+    if sheet_palette is not None and sheet_palette[0] is not None and len(sheet_palette[0]) > 0 and len(pal_bgr) >= 1:
+        sh_bgr, sh_lab = sheet_palette
+        loc_lab = bgr_to_lab_f32(pal_bgr.reshape(-1, 1, 3).clip(0, 255).astype(np.uint8)).reshape(-1, 3)
+        loc_cnt = [int((seed_lbl == l).sum()) for l in range(len(pal_bgr))]
+        D = delta_e94(loc_lab[:, None, :], sh_lab[None, :, :])
+        claimed_sh = set()
+        for l in sorted(range(len(pal_bgr)), key=lambda idx: loc_cnt[idx]):
+            if loc_cnt[l] >= 4800 or float(pal_bgr[l].min()) >= 250.0 or float(loc_lab[l, 0]) < 18.0:
+                continue
+            j = int(np.argmin(D[l]))
+            d94 = float(D[l, j])
+            if j in claimed_sh or any(float(D[l2, j]) <= d94 + 1e-6 for l2 in range(len(pal_bgr)) if l2 != l):
+                continue
+            if any(float(delta_e94(sh_lab[j], loc_lab[l2])) < 4.5 for l2 in range(len(pal_bgr)) if l2 != l):
+                continue
+            ch_l = float(np.hypot(loc_lab[l, 1], loc_lab[l, 2]))
+            ch_j = float(np.hypot(sh_lab[j, 1], sh_lab[j, 2]))
+            if ((ch_l < 9.0) != (ch_j < 9.0)) and (max(ch_l, ch_j) > 13.0):
+                continue
+            if min(ch_l, ch_j) >= 12.0:
+                hl = float(np.degrees(np.arctan2(loc_lab[l, 2], loc_lab[l, 1])))
+                hj = float(np.degrees(np.arctan2(sh_lab[j, 2], sh_lab[j, 1])))
+                if abs((hl - hj + 180.0) % 360.0 - 180.0) > 12.0:
+                    continue
+            if abs(float(loc_lab[l, 0] - sh_lab[j, 0])) > 7.0:
+                continue
+            d_rgb = float(np.linalg.norm(pal_bgr[l] - sh_bgr[j]))
+            d94_lim = 6.8 if loc_cnt[l] < 2000 else 4.5
+            drgb_lim = 38.0 if loc_cnt[l] < 2000 else 24.0
+            if d94 < d94_lim and d_rgb < drgb_lim:
+                pal_bgr[l] = sh_bgr[j]
+                loc_lab[l] = sh_lab[j]
+                claimed_sh.add(j)
 
     return seed_lbl, np.clip(np.round(pal_bgr), 0, 255).astype(np.uint8)

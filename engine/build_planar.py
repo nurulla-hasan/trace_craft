@@ -222,7 +222,8 @@ def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, 
         area_i = agg[h]
         ink_i = _is_ink(li, chi)
         best = None
-        for rl, r_rgb, rch, rhue, rh in reps:
+        tail_best = None
+        for rl, r_rgb, rch, rhue, rh, area_r in reps:
             ink_r = _is_ink(rl, rch)
             d_rgb = float(np.linalg.norm(ci_rgb - r_rgb))
             d_de = float(np.linalg.norm(li - rl))
@@ -234,12 +235,36 @@ def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, 
                 if shares_dark_seam and max(chi, rch) >= 8.0 and (abs(float(li[0] - rl[0])) >= 4.0 or abs(chi - rch) >= 4.0):
                     continue
                 if float(li[0]) >= 8.0 and chi >= 8.0 and float(rl[0]) >= 8.0 and rch >= 8.0:
+                    if (
+                        (not shares_dark_seam)
+                        and area_i < 2000
+                        and area_r >= area_i * 2.0
+                        and d_rgb < 18.0
+                    ):
+                        d_de94 = float(PAL.delta_e94(li, rl))
+                        if d_de94 < 6.2 and (tail_best is None or d_de94 < tail_best[0]):
+                            tail_best = (d_de94, rh)
                     t_de, t_rgb = dark_de, dark_rgb
                 else:
                     t_de, t_rgb = 23.0, 80.0
             elif ink_i or ink_r or min(float(li[0]), float(rl[0])) < 24.0:
                 if (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
                     continue
+                pair_key = (h, rh) if h <= rh else (rh, h)
+                shares_seam = pair_key in seam_pairs
+                if (
+                    de_tol >= 6.0
+                    and (not ink_i)
+                    and (not ink_r)
+                    and (not shares_seam)
+                    and area_i < 11000
+                    and area_r >= max(area_i * 1.25, 2000)
+                ):
+                    dh = abs((hi - rhue + 180.0) % 360.0 - 180.0)
+                    if abs(float(li[0] - rl[0])) <= 6.5 and d_rgb < 32.0 and (min(chi, rch) < 10.0 or dh <= 12.0):
+                        d_de94 = float(PAL.delta_e94(li, rl))
+                        if d_de94 < 6.4 and (tail_best is None or d_de94 < tail_best[0]):
+                            tail_best = (d_de94, rh)
                 t_de, t_rgb = dark_de, dark_rgb
             else:
                 if (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
@@ -263,6 +288,19 @@ def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, 
                 if (
                     de_tol >= 6.0
                     and (not shares_seam)
+                    and dL <= 2.0
+                    and (min(chi, rch) < 10.0 or dh <= 3.5)
+                    and d_rgb < 50.0
+                ):
+                    d_de94 = float(PAL.delta_e94(li, rl))
+                    if d_de94 < 2.2:
+                        cand_score = min(d_de, d_de94)
+                        if best is None or cand_score < best[0]:
+                            best = (cand_score, rh)
+                        continue
+                if (
+                    de_tol >= 6.0
+                    and (not shares_seam)
                     and chi >= 16.0
                     and rch >= 16.0
                     and dh <= 12.0
@@ -276,12 +314,27 @@ def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, 
                         if best is None or cand_score < best[0]:
                             best = (cand_score, rh)
                         continue
+                if de_tol >= 6.0 and (not shares_seam) and area_i < 11000 and area_r >= max(area_i * 1.25, 2000):
+                    if min(chi, rch) >= 50.0 and dh <= 6.0 and dL <= 4.0 and d_rgb < 52.0:
+                        d_de94 = float(PAL.delta_e94(li, rl))
+                        if d_de94 < 5.8 and (tail_best is None or d_de94 < tail_best[0]):
+                            tail_best = (d_de94, rh)
+                    elif dL <= 6.5 and d_rgb < 38.0 and (min(chi, rch) < 10.0 or (dh <= 12.0 and ch_ratio >= 0.72)):
+                        d_de94 = float(PAL.delta_e94(li, rl))
+                        if d_de94 < 6.6 and (tail_best is None or d_de94 < tail_best[0]):
+                            tail_best = (d_de94, rh)
+                    elif area_i < 4000 and dL <= 8.5 and d_rgb < 48.0 and (min(chi, rch) < 10.0 or dh <= 18.0):
+                        d_de94 = float(PAL.delta_e94(li, rl))
+                        if d_de94 < 8.2 and (tail_best is None or d_de94 < tail_best[0]):
+                            tail_best = (d_de94, rh)
             if d_rgb >= t_rgb:
                 continue
             if d_de < t_de and (best is None or d_de < best[0]):
                 best = (d_de, rh)
         if best is None:
-            reps.append((li, ci_rgb, chi, hi, h)); cmap[h] = h
+            best = tail_best
+        if best is None:
+            reps.append((li, ci_rgb, chi, hi, h, area_i)); cmap[h] = h
         else:
             cmap[h] = best[1]
     svg = re.sub(r'fill="(#[0-9a-fA-F]{6})"', lambda mm: f'fill="{cmap.get(mm.group(1).lower(), mm.group(1))}"', svg)
@@ -375,7 +428,7 @@ def partition_canvas_components(img_bgr, bg_thresh=8, dilate=5, grow=7, min_spec
 def _solve_component_v2(task):
     """Top-level multiprocessing worker for one isolated colored component."""
     idx, box, crop, up_crop, cfg = task
-    L, pal, den, (w, h) = SEG.segment_sticker(crop, up_4x=up_crop, **cfg['override'])
+    L, pal, den, (w, h) = SEG.segment_sticker(crop, up_4x=up_crop, sheet_palette=cfg.get('sheet_palette'), **cfg['override'])
     critic_stats = {}
     g, _, regs = planar.planar_group(
         L, pal[:, ::-1], 0, 0, S=SEG.SCALE, err=cfg['err'], smooth=cfg['smooth'], den=den,
@@ -422,11 +475,17 @@ def vectorize_array(img, segmenter='v2', ai_upscale=True, ai_model='auto', err=0
         empty_svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">\n{bg_rect}</svg>\n'
         return empty_svg, {'mode': 'color', 'width': W, 'height': H, 'regions': 0, 'paths': 0, 'bytes': len(empty_svg.encode('utf-8'))}
 
+    sheet_palette = None
+    if len(cells) >= 4 and palette_de >= 6.0:
+        sheet_palette = PAL.discover_sheet_palette(
+            up_sheet if up_sheet is not None else img, merge_de=5.5, is_ai=(up_sheet is not None)
+        )
+
     cfg = dict(
         err=err, smooth=smooth, snap_tol=snap_tol, merge_tol=merge_tol, simplify=simplify,
         max_dev=max_dev, max_dc=max_dc, prim_tol=prim_tol, halo_clean=halo_clean,
         line_tol=line_tol, arc_tol=arc_tol, quad_tol=quad_tol, subpixel=subpixel,
-        mdl_solver=mdl_solver, override=override,
+        mdl_solver=mdl_solver, sheet_palette=sheet_palette, override=override,
     )
     tasks = []
     for i, ((x0, y0, x1, y1), crop) in enumerate(cells, 1):

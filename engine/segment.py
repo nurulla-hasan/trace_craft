@@ -480,7 +480,7 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
 
 def segment_sticker(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), flat_grad=2.6, flat_span=10.0,
                     ridge_rgb=28.0, merge_de=8.0, dark_de=22.0, comp_de=10.0, comp_min=14,
-                    smooth_sigma=0.65, up_4x=None):
+                    smooth_sigma=0.65, up_4x=None, sheet_palette=None):
     """Drop-in replacement for engine2.trace_sticker(..., labels_only=True).
     When `up_4x` (from the 4x AI vector restorer) is provided, automatically tightens edge/smoothing parameters
     to preserve the razor-sharp AI-restored corners, outlines, and highlights."""
@@ -499,7 +499,8 @@ def segment_sticker(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), flat_grad=2.6, fla
     lab = bgr_to_lab_f32(den)
     flat_core, ridge = detect_flat_and_ridges(den, lab, mask, flat_grad=flat_grad, flat_span=flat_span, ridge_rgb=ridge_rgb, is_ai=is_ai)
     seed_lbl, pal_bgr = build_adaptive_palette(
-        den, lab, flat_core, ridge, merge_de=eff_merge_de, dark_de=eff_dark_de, comp_de=eff_comp_de, comp_min=comp_min, is_ai=is_ai, mask=mask, raw_4x=raw_4x
+        den, lab, flat_core, ridge, merge_de=eff_merge_de, dark_de=eff_dark_de, comp_de=eff_comp_de,
+        comp_min=comp_min, is_ai=is_ai, mask=mask, raw_4x=raw_4x, sheet_palette=sheet_palette,
     )
     L = unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=smooth_sigma)
     return L, pal_bgr, den, (w, h)
