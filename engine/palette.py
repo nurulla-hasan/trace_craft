@@ -283,14 +283,8 @@ def discover_sheet_palette(img_bgr, merge_de=5.5, max_samples=45000, is_ai=True)
     return sh_bgr, sh_lab
 
 
-def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.0, comp_de=10.5, comp_min=20, is_ai=False, mask=None, raw_4x=None, sheet_palette=None):
-    """Discover the icon's true adaptive palette strictly from pure interior & ridge pixels (no forced k=16)."""
-    pure_seeds = flat_core | ridge
-    if pure_seeds.sum() < 100:
-        pure_seeds = np.ones(flat_core.shape, bool)
-
-    # Stage A: Fine seeded over-clustering on flat_core (deterministic!), then perceptual Lab merging
-    src_mask = flat_core if flat_core.sum() >= 200 else pure_seeds
+def _cluster_flat_core(lab, src_mask, merge_de, dark_de, is_ai):
+    """Stage A: fine seeded Lab k-means on flat interior seeds, followed by greedy CIE94 merging."""
     pts = lab[src_mask]
     rng = np.random.RandomState(42)
     n_samp = min(len(pts), 45000)
@@ -309,80 +303,70 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
             3, cv2.KMEANS_PP_CENTERS,
         )
     counts = np.bincount(klabels.ravel(), minlength=k_init).astype(np.float64)
-    # Keep non-empty centers sorted largest-first
     order = np.argsort(-counts)
     C = [centers[i].astype(np.float64) for i in order if counts[i] > 0]
     W = [float(counts[i]) for i in order if counts[i] > 0]
 
-    def _is_dark_ink(lab_c):
-        return _is_dark_ink_lab(lab_c, is_ai=is_ai)
+    while len(C) > 1:
+        best = None
+        n = len(C)
+        for a in range(n):
+            la, aa, ba = float(C[a][0]), float(C[a][1]), float(C[a][2])
+            ca = math.hypot(aa, ba)
+            da_ink = _is_dark_ink_lab(C[a], is_ai=is_ai)
+            for b in range(a + 1, n):
+                lb, ab, bb = float(C[b][0]), float(C[b][1]), float(C[b][2])
+                cb = math.hypot(ab, bb)
+                db_ink = _is_dark_ink_lab(C[b], is_ai=is_ai)
+                dL = la - lb
+                da = aa - ab
+                db = ba - bb
+                dC = ca - cb
+                dH2 = da * da + db * db - dC * dC
+                if dH2 < 0.0:
+                    dH2 = 0.0
+                Cm = math.sqrt(ca * cb)
+                sC = 1.0 + 0.045 * Cm
+                sH = 1.0 + 0.015 * Cm
+                de = math.sqrt(dL * dL + (dC / sC) ** 2 + dH2 / (sH * sH))
+                is_dark = da_ink and db_ink
+                neutral_mismatch = ((ca < 9.0) != (cb < 9.0)) and (max(ca, cb) > 15.0)
+                if is_dark:
+                    thr = dark_de
+                elif is_ai and (da_ink != db_ink) and min(W[a], W[b]) >= 400.0:
+                    thr = min(merge_de, 5.0)
+                elif neutral_mismatch:
+                    thr = 5.0
+                elif min(W[a], W[b]) >= 900.0:
+                    thr = min(merge_de, 5.8)
+                else:
+                    thr = merge_de
+                if de < thr and (best is None or de < best[0]):
+                    best = (de, a, b, is_dark)
+        if best is None:
+            break
+        _, a, b, is_dark = best
+        if is_dark:
+            ca = float(np.hypot(C[a][1], C[a][2])); cb = float(np.hypot(C[b][1], C[b][2]))
+            score_a = C[a][0] + 0.35 * ca; score_b = C[b][0] + 0.35 * cb
+            C[a] = C[a] if score_a <= score_b else C[b]
+            W[a] += W[b]
+        elif W[b] >= 0.25 * W[a]:
+            C[a] = (C[a] * W[a] + C[b] * W[b]) / (W[a] + W[b])
+            W[a] += W[b]
+        else:
+            W[a] += W[b]
+        C.pop(b); W.pop(b)
+    return C, W
 
-    def _merge_clusters(C, W):
-        # Greedy perceptual CIE94 agglomerative merging (closest pair first)
-        while len(C) > 1:
-            best = None
-            n = len(C)
-            for a in range(n):
-                la, aa, ba = float(C[a][0]), float(C[a][1]), float(C[a][2])
-                ca = math.hypot(aa, ba)
-                da_ink = _is_dark_ink(C[a])
-                for b in range(a + 1, n):
-                    lb, ab, bb = float(C[b][0]), float(C[b][1]), float(C[b][2])
-                    cb = math.hypot(ab, bb)
-                    db_ink = _is_dark_ink(C[b])
-                    dL = la - lb
-                    da = aa - ab
-                    db = ba - bb
-                    dC = ca - cb
-                    dH2 = da * da + db * db - dC * dC
-                    if dH2 < 0.0:
-                        dH2 = 0.0
-                    Cm = math.sqrt(ca * cb)
-                    sC = 1.0 + 0.045 * Cm
-                    sH = 1.0 + 0.015 * Cm
-                    de = math.sqrt(dL * dL + (dC / sC) ** 2 + dH2 / (sH * sH))
-                    is_dark = da_ink and db_ink
-                    neutral_mismatch = ((ca < 9.0) != (cb < 9.0)) and (max(ca, cb) > 15.0)
-                    if is_dark:
-                        # All near-black / JPEG-chroma-bled dark ink clusters merge into ONE crisp ink!
-                        thr = dark_de
-                    elif is_ai and (da_ink != db_ink) and min(W[a], W[b]) >= 400.0:
-                        thr = min(merge_de, 5.0)
-                    elif neutral_mismatch:
-                        thr = 5.0
-                    elif min(W[a], W[b]) >= 900.0:
-                        thr = min(merge_de, 5.8)
-                    else:
-                        thr = merge_de
-                    if de < thr and (best is None or de < best[0]):
-                        best = (de, a, b, is_dark)
-            if best is None:
-                break
-            _, a, b, is_dark = best
-            if is_dark:
-                # Keep the darker, less chroma-polluted ink shade so outlines stay crisp jet-black
-                ca = float(np.hypot(C[a][1], C[a][2])); cb = float(np.hypot(C[b][1], C[b][2]))
-                score_a = C[a][0] + 0.35 * ca; score_b = C[b][0] + 0.35 * cb
-                C[a] = C[a] if score_a <= score_b else C[b]
-                W[a] += W[b]
-            elif W[b] >= 0.25 * W[a]:
-                C[a] = (C[a] * W[a] + C[b] * W[b]) / (W[a] + W[b])
-                W[a] += W[b]
-            else:
-                W[a] += W[b]
-            C.pop(b); W.pop(b)
-        return C, W
 
-    C, W = _merge_clusters(C, W)
-
-    # Stage B: Residual coherent-blob & ridge completion from pure_seeds (using CIE94!)
-    C_arr = np.array(C, np.float32)
+def _complete_residual_clusters(den, lab, flat_core, pure_seeds, C_arr, ys, xs, mask, merge_de, comp_de, comp_min, is_ai):
+    """Stage B: 3-round residual coherent-blob & ridge completion while rejecting AA blends and JPEG ghosts."""
     from_flat = [flat_core.sum() >= 200] * len(C_arr)
     body_open = cv2.dilate(cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, _el(5)), _el(2)) > 0 if mask is not None else None
     ext_bg_near = cv2.dilate((~mask).astype(np.uint8), _el(3)) > 0 if mask is not None else None
-    ys, xs = np.where(pure_seeds)
     pts_seed_lab = np.ascontiguousarray(lab[ys, xs], dtype=np.float32) if _TC is not None else None
-    has_dark_ink = any(_is_dark_ink(c) for c in C_arr)
+    has_dark_ink = any(_is_dark_ink_lab(c, is_ai=is_ai) for c in C_arr)
     for _round in range(3):
         if _TC is not None:
             dmin = _TC.min_delta_e94_rs(pts_seed_lab, np.ascontiguousarray(C_arr, dtype=np.float32))
@@ -405,22 +389,16 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
             if float(iqr.max()) > 16.0:
                 continue
             med_p = np.median(pix, axis=0)
-            # Never spawn duplicate dark-ink clusters from JPEG-chroma-bled outlines OR thin blurred ridge outlines
-            # (Thick flat dark fills like a black cat's fur live in Stage A flat_core, not thin Stage B ridges!)
             m_blob = (lab_r == j)
             flat_ratio = float((m_blob & flat_core).sum()) / max(area, 1)
             ch_p = float(np.hypot(med_p[1], med_p[2]))
-            if has_dark_ink and (_is_dark_ink(med_p) or (flat_ratio < 0.30 and med_p[0] < (22.0 if is_ai else 40.0) and ch_p < 18.0)):
+            if has_dark_ink and (_is_dark_ink_lab(med_p, is_ai=is_ai) or (flat_ratio < 0.30 and med_p[0] < (22.0 if is_ai else 40.0) and ch_p < 18.0)):
                 continue
-            # Never spawn a thin non-flat Stage-B blob whose BGR colour is a linear AA blend of two SPATIALLY ADJACENT
-            # existing clusters OR between an adjacent cluster and pure white background (e.g. #bad0b6 mouth wedge),
-            # OR between an adjacent lighter fill and the icon's true dark ink (e.g. Mummy bandages / Skeleton ribs).
             if flat_ratio < 0.45 and len(C_arr) >= 1:
                 med_bgr = np.median(den[m_blob].astype(np.float32), axis=0)
                 c_bgr = np.clip(cv2.cvtColor(C_arr.reshape(1, -1, 3).astype(np.float32), cv2.COLOR_Lab2BGR)[0] * 255.0, 0.0, 255.0)
-                dark_ink_idxs = [ci for ci, c in enumerate(C_arr) if _is_dark_ink(c)]
+                dark_ink_idxs = [ci for ci, c in enumerate(C_arr) if _is_dark_ink_lab(c, is_ai=is_ai)]
                 c_ink_bgr = c_bgr[min(dark_ink_idxs, key=lambda ci: float(C_arr[ci][0]))] if dark_ink_idxs else None
-                # Find which existing clusters actually border this blob within 4px
                 y0_b, y1_b = max(0, int(st_r[j, 1]) - 4), min(den.shape[0], int(st_r[j, 1] + st_r[j, 3]) + 4)
                 x0_b, x1_b = max(0, int(st_r[j, 0]) - 4), min(den.shape[1], int(st_r[j, 0] + st_r[j, 2]) + 4)
                 mb_sub = (lab_r[y0_b:y1_b, x0_b:x1_b] == j)
@@ -482,7 +460,6 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                                 break
                 if is_aa_blob:
                     continue
-                # Reject weak-step-edge darkened blur puddles/ringing of an existing flat-core same-hue fill
                 if area < 480 and flat_ratio < 0.35 and float(med_p[0]) >= 22.0 and ch_p >= 14.0 and ring_sub.any():
                     hue_b = float(np.degrees(np.arctan2(med_p[2], med_p[1])))
                     ring_med_bgr = np.median(den[y0_b:y1_b, x0_b:x1_b][ring_sub].astype(np.float32), axis=0)
@@ -500,7 +477,6 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                                 break
                 if is_aa_blob:
                     continue
-            # Reject desaturated JPEG-4:2:0 exterior filament ghosts of an existing flat-core chromatic cluster
             if body_open is not None and flat_ratio < 0.15 and med_p[0] >= 18.0:
                 ext_frac = float((m_blob & ~body_open).sum()) / max(area, 1)
                 if ext_frac >= 0.50:
@@ -527,209 +503,192 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
             if float(delta_e94(C_arr, col[None, :]).min()) > merge_de * 0.9:
                 C_arr = np.vstack([C_arr, col[None]])
                 from_flat.append(flat_ratio >= 0.25)
-                if _is_dark_ink(col):
+                if _is_dark_ink_lab(col, is_ai=is_ai):
                     has_dark_ink = True
                 added = True
         if not added:
             break
+    return C_arr
 
-    # Assign pure_seeds to nearest cluster in CIE94 Lab, drop tiny phantom entries, compute crisp BGR colors
-    d_all = delta_e94(lab[ys, xs][:, None, :], C_arr[None, :, :])
-    seed_lbl = np.full(pure_seeds.shape, -1, np.int32)
-    seed_lbl[ys, xs] = d_all.argmin(1)
 
-    K = len(C_arr)
-    keep = [l for l in range(K) if int((seed_lbl == l).sum()) >= 12]
-    if not keep:
-        keep = [0]
-    remap = np.full(K, -1, np.int32)
-    for new_i, old_i in enumerate(keep):
-        remap[old_i] = new_i
-    seed_lbl = np.where(seed_lbl >= 0, remap[np.clip(seed_lbl, 0, None)], -1)
-    K = len(keep)
+def _prune_thin_aa_ribbons(lab, pure_seeds, ys, xs, seed_lbl, C_arr_kept, mask, is_ai):
+    """Stage C: Phase 5B thin-ribbon collinear AA-blend pruner before unmix_edges."""
+    K = len(C_arr_kept)
+    if K < 3:
+        return seed_lbl, K
+    c_bgr_k = np.clip(
+        cv2.cvtColor(C_arr_kept.reshape(1, -1, 3).astype(np.float32), cv2.COLOR_Lab2BGR)[0] * 255.0,
+        0.0, 255.0,
+    )
+    counts_k = np.array([int((seed_lbl == k).sum()) for k in range(K)], dtype=np.int64)
+    total_seeds = max(1, int(counts_k.sum()))
+    p90_r = np.zeros(K, dtype=np.float32)
+    ys_k, xs_k = np.where(seed_lbl >= 0)
+    lbl_k = seed_lbl[ys_k, xs_k]
+    H_l, W_l = seed_lbl.shape
+    for k in range(K):
+        mk = lbl_k == k
+        if not mk.any():
+            continue
+        yk0, yk1 = int(ys_k[mk].min()), int(ys_k[mk].max()) + 1
+        xk0, xk1 = int(xs_k[mk].min()), int(xs_k[mk].max()) + 1
+        sub = np.pad((seed_lbl[yk0:yk1, xk0:xk1] == k), 1, mode="constant", constant_values=False)
+        d_sub = _edt(sub)
+        vals = d_sub[sub]
+        if vals.size:
+            p90_r[k] = float(np.percentile(vals, 90))
 
-    # Thin-Ribbon Collinear AA-Blend Pruner (Phase 5B):
-    # Stage-A k-means (`k_init=28`) can still spawn 2-4 olive/brown AA-blend clusters along 1px blurred
-    # dark seams (e.g. Mummy bandages, Skeleton ribs). Any thin non-anchor cluster whose BGR lies
-    # collinearly between two larger spatially adjacent clusters (or an adjacent fill and dark ink)
-    # is pruned before `unmix_edges`, snapping those pixels cleanly onto the true ink / fill.
-    if K >= 3:
-        C_arr_kept = C_arr[keep].copy()
-        c_bgr_k = np.clip(
-            cv2.cvtColor(C_arr_kept.reshape(1, -1, 3).astype(np.float32), cv2.COLOR_Lab2BGR)[0] * 255.0,
-            0.0,
-            255.0,
-        )
-        counts_k = np.array([int((seed_lbl == k).sum()) for k in range(K)], dtype=np.int64)
-        total_seeds = max(1, int(counts_k.sum()))
-        p90_r = np.zeros(K, dtype=np.float32)
-        ys_k, xs_k = np.where(seed_lbl >= 0)
-        lbl_k = seed_lbl[ys_k, xs_k]
-        H_l, W_l = seed_lbl.shape
-        for k in range(K):
-            mk = lbl_k == k
-            if not mk.any():
-                continue
-            yk0, yk1 = int(ys_k[mk].min()), int(ys_k[mk].max()) + 1
-            xk0, xk1 = int(xs_k[mk].min()), int(xs_k[mk].max()) + 1
-            sub = np.pad((seed_lbl[yk0:yk1, xk0:xk1] == k), 1, mode="constant", constant_values=False)
-            d_sub = _edt(sub)
-            vals = d_sub[sub]
-            if vals.size:
-                p90_r[k] = float(np.percentile(vals, 90))
+    is_dark_k = [bool(_is_dark_ink_lab(C_arr_kept[k], is_ai=is_ai)) for k in range(K)]
+    is_anchor = [is_dark_k[k] or (p90_r[k] >= 4.2) or (counts_k[k] >= 0.15 * total_seeds) for k in range(K)]
+    active = set(range(K))
+    k_dil = _el(3)
 
-        is_dark_k = [bool(_is_dark_ink(C_arr_kept[k])) for k in range(K)]
-        is_anchor = [is_dark_k[k] or (p90_r[k] >= 4.2) or (counts_k[k] >= 0.15 * total_seeds) for k in range(K)]
-        active = set(range(K))
-        k_dil = _el(3)
+    for k in sorted(range(K), key=lambda idx: counts_k[idx]):
+        if len(active) <= 2 or is_anchor[k] or p90_r[k] >= 4.2 or counts_k[k] >= 0.15 * total_seeds:
+            continue
+        mk = lbl_k == k
+        if not mk.any():
+            continue
+        yk0 = max(0, int(ys_k[mk].min()) - 4)
+        yk1 = min(H_l, int(ys_k[mk].max()) + 5)
+        xk0 = max(0, int(xs_k[mk].min()) - 4)
+        xk1 = min(W_l, int(xs_k[mk].max()) + 5)
+        sub_lbl = seed_lbl[yk0:yk1, xk0:xk1]
+        sub_m = (sub_lbl == k)
+        ring_all = (cv2.dilate(sub_m.astype(np.uint8), k_dil) > 0) & (~sub_m)
+        bg_ring_frac = 0.0
+        if mask is not None and ring_all.any():
+            bg_ring_frac = float((~mask[yk0:yk1, xk0:xk1][ring_all]).sum()) / float(ring_all.sum())
+        ring = ring_all & (sub_lbl >= 0)
+        adj_ids: set[int] = set()
+        if ring.any():
+            u_a, c_a = np.unique(sub_lbl[ring], return_counts=True)
+            adj_ids = {int(u) for u, cnt in zip(u_a, c_a) if int(u) in active and cnt >= 4}
 
-        for k in sorted(range(K), key=lambda idx: counts_k[idx]):
-            if len(active) <= 2 or is_anchor[k] or p90_r[k] >= 4.2 or counts_k[k] >= 0.15 * total_seeds:
-                continue
-            mk = lbl_k == k
-            if not mk.any():
-                continue
-            yk0 = max(0, int(ys_k[mk].min()) - 4)
-            yk1 = min(H_l, int(ys_k[mk].max()) + 5)
-            xk0 = max(0, int(xs_k[mk].min()) - 4)
-            xk1 = min(W_l, int(xs_k[mk].max()) + 5)
-            sub_lbl = seed_lbl[yk0:yk1, xk0:xk1]
-            sub_m = (sub_lbl == k)
-            ring_all = (cv2.dilate(sub_m.astype(np.uint8), k_dil) > 0) & (~sub_m)
-            bg_ring_frac = 0.0
-            if mask is not None and ring_all.any():
-                bg_ring_frac = float((~mask[yk0:yk1, xk0:xk1][ring_all]).sum()) / float(ring_all.sum())
-            ring = ring_all & (sub_lbl >= 0)
-            adj_ids: set[int] = set()
-            if ring.any():
-                u_a, c_a = np.unique(sub_lbl[ring], return_counts=True)
-                adj_ids = {int(u) for u, cnt in zip(u_a, c_a) if int(u) in active and cnt >= 4}
-
-            cands = sorted(a for a in active if a != k and counts_k[a] > counts_k[k])
-            has_non_dark_adj = any(not is_dark_k[a] for a in adj_ids)
-            pruned = False
-            for ii in range(len(cands)):
-                ia = cands[ii]
-                for jj in range(ii + 1, len(cands)):
-                    ib = cands[jj]
-                    both_adj = (ia in adj_ids) and (ib in adj_ids)
-                    ink_adj = (
-                        has_non_dark_adj
-                        and (bg_ring_frac < 0.20)
-                        and (
-                            ((ia in adj_ids) and (not is_dark_k[ia]) and is_dark_k[ib])
-                            or ((ib in adj_ids) and (not is_dark_k[ib]) and is_dark_k[ia])
-                        )
+        cands = sorted(a for a in active if a != k and counts_k[a] > counts_k[k])
+        has_non_dark_adj = any(not is_dark_k[a] for a in adj_ids)
+        pruned = False
+        for ii in range(len(cands)):
+            ia = cands[ii]
+            for jj in range(ii + 1, len(cands)):
+                ib = cands[jj]
+                both_adj = (ia in adj_ids) and (ib in adj_ids)
+                ink_adj = (
+                    has_non_dark_adj
+                    and (bg_ring_frac < 0.20)
+                    and (
+                        ((ia in adj_ids) and (not is_dark_k[ia]) and is_dark_k[ib])
+                        or ((ib in adj_ids) and (not is_dark_k[ib]) and is_dark_k[ia])
                     )
-                    if not (both_adj or ink_adj):
-                        continue
-                    ab = c_bgr_k[ib] - c_bgr_k[ia]
-                    ab2 = float((ab * ab).sum())
-                    if ab2 < 50.0 * 50.0:
-                        continue
-                    al = float(np.clip(((c_bgr_k[k] - c_bgr_k[ia]) @ ab) / ab2, 0.0, 1.0))
-                    if 0.08 < al < 0.92:
-                        perp = float(np.linalg.norm(c_bgr_k[k] - (c_bgr_k[ia] + al * ab)))
-                        is_dark_valley = (
-                            ink_adj
-                            and bg_ring_frac < 0.20
-                            and p90_r[k] < 3.8
-                            and max(float(C_arr_kept[ia][0]), float(C_arr_kept[ib][0])) > 62.0
-                        )
-                        perp_thr = 36.0 if is_dark_valley else 25.0
-                        lin_d = _lin_aa_perp_dist(c_bgr_k[k], c_bgr_k[ia], c_bgr_k[ib]) if (perp >= perp_thr and is_dark_valley and p90_r[k] < 3.0) else None
-                        if perp < perp_thr or (lin_d is not None and lin_d < 28.0):
-                            active.discard(k)
-                            pruned = True
-                            break
-                if pruned:
-                    break
+                )
+                if not (both_adj or ink_adj):
+                    continue
+                ab = c_bgr_k[ib] - c_bgr_k[ia]
+                ab2 = float((ab * ab).sum())
+                if ab2 < 50.0 * 50.0:
+                    continue
+                al = float(np.clip(((c_bgr_k[k] - c_bgr_k[ia]) @ ab) / ab2, 0.0, 1.0))
+                if 0.08 < al < 0.92:
+                    perp = float(np.linalg.norm(c_bgr_k[k] - (c_bgr_k[ia] + al * ab)))
+                    is_dark_valley = (
+                        ink_adj
+                        and bg_ring_frac < 0.20
+                        and p90_r[k] < 3.8
+                        and max(float(C_arr_kept[ia][0]), float(C_arr_kept[ib][0])) > 62.0
+                    )
+                    perp_thr = 36.0 if is_dark_valley else 25.0
+                    lin_d = _lin_aa_perp_dist(c_bgr_k[k], c_bgr_k[ia], c_bgr_k[ib]) if (perp >= perp_thr and is_dark_valley and p90_r[k] < 3.0) else None
+                    if perp < perp_thr or (lin_d is not None and lin_d < 28.0):
+                        active.discard(k)
+                        pruned = True
+                        break
+            if pruned:
+                break
 
-        if len(active) < K:
-            kept_idx = sorted(active)
-            C_pruned = C_arr_kept[kept_idx]
-            d_re = delta_e94(lab[ys, xs][:, None, :], C_pruned[None, :, :])
-            seed_lbl = np.full(pure_seeds.shape, -1, np.int32)
-            seed_lbl[ys, xs] = d_re.argmin(1)
-            K = len(C_pruned)
+    if len(active) < K:
+        kept_idx = sorted(active)
+        C_pruned = C_arr_kept[kept_idx]
+        d_re = delta_e94(lab[ys, xs][:, None, :], C_pruned[None, :, :])
+        seed_lbl = np.full(pure_seeds.shape, -1, np.int32)
+        seed_lbl[ys, xs] = d_re.argmin(1)
+        K = len(C_pruned)
+    return seed_lbl, K
 
-    pal_bgr = np.zeros((K, 3), np.float32)
-    pal_lab = np.zeros((K, 3), np.float32)
-    cnt_l = np.zeros(K, dtype=np.int32)
-    is_solid_dark = [False] * K
 
-    def _sample_cluster_bgr(m_l, is_solid_dark_l):
-        m_flat = m_l & flat_core
-        fc_cnt = int(m_flat.sum())
-        m_use = m_flat if fc_cnt >= 16 else m_l
-        if int(m_use.sum()) >= 60:
-            er = cv2.erode(m_use.astype(np.uint8), _el(2)) > 0
-            if int(er.sum()) >= 20:
-                m_use = er
-        pix_bgr = den[m_use].astype(np.float32)
-        pix_lab = lab[m_use]
-        med_lab = np.median(pix_lab, axis=0)
-        ch = float(np.hypot(med_lab[1], med_lab[2]))
-        med_den_bgr = np.median(pix_bgr, axis=0)
-        is_dk = _is_dark_ink(med_lab) and (not is_solid_dark_l)
+def _detect_solid_dark_fill(lab, flat_core, m_l, is_ai):
+    """Detect thick chromatic dark fills so Phase 11A keeps them distinct from dark outlines."""
+    m_flat = m_l & flat_core
+    fc_cnt = int(m_flat.sum())
+    m_use_chk = m_flat if fc_cnt >= 16 else m_l
+    med_lab_chk = np.median(lab[m_use_chk], axis=0)
+    ch_chk = float(np.hypot(med_lab_chk[1], med_lab_chk[2]))
+    if is_ai and fc_cnt >= 1200 and 7.5 <= float(med_lab_chk[0]) < 20.0 and ch_chk >= 7.5:
+        ys_m, xs_m = np.where(m_l)
+        if ys_m.size:
+            y0_m, y1_m = int(ys_m.min()), int(ys_m.max()) + 1
+            x0_m, x1_m = int(xs_m.min()), int(xs_m.max()) + 1
+            sub_m_l = np.pad(m_l[y0_m:y1_m, x0_m:x1_m], 1, mode="constant", constant_values=False)
+            d_m_l = _edt(sub_m_l)
+            p90_l = float(np.percentile(d_m_l[sub_m_l], 90))
+            return p90_l >= 5.5
+    return False
 
-        if is_dk:
-            if is_ai:
-                p35_den_bgr = np.percentile(pix_bgr, 35, axis=0)
-                if float(p35_den_bgr.max()) < 18.0:
-                    if float(med_den_bgr.max()) >= 18.0:
-                        bgr_out = 0.65 * med_den_bgr + 0.35 * p35_den_bgr
-                    elif raw_4x is not None:
-                        m_raw = cv2.erode(m_use.astype(np.uint8), _el(2)) > 0
-                        pix_raw = raw_4x[m_raw if int(m_raw.sum()) >= 16 else m_use].astype(np.float32)
-                        med_raw_bgr = np.median(pix_raw, axis=0)
-                        if float(med_raw_bgr.mean()) < 60.0 and float(med_raw_bgr.max()) > float(med_den_bgr.max()) + 4.0:
-                            bgr_out = med_raw_bgr
-                        else:
-                            bgr_out = p35_den_bgr
+
+def _sample_cluster_bgr(den, lab, flat_core, m_l, is_solid_dark_l, is_ai, raw_4x):
+    """Sample crisp representative BGR & Lab colour for cluster mask `m_l`."""
+    m_flat = m_l & flat_core
+    fc_cnt = int(m_flat.sum())
+    m_use = m_flat if fc_cnt >= 16 else m_l
+    if int(m_use.sum()) >= 60:
+        er = cv2.erode(m_use.astype(np.uint8), _el(2)) > 0
+        if int(er.sum()) >= 20:
+            m_use = er
+    pix_bgr = den[m_use].astype(np.float32)
+    pix_lab = lab[m_use]
+    med_lab = np.median(pix_lab, axis=0)
+    ch = float(np.hypot(med_lab[1], med_lab[2]))
+    med_den_bgr = np.median(pix_bgr, axis=0)
+    is_dk = _is_dark_ink_lab(med_lab, is_ai=is_ai) and (not is_solid_dark_l)
+
+    if is_dk:
+        if is_ai:
+            p35_den_bgr = np.percentile(pix_bgr, 35, axis=0)
+            if float(p35_den_bgr.max()) < 18.0:
+                if float(med_den_bgr.max()) >= 18.0:
+                    bgr_out = 0.65 * med_den_bgr + 0.35 * p35_den_bgr
+                elif raw_4x is not None:
+                    m_raw = cv2.erode(m_use.astype(np.uint8), _el(2)) > 0
+                    pix_raw = raw_4x[m_raw if int(m_raw.sum()) >= 16 else m_use].astype(np.float32)
+                    med_raw_bgr = np.median(pix_raw, axis=0)
+                    if float(med_raw_bgr.mean()) < 60.0 and float(med_raw_bgr.max()) > float(med_den_bgr.max()) + 4.0:
+                        bgr_out = med_raw_bgr
                     else:
                         bgr_out = p35_den_bgr
                 else:
                     bgr_out = p35_den_bgr
             else:
-                bgr_out = np.percentile(den[m_l].astype(np.float32), 10, axis=0)
-        elif med_lab[0] > 94.0 and ch < 5.0 and float(np.percentile(np.abs(pix_bgr - 255.0).max(axis=1), 25)) < 12.0:
-            bgr_out = np.array([255.0, 255.0, 255.0], np.float32)
+                bgr_out = p35_den_bgr
         else:
-            bgr_out = med_den_bgr
-        lab_out = bgr_to_lab_f32(bgr_out.reshape(1, 1, 3).clip(0, 255).astype(np.uint8))[0, 0]
-        return bgr_out, lab_out
+            bgr_out = np.percentile(den[m_l].astype(np.float32), 10, axis=0)
+    elif med_lab[0] > 94.0 and ch < 5.0 and float(np.percentile(np.abs(pix_bgr - 255.0).max(axis=1), 25)) < 12.0:
+        bgr_out = np.array([255.0, 255.0, 255.0], np.float32)
+    else:
+        bgr_out = med_den_bgr
+    lab_out = bgr_to_lab_f32(bgr_out.reshape(1, 1, 3).clip(0, 255).astype(np.uint8))[0, 0]
+    return bgr_out, lab_out
 
-    for l in range(K):
-        m_l = seed_lbl == l
-        cnt_l[l] = int(m_l.sum())
-        m_flat = m_l & flat_core
-        fc_cnt = int(m_flat.sum())
-        m_use_chk = m_flat if fc_cnt >= 16 else m_l
-        med_lab_chk = np.median(lab[m_use_chk], axis=0)
-        ch_chk = float(np.hypot(med_lab_chk[1], med_lab_chk[2]))
-        is_solid_dark_l = False
-        if is_ai and fc_cnt >= 1200 and 7.5 <= float(med_lab_chk[0]) < 20.0 and ch_chk >= 7.5:
-            ys_m, xs_m = np.where(m_l)
-            if ys_m.size:
-                y0_m, y1_m = int(ys_m.min()), int(ys_m.max()) + 1
-                x0_m, x1_m = int(xs_m.min()), int(xs_m.max()) + 1
-                sub_m_l = np.pad(m_l[y0_m:y1_m, x0_m:x1_m], 1, mode="constant", constant_values=False)
-                d_m_l = _edt(sub_m_l)
-                p90_l = float(np.percentile(d_m_l[sub_m_l], 90))
-                is_solid_dark_l = p90_l >= 5.5
-        is_solid_dark[l] = is_solid_dark_l
-        pal_bgr[l], pal_lab[l] = _sample_cluster_bgr(m_l, is_solid_dark_l)
 
-    # Final dedup pass in CIE94
+def _dedup_palette_clusters(den, lab, flat_core, seed_lbl, pal_bgr, pal_lab, cnt_l, is_solid_dark, merge_de, dark_de, is_ai, raw_4x):
+    """Stage E: final CIE94 dedup pass and dark-ink re-sampling after absorbing near-duplicate ink clusters."""
+    K = len(pal_bgr)
     used = []
     absorbed_any = []
     final_remap = np.arange(K, dtype=np.int32)
     for l in range(K):
-        is_dl = _is_dark_ink(pal_lab[l]) and (not is_solid_dark[l])
+        is_dl = _is_dark_ink_lab(pal_lab[l], is_ai=is_ai) and (not is_solid_dark[l])
         matched = -1
         for ui, u in enumerate(used):
-            is_du = _is_dark_ink(pal_lab[u]) and (not is_solid_dark[u])
+            is_du = _is_dark_ink_lab(pal_lab[u], is_ai=is_ai) and (not is_solid_dark[u])
             de = float(delta_e94(pal_lab[l], pal_lab[u]))
             if is_dl and is_du:
                 dedup_thr = dark_de * 0.85
@@ -754,58 +713,112 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
         seed_lbl = np.where(seed_lbl >= 0, final_remap[np.clip(seed_lbl, 0, None)], -1)
         pal_bgr = pal_bgr[used]
         for ui, u in enumerate(used):
-            if absorbed_any[ui] and _is_dark_ink(pal_lab[u]) and (not is_solid_dark[u]):
-                pal_bgr[ui], _ = _sample_cluster_bgr(seed_lbl == ui, False)
+            if absorbed_any[ui] and _is_dark_ink_lab(pal_lab[u], is_ai=is_ai) and (not is_solid_dark[u]):
+                pal_bgr[ui], _ = _sample_cluster_bgr(den, lab, flat_core, seed_lbl == ui, False, is_ai, raw_4x)
+    return seed_lbl, pal_bgr
 
-    if len(pal_bgr) >= 2:
-        diff_den = np.abs(den.astype(np.int32) - 255).max(axis=2)
-        for w in range(len(pal_bgr)):
-            if float(pal_bgr[w].min()) >= 252.0:
-                m_w = (seed_lbl == w) & (diff_den >= 15)
-                if m_w.any():
-                    px_w = den[m_w].astype(np.float32)
-                    d2 = ((px_w[:, None, :] - pal_bgr[None, :, :]) ** 2).sum(axis=2)
-                    d2_w = d2[:, w].copy()
-                    d2[:, w] = 1e12
-                    best_other = d2.argmin(axis=1)
-                    d2_o = d2[np.arange(len(px_w)), best_other]
-                    re_mask = d2_o <= 1.5625 * d2_w
-                    if re_mask.any():
-                        ys_w, xs_w = np.where(m_w)
-                        seed_lbl[ys_w[re_mask], xs_w[re_mask]] = best_other[re_mask]
 
-    if sheet_palette is not None and sheet_palette[0] is not None and len(sheet_palette[0]) > 0 and len(pal_bgr) >= 1:
-        sh_bgr, sh_lab = sheet_palette
-        loc_lab = bgr_to_lab_f32(pal_bgr.reshape(-1, 1, 3).clip(0, 255).astype(np.uint8)).reshape(-1, 3)
-        loc_cnt = [int((seed_lbl == l).sum()) for l in range(len(pal_bgr))]
-        D = delta_e94(loc_lab[:, None, :], sh_lab[None, :, :])
-        claimed_sh = set()
-        for l in sorted(range(len(pal_bgr)), key=lambda idx: loc_cnt[idx]):
-            if loc_cnt[l] >= 4800 or float(pal_bgr[l].min()) >= 250.0 or float(loc_lab[l, 0]) < 18.0:
-                continue
-            j = int(np.argmin(D[l]))
-            d94 = float(D[l, j])
-            if j in claimed_sh or any(float(D[l2, j]) <= d94 + 1e-6 for l2 in range(len(pal_bgr)) if l2 != l):
-                continue
-            if any(float(delta_e94(sh_lab[j], loc_lab[l2])) < 4.5 for l2 in range(len(pal_bgr)) if l2 != l):
-                continue
-            ch_l = float(np.hypot(loc_lab[l, 1], loc_lab[l, 2]))
-            ch_j = float(np.hypot(sh_lab[j, 1], sh_lab[j, 2]))
-            if ((ch_l < 9.0) != (ch_j < 9.0)) and (max(ch_l, ch_j) > 13.0):
-                continue
-            if min(ch_l, ch_j) >= 12.0:
-                hl = float(np.degrees(np.arctan2(loc_lab[l, 2], loc_lab[l, 1])))
-                hj = float(np.degrees(np.arctan2(sh_lab[j, 2], sh_lab[j, 1])))
-                if abs((hl - hj + 180.0) % 360.0 - 180.0) > 12.0:
-                    continue
-            if abs(float(loc_lab[l, 0] - sh_lab[j, 0])) > 7.0:
-                continue
-            d_rgb = float(np.linalg.norm(pal_bgr[l] - sh_bgr[j]))
-            d94_lim = 6.8 if loc_cnt[l] < 2000 else 4.5
-            drgb_lim = 38.0 if loc_cnt[l] < 2000 else 24.0
-            if d94 < d94_lim and d_rgb < drgb_lim:
-                pal_bgr[l] = sh_bgr[j]
-                loc_lab[l] = sh_lab[j]
-                claimed_sh.add(j)
+def _reclaim_nonwhite_seeds(den, seed_lbl, pal_bgr):
+    """Stage F: pull distinctly non-white interior seeds off near-white palette clusters."""
+    if len(pal_bgr) < 2:
+        return seed_lbl
+    diff_den = np.abs(den.astype(np.int32) - 255).max(axis=2)
+    for w in range(len(pal_bgr)):
+        if float(pal_bgr[w].min()) >= 252.0:
+            m_w = (seed_lbl == w) & (diff_den >= 15)
+            if m_w.any():
+                px_w = den[m_w].astype(np.float32)
+                d2 = ((px_w[:, None, :] - pal_bgr[None, :, :]) ** 2).sum(axis=2)
+                d2[:, w] = 1e12
+                d2_w = ((px_w - pal_bgr[w]) ** 2).sum(axis=1)
+                best_other = d2.argmin(axis=1)
+                d2_o = d2[np.arange(len(px_w)), best_other]
+                re_mask = d2_o <= 1.5625 * d2_w
+                if re_mask.any():
+                    ys_w, xs_w = np.where(m_w)
+                    seed_lbl[ys_w[re_mask], xs_w[re_mask]] = best_other[re_mask]
+    return seed_lbl
 
+
+def _snap_to_sheet_palette(seed_lbl, pal_bgr, sheet_palette):
+    """Stage G: Phase 11C canonical sheet-palette snapping for eligible local clusters."""
+    if sheet_palette is None or sheet_palette[0] is None or len(sheet_palette[0]) == 0 or len(pal_bgr) < 1:
+        return pal_bgr
+    sh_bgr, sh_lab = sheet_palette
+    loc_lab = bgr_to_lab_f32(pal_bgr.reshape(-1, 1, 3).clip(0, 255).astype(np.uint8)).reshape(-1, 3)
+    loc_cnt = [int((seed_lbl == l).sum()) for l in range(len(pal_bgr))]
+    D = delta_e94(loc_lab[:, None, :], sh_lab[None, :, :])
+    claimed_sh = set()
+    for l in sorted(range(len(pal_bgr)), key=lambda idx: loc_cnt[idx]):
+        if loc_cnt[l] >= 4800 or float(pal_bgr[l].min()) >= 250.0 or float(loc_lab[l, 0]) < 18.0:
+            continue
+        j = int(np.argmin(D[l]))
+        d94 = float(D[l, j])
+        if j in claimed_sh or any(float(D[l2, j]) <= d94 + 1e-6 for l2 in range(len(pal_bgr)) if l2 != l):
+            continue
+        if any(float(delta_e94(sh_lab[j], loc_lab[l2])) < 4.5 for l2 in range(len(pal_bgr)) if l2 != l):
+            continue
+        ch_l = float(np.hypot(loc_lab[l, 1], loc_lab[l, 2]))
+        ch_j = float(np.hypot(sh_lab[j, 1], sh_lab[j, 2]))
+        if ((ch_l < 9.0) != (ch_j < 9.0)) and (max(ch_l, ch_j) > 13.0):
+            continue
+        if min(ch_l, ch_j) >= 12.0:
+            hl = float(np.degrees(np.arctan2(loc_lab[l, 2], loc_lab[l, 1])))
+            hj = float(np.degrees(np.arctan2(sh_lab[j, 2], sh_lab[j, 1])))
+            if abs((hl - hj + 180.0) % 360.0 - 180.0) > 12.0:
+                continue
+        if abs(float(loc_lab[l, 0] - sh_lab[j, 0])) > 7.0:
+            continue
+        d_rgb = float(np.linalg.norm(pal_bgr[l] - sh_bgr[j]))
+        d94_lim = 6.8 if loc_cnt[l] < 2000 else 4.5
+        drgb_lim = 38.0 if loc_cnt[l] < 2000 else 24.0
+        if d94 < d94_lim and d_rgb < drgb_lim:
+            pal_bgr[l] = sh_bgr[j]
+            loc_lab[l] = sh_lab[j]
+            claimed_sh.add(j)
+    return pal_bgr
+
+
+def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.0, comp_de=10.5, comp_min=20, is_ai=False, mask=None, raw_4x=None, sheet_palette=None):
+    """Discover the icon's true adaptive palette strictly from pure interior & ridge pixels (no forced k=16)."""
+    pure_seeds = flat_core | ridge
+    if pure_seeds.sum() < 100:
+        pure_seeds = np.ones(flat_core.shape, bool)
+
+    src_mask = flat_core if flat_core.sum() >= 200 else pure_seeds
+    C, _ = _cluster_flat_core(lab, src_mask, merge_de, dark_de, is_ai)
+    ys, xs = np.where(pure_seeds)
+    C_arr = _complete_residual_clusters(
+        den, lab, flat_core, pure_seeds, np.array(C, np.float32), ys, xs, mask, merge_de, comp_de, comp_min, is_ai
+    )
+
+    d_all = delta_e94(lab[ys, xs][:, None, :], C_arr[None, :, :])
+    seed_lbl = np.full(pure_seeds.shape, -1, np.int32)
+    seed_lbl[ys, xs] = d_all.argmin(1)
+
+    K = len(C_arr)
+    keep = [l for l in range(K) if int((seed_lbl == l).sum()) >= 12]
+    if not keep:
+        keep = [0]
+    remap = np.full(K, -1, np.int32)
+    for new_i, old_i in enumerate(keep):
+        remap[old_i] = new_i
+    seed_lbl = np.where(seed_lbl >= 0, remap[np.clip(seed_lbl, 0, None)], -1)
+    seed_lbl, K = _prune_thin_aa_ribbons(lab, pure_seeds, ys, xs, seed_lbl, C_arr[keep].copy(), mask, is_ai)
+
+    pal_bgr = np.zeros((K, 3), np.float32)
+    pal_lab = np.zeros((K, 3), np.float32)
+    cnt_l = np.zeros(K, dtype=np.int32)
+    is_solid_dark = [False] * K
+    for l in range(K):
+        m_l = seed_lbl == l
+        cnt_l[l] = int(m_l.sum())
+        is_solid_dark[l] = _detect_solid_dark_fill(lab, flat_core, m_l, is_ai)
+        pal_bgr[l], pal_lab[l] = _sample_cluster_bgr(den, lab, flat_core, m_l, is_solid_dark[l], is_ai, raw_4x)
+
+    seed_lbl, pal_bgr = _dedup_palette_clusters(
+        den, lab, flat_core, seed_lbl, pal_bgr, pal_lab, cnt_l, is_solid_dark, merge_de, dark_de, is_ai, raw_4x
+    )
+    seed_lbl = _reclaim_nonwhite_seeds(den, seed_lbl, pal_bgr)
+    pal_bgr = _snap_to_sheet_palette(seed_lbl, pal_bgr, sheet_palette)
     return seed_lbl, np.clip(np.round(pal_bgr), 0, 255).astype(np.uint8)

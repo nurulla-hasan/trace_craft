@@ -2024,6 +2024,54 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         self.assertEqual(cmap["#602c1a"], "#592d23", f"Medium-dark non-ink drift #602c1a failed to merge: {cmap}")
         self.assertEqual(cmap["#fdd44a"], "#fdd44a", f"Seam-protected yellow #fdd44a collapsed: {cmap}")
 
+    def test_soc_module_boundaries_and_reexports(self) -> None:
+        import ast
+        import pathlib
+        from . import build_planar as BP
+        from . import canvas_partition as CP
+        from . import color_consolidate as CC
+
+        self.assertIs(BP.split_grid_masked, CP.split_grid_masked)
+        self.assertIs(BP.partition_canvas_components, CP.partition_canvas_components)
+        self.assertIs(BP.consolidate_colors_lab, CC.consolidate_colors_lab)
+        self.assertIs(BP._resolve_seam_tokens, CC._resolve_seam_tokens)
+
+        eng_dir = pathlib.Path(__file__).resolve().parent
+        for mod_name in ("canvas_partition.py", "color_consolidate.py"):
+            tree = ast.parse((eng_dir / mod_name).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level >= 1:
+                    imported = {a.name for a in node.names}
+                    self.assertNotIn("build_planar", imported)
+                    self.assertNotIn("segment", imported)
+                    if node.module:
+                        self.assertNotIn(node.module, ("build_planar", "segment"))
+
+    def test_soc_stage_helpers_present(self) -> None:
+        from . import palette as PAL
+        from . import segment as SEG
+
+        for helper in (
+            "_cluster_flat_core",
+            "_complete_residual_clusters",
+            "_prune_thin_aa_ribbons",
+            "_detect_solid_dark_fill",
+            "_sample_cluster_bgr",
+            "_dedup_palette_clusters",
+            "_reclaim_nonwhite_seeds",
+            "_snap_to_sheet_palette",
+        ):
+            self.assertTrue(callable(getattr(PAL, helper)))
+
+        for helper in (
+            "_upscale_and_denoise",
+            "_rescue_ai_erased_features",
+            "_build_background_mask",
+            "_suppress_ai_hallucinations",
+            "_refine_soft_alpha_mask",
+        ):
+            self.assertTrue(callable(getattr(SEG, helper)))
+
 
 if __name__ == "__main__":
     unittest.main()

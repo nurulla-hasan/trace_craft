@@ -1,0 +1,300 @@
+"""Sheet-level palette consolidation and SVG seam-token resolution."""
+import re
+import cv2
+import numpy as np
+from . import palette as PAL
+
+
+def bounded_palette(svg, regions, bound=20.0, dark_bound=6.0, k0=24, kmax=400, iters=12):
+    """Shared sheet palette with a GUARANTEED error bound: weighted k-means, then keep adding an entry for the worst-served colour
+    until every region colour lies within `bound` (RGB distance; `dark_bound` for near-black) of its palette entry. Every region is
+    then snapped to its nearest entry -> identical greens/creams/blacks across icons (the 'merged colours' look), but a rare colour
+    (grey shirt) always keeps an entry of its own."""
+    agg = {}
+    for h, a in regions: agg[h] = agg.get(h, 0) + a
+    hexes = list(agg); w = np.array([agg[h] for h in hexes], float)
+    X = np.array([[int(h[i:i + 2], 16) for i in (1, 3, 5)] for h in hexes], float)
+    Y = X @ np.array([0.299, 0.587, 0.114])
+    tol = np.where(Y < 60, dark_bound, bound)
+    rng = np.random.RandomState(0)
+    C = [X[rng.choice(len(X), p=w / w.sum())]]
+    for _ in range(min(k0, len(X)) - 1):
+        d = np.min(((X[:, None, :] - np.array(C)[None]) ** 2).sum(2), axis=1) * w
+        C.append(X[rng.choice(len(X), p=d / d.sum())])
+    C = np.array(C)
+    def lloyd(C, n):
+        for _ in range(n):
+            asg = ((X[:, None, :] - C[None]) ** 2).sum(2).argmin(1)
+            for k in range(len(C)):
+                m = asg == k
+                if m.any(): C[k] = (X[m] * w[m, None]).sum(0) / w[m].sum()
+        return C
+    C = lloyd(C, iters)
+    while len(C) < kmax:
+        dist = np.sqrt(((X[:, None, :] - C[None]) ** 2).sum(2)); d = dist.min(1)
+        bad = np.where(d > tol)[0]
+        if not len(bad): break
+        j = bad[np.argmax((d[bad] - tol[bad]) * np.sqrt(w[bad]))]          # worst-served colour (weighted by importance)
+        C = np.vstack([C, X[j]]); C = lloyd(C, 2)
+    asg = ((X[:, None, :] - C[None]) ** 2).sum(2).argmin(1)
+    cmap = {h: '#%02x%02x%02x' % tuple(int(round(v)) for v in C[asg[i]]) for i, h in enumerate(hexes)}
+    return re.sub(r'fill="(#[0-9a-fA-F]{6})"', lambda mm: f'fill="{cmap.get(mm.group(1).lower(), mm.group(1))}"', svg), len(C)
+
+
+def consolidate_colors_tol(svg, regions, tol=10.0, dark_tol=5.0, neutral_ch=16.0):
+    """Sheet-level palette by TOLERANCE with chroma guard. Colours are visited largest-area first; a colour joins an
+    existing cluster only if it is within `tol` of that cluster's REPRESENTATIVE (the largest member, kept as is -> no
+    centroid drift). Near-black colours use tighter `dark_tol` so outlines stay crisp, and low-chroma neutrals (greys)
+    never merge with chromatic colours (prevents grey shirts turning teal)."""
+    agg = {}
+    for h, a in regions: agg[h] = agg.get(h, 0) + a
+    hexes = sorted(agg, key=lambda h: -agg[h])
+    if not hexes:
+        return svg
+    rgb_u8 = np.array([[int(h[i:i + 2], 16) for i in (1, 3, 5)] for h in hexes], np.uint8)
+    lab = cv2.cvtColor(rgb_u8.reshape(-1, 1, 3), cv2.COLOR_RGB2LAB).reshape(-1, 3).astype(float)
+    rgbf = rgb_u8.astype(float)
+    Y = 0.299 * rgbf[:, 0] + 0.587 * rgbf[:, 1] + 0.114 * rgbf[:, 2]
+    ch = np.hypot(lab[:, 1] - 128.0, lab[:, 2] - 128.0)
+    reps = []                                   # (rgb, Y, chroma, hex)
+    cmap = {}
+    for i, h in enumerate(hexes):
+        c, y_i, ch_i = rgbf[i], Y[i], ch[i]
+        best = None
+        for rc, ry, rch, rh in reps:
+            if (ch_i < neutral_ch) != (rch < neutral_ch):
+                continue
+            t = dark_tol if min(y_i, ry) < 60 else tol
+            d = float(np.linalg.norm(rc - c))
+            if d < t and (best is None or d < best[0]):
+                best = (d, rh)
+        if best is None:
+            reps.append((c, y_i, ch_i, h)); cmap[h] = h
+        else:
+            cmap[h] = best[1]
+    return re.sub(r'fill="(#[0-9a-fA-F]{6})"', lambda mm: f'fill="{cmap.get(mm.group(1).lower(), mm.group(1))}"', svg)
+
+
+def consolidate_colors(svg, regions, K, iters=25):
+    """Sheet-level palette: area-weighted k-means over every region colour (Lab); each fill -> its cluster's area-weighted mean."""
+    agg = {}
+    for h, a in regions: agg[h] = agg.get(h, 0) + a
+    hexes = list(agg); w = np.array([agg[h] for h in hexes], float)
+    rgb = np.array([[int(h[i:i + 2], 16) for i in (1, 3, 5)] for h in hexes], np.float32)
+    if len(hexes) <= K or K <= 0:
+        return svg
+    lab = cv2.cvtColor(rgb.reshape(-1, 1, 3).astype(np.uint8), cv2.COLOR_RGB2LAB).reshape(-1, 3).astype(np.float32)
+    rng = np.random.RandomState(0)
+    w_sum = float(w.sum())
+    p0 = (w / w_sum) if w_sum > 0 else np.full(len(lab), 1.0 / len(lab))
+    C = [lab[rng.choice(len(lab), p=p0)]]
+    for _ in range(K - 1):                                    # k-means++ seeding (area weighted)
+        d = np.min(((lab[:, None, :] - np.array(C)[None]) ** 2).sum(2), axis=1) * w
+        d_sum = float(d.sum())
+        p_c = (d / d_sum) if (d_sum > 0.0 and np.isfinite(d_sum)) else np.full(len(lab), 1.0 / len(lab))
+        C.append(lab[rng.choice(len(lab), p=p_c)])
+    C = np.array(C)
+    for _ in range(iters):
+        asg = ((lab[:, None, :] - C[None]) ** 2).sum(2).argmin(1)
+        for k in range(K):
+            m = asg == k
+            if m.any() and w[m].sum() > 0:
+                C[k] = (lab[m] * w[m, None]).sum(0) / w[m].sum()
+    asg = ((lab[:, None, :] - C[None]) ** 2).sum(2).argmin(1)
+    cmap = {}
+    for k in range(K):
+        m = asg == k
+        if m.any() and w[m].sum() > 0:
+            c = (rgb[m] * w[m, None]).sum(0) / w[m].sum()
+            for h in np.array(hexes)[m]:
+                cmap[h] = '#%02x%02x%02x' % tuple(int(round(min(255.0, max(0.0, float(v))))) for v in c)
+    return re.sub(r'fill="(#[0-9a-fA-F]{6})"', lambda mm: f'fill="{cmap.get(mm.group(1).lower(), mm.group(1))}"', svg)
+
+
+def _resolve_seam_tokens(svg, cmap=None):
+    """Replace internal SEAM:#aabbcc:#ddeeff placeholders with the exact RGB mean of the final consolidated fills."""
+    cmap = cmap or {}
+    def _rgb(h):
+        h = cmap.get(h.lower(), h.lower())
+        return (int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16))
+    def repl(m):
+        c1, c2 = _rgb(m.group(1)), _rgb(m.group(2))
+        return 'stroke="#%02x%02x%02x"' % tuple(int(round((a + b) / 2.0)) for a, b in zip(c1, c2))
+    return re.sub(r'stroke="SEAM:(#[0-9a-fA-F]{6}):(#[0-9a-fA-F]{6})"', repl, svg)
+
+
+def _parse_seam_graph(svg):
+    """Extract sorted seam pair set and per-hex adjacency dict from SEAM:#c1:#c2 placeholders."""
+    seam_pairs = set()
+    seam_adj = {}
+    for c1, c2 in re.findall(r'stroke="SEAM:(#[0-9a-fA-F]{6}):(#[0-9a-fA-F]{6})"', svg):
+        h1, h2 = c1.lower(), c2.lower()
+        seam_pairs.add((h1, h2) if h1 <= h2 else (h2, h1))
+        seam_adj.setdefault(h1, set()).add(h2)
+        seam_adj.setdefault(h2, set()).add(h1)
+    return seam_pairs, seam_adj
+
+
+def _is_sheet_ink_lab(lv, cv):
+    """Return True if a Lab vector is a low-chroma near-black sheet outline ink."""
+    return (float(lv[0]) < 13.5 and cv < 21.0) or (float(lv[0]) < 18.5 and cv < 16.5)
+
+
+def _match_consolidated_rep(
+    h, li, ci_rgb, chi, hi, area_i, reps, seam_pairs, seam_adj, cmap,
+    de_tol, dark_de, max_rgb, dark_rgb, neutral_ch,
+):
+    """Find the best existing representative hex for colour `h`, or None if `h` should start a new rep."""
+    ink_i = _is_sheet_ink_lab(li, chi)
+    best = None
+    tail_best = None
+    for rl, r_rgb, rch, rhue, rh, area_r in reps:
+        ink_r = _is_sheet_ink_lab(rl, rch)
+        d_rgb = float(np.linalg.norm(ci_rgb - r_rgb))
+        d_de = float(np.linalg.norm(li - rl))
+        if de_tol >= 6.0 and ink_i and ink_r:
+            pair_key = (h, rh) if h <= rh else (rh, h)
+            shares_dark_seam = (pair_key in seam_pairs) or any(
+                cmap.get(nb, nb) == rh for nb in seam_adj.get(h, ())
+            )
+            if shares_dark_seam and max(chi, rch) >= 8.0 and (abs(float(li[0] - rl[0])) >= 4.0 or abs(chi - rch) >= 4.0):
+                continue
+            if float(li[0]) >= 8.0 and chi >= 8.0 and float(rl[0]) >= 8.0 and rch >= 8.0:
+                if (
+                    (not shares_dark_seam)
+                    and area_i < 2000
+                    and area_r >= area_i * 2.0
+                    and d_rgb < 18.0
+                ):
+                    d_de94 = float(PAL.delta_e94(li, rl))
+                    if d_de94 < 6.2 and (tail_best is None or d_de94 < tail_best[0]):
+                        tail_best = (d_de94, rh)
+                t_de, t_rgb = dark_de, dark_rgb
+            else:
+                t_de, t_rgb = 23.0, 80.0
+        elif ink_i or ink_r or min(float(li[0]), float(rl[0])) < 24.0:
+            if (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
+                continue
+            pair_key = (h, rh) if h <= rh else (rh, h)
+            shares_seam = pair_key in seam_pairs
+            if (
+                de_tol >= 6.0
+                and (not ink_i)
+                and (not ink_r)
+                and (not shares_seam)
+                and area_i < 11000
+                and area_r >= max(area_i * 1.25, 2000)
+            ):
+                dh = abs((hi - rhue + 180.0) % 360.0 - 180.0)
+                if abs(float(li[0] - rl[0])) <= 6.5 and d_rgb < 32.0 and (min(chi, rch) < 10.0 or dh <= 12.0):
+                    d_de94 = float(PAL.delta_e94(li, rl))
+                    if d_de94 < 6.4 and (tail_best is None or d_de94 < tail_best[0]):
+                        tail_best = (d_de94, rh)
+            t_de, t_rgb = dark_de, dark_rgb
+        else:
+            if (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
+                continue
+            pair_key = (h, rh) if h <= rh else (rh, h)
+            shares_seam = pair_key in seam_pairs
+            dh = abs((hi - rhue + 180.0) % 360.0 - 180.0)
+            ch_ratio = min(chi, rch) / max(chi, rch, 1e-6)
+            dL = abs(float(li[0] - rl[0]))
+            if de_tol >= 6.0 and (not shares_seam):
+                if chi >= 14.0 and rch >= 14.0 and dh <= 6.5 and ch_ratio >= 0.86 and dL <= 7.5:
+                    t_de, t_rgb = max(de_tol, 11.2), max(max_rgb, 26.8)
+                elif area_i < 1200 and chi >= 12.0 and rch >= 12.0 and dh <= 15.0 and ch_ratio >= 0.78 and dL <= 9.5:
+                    t_de, t_rgb = max(de_tol, 13.2), max(max_rgb, 28.0)
+                elif area_i < 400 and ((chi < 12.0 and rch < 12.0) or dh <= 22.0):
+                    t_de, t_rgb = max(de_tol, 16.5), max(max_rgb, 34.0)
+                else:
+                    t_de, t_rgb = de_tol, max_rgb
+            else:
+                t_de, t_rgb = de_tol, max_rgb
+            if (
+                de_tol >= 6.0
+                and (not shares_seam)
+                and dL <= 2.0
+                and (min(chi, rch) < 10.0 or dh <= 3.5)
+                and d_rgb < 50.0
+            ):
+                d_de94 = float(PAL.delta_e94(li, rl))
+                if d_de94 < 2.2:
+                    cand_score = min(d_de, d_de94)
+                    if best is None or cand_score < best[0]:
+                        best = (cand_score, rh)
+                    continue
+            if (
+                de_tol >= 6.0
+                and (not shares_seam)
+                and chi >= 16.0
+                and rch >= 16.0
+                and dh <= 12.0
+                and ch_ratio >= 0.88
+                and dL <= 6.0
+                and d_rgb < 24.5
+            ):
+                d_de94 = float(PAL.delta_e94(li, rl))
+                if d_de94 < 5.6:
+                    cand_score = min(d_de, d_de94)
+                    if best is None or cand_score < best[0]:
+                        best = (cand_score, rh)
+                    continue
+            if de_tol >= 6.0 and (not shares_seam) and area_i < 11000 and area_r >= max(area_i * 1.25, 2000):
+                if min(chi, rch) >= 50.0 and dh <= 6.0 and dL <= 4.0 and d_rgb < 52.0:
+                    d_de94 = float(PAL.delta_e94(li, rl))
+                    if d_de94 < 5.8 and (tail_best is None or d_de94 < tail_best[0]):
+                        tail_best = (d_de94, rh)
+                elif dL <= 6.5 and d_rgb < 38.0 and (min(chi, rch) < 10.0 or (dh <= 12.0 and ch_ratio >= 0.72)):
+                    d_de94 = float(PAL.delta_e94(li, rl))
+                    if d_de94 < 6.6 and (tail_best is None or d_de94 < tail_best[0]):
+                        tail_best = (d_de94, rh)
+                elif area_i < 4000 and dL <= 8.5 and d_rgb < 48.0 and (min(chi, rch) < 10.0 or dh <= 18.0):
+                    d_de94 = float(PAL.delta_e94(li, rl))
+                    if d_de94 < 8.2 and (tail_best is None or d_de94 < tail_best[0]):
+                        tail_best = (d_de94, rh)
+        if d_rgb >= t_rgb:
+            continue
+        if d_de < t_de and (best is None or d_de < best[0]):
+            best = (d_de, rh)
+    if best is None:
+        best = tail_best
+    return best[1] if best is not None else None
+
+
+def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, dark_rgb=17.0, neutral_ch=9.0):
+    """Sheet-level palette in CIE76 Lab with hue, chroma & internal-seam guards (largest-area representative).
+    - Consolidates cross-icon near-duplicate same-hue fills (`de < 11.2, dh <= 6.5, dRGB < 26.8`) & minor tail shades when not separated by an internal seam.
+    - Unifies sheet-wide low-chroma near-black inks (`L < 13.5 & ch < 21` or `L < 18.5 & ch < 16.5`) while keeping dark brown/purple/navy fills separate.
+    - Keeps intentional internal two-tone cel-shading (`SEAM:#c1:#c2`) and cross-hue pastels crisp and distinct.
+    - Returns `(svg_with_consolidated_fills_and_synced_seams, cmap)`."""
+    agg = {}
+    for h, a in regions:
+        h = h.lower()
+        agg[h] = agg.get(h, 0) + a
+    hexes = sorted(agg, key=lambda h: -agg[h])
+    if not hexes:
+        return _resolve_seam_tokens(svg), {}
+    seam_pairs, seam_adj = _parse_seam_graph(svg)
+    bgr_u8 = np.array([[int(h[i:i + 2], 16) for i in (5, 3, 1)] for h in hexes], np.uint8)
+    rgbf = bgr_u8[:, ::-1].astype(float)
+    lab = PAL.bgr_to_lab_f32(bgr_u8.reshape(-1, 1, 3)).reshape(-1, 3)
+    ch = np.hypot(lab[:, 1], lab[:, 2])
+    hues = np.degrees(np.arctan2(lab[:, 2], lab[:, 1]))
+    reps = []  # (lab_vec, rgb_vec, chroma, hue_deg, hex, area)
+    cmap = {}
+
+    for i, h in enumerate(hexes):
+        li, ci_rgb, chi, hi = lab[i], rgbf[i], float(ch[i]), float(hues[i])
+        area_i = agg[h]
+        matched_rh = _match_consolidated_rep(
+            h, li, ci_rgb, chi, hi, area_i, reps, seam_pairs, seam_adj, cmap,
+            de_tol, dark_de, max_rgb, dark_rgb, neutral_ch,
+        )
+        if matched_rh is None:
+            reps.append((li, ci_rgb, chi, hi, h, area_i))
+            cmap[h] = h
+        else:
+            cmap[h] = matched_rh
+    svg = re.sub(r'fill="(#[0-9a-fA-F]{6})"', lambda mm: f'fill="{cmap.get(mm.group(1).lower(), mm.group(1))}"', svg)
+    svg = _resolve_seam_tokens(svg, cmap)
+    return svg, cmap
