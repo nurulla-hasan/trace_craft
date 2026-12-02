@@ -270,11 +270,128 @@ def _match_consolidated_rep(
     return best[1] if best is not None else None
 
 
+def _parse_icon_graph(svg):
+    """Build per-hex icon ID sets and co-occurrence adjacency across `<g id="icon-...">` groups."""
+    chunks = svg.split('<g id="icon-')[1:]
+    n_icons = len(chunks)
+    if n_icons < 4:
+        return {}, {}, n_icons
+    icon_sets = {}
+    same_icon_adj = {}
+    for icon_idx, chunk in enumerate(chunks):
+        uniq = sorted({h.lower() for h in re.findall(r'fill="(#[0-9a-fA-F]{6})"', chunk)})
+        for h in uniq:
+            icon_sets.setdefault(h, set()).add(icon_idx)
+            same_icon_adj.setdefault(h, set())
+        for i in range(len(uniq)):
+            hi = uniq[i]
+            for j in range(i + 1, len(uniq)):
+                hj = uniq[j]
+                same_icon_adj[hi].add(hj)
+                same_icon_adj[hj].add(hi)
+    return icon_sets, same_icon_adj, n_icons
+
+
+def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
+    """Stage-2 area-budgeted & cross-icon consolidation preserving transitive seams and same-icon fills."""
+    rep_areas = {}
+    rep_icon_sets = {}
+    for h, a in agg.items():
+        r = cmap[h]
+        rep_areas[r] = rep_areas.get(r, 0) + a
+        rep_icon_sets.setdefault(r, set()).update(icon_sets.get(h, ()))
+
+    rep_seam_adj = {}
+    for h, nbs in seam_adj.items():
+        rh = cmap[h]
+        s_set = rep_seam_adj.setdefault(rh, set())
+        for nb in nbs:
+            rn = cmap.get(nb, nb)
+            if rn != rh:
+                s_set.add(rn)
+
+    rep_same_icon_adj = {}
+    for h, nbs in same_icon_adj.items():
+        rh = cmap[h]
+        s_set = rep_same_icon_adj.setdefault(rh, set())
+        for nb in nbs:
+            rn = cmap.get(nb, nb)
+            if rn != rh:
+                s_set.add(rn)
+
+    reps_s1 = sorted(rep_areas.keys(), key=lambda r: (-rep_areas[r], -len(rep_icon_sets[r])))
+    if len(reps_s1) < 2:
+        return cmap
+    bgr_u8 = np.array([[int(r[i:i + 2], 16) for i in (5, 3, 1)] for r in reps_s1], np.uint8)
+    rgbf = bgr_u8[:, ::-1].astype(float)
+    lab = PAL.bgr_to_lab_f32(bgr_u8.reshape(-1, 1, 3)).reshape(-1, 3)
+    ch = np.hypot(lab[:, 1], lab[:, 2])
+    hues = np.degrees(np.arctan2(lab[:, 2], lab[:, 1]))
+
+    final_reps = []
+    rep_map = {}
+    for i, r in enumerate(reps_s1):
+        li, rgb_i, ch_r, h_r = lab[i], rgbf[i], float(ch[i]), float(hues[i])
+        a_r = rep_areas[r]
+        ic_r = len(rep_icon_sets[r])
+        L_r = float(li[0])
+        is_dark_r = L_r < 18.0
+        best = None
+        if float(rgb_i.min()) < 250.0 and ic_r <= 3:
+            if is_dark_r and L_r >= 10.0 and a_r < 2400 and ic_r <= 2:
+                for rl, r_rgb, rch, rhue, rh, a_m, _ic_m in final_reps:
+                    if not (10.0 <= float(rl[0]) < 18.0) or a_m < max(a_r * 1.35, 2000):
+                        continue
+                    if any(rep_map.get(nb, nb) == rh for nb in rep_seam_adj.get(r, ())):
+                        continue
+                    if any(rep_map.get(nb, nb) == rh for nb in rep_same_icon_adj.get(r, ())):
+                        continue
+                    d_rgb = float(np.linalg.norm(rgb_i - r_rgb))
+                    dL = abs(L_r - float(rl[0]))
+                    d94 = float(PAL.delta_e94(li, rl))
+                    if d94 < 6.2 and d_rgb < 22.0 and dL <= 4.5 and (best is None or d94 < best[0]):
+                        best = (d94, rh)
+            elif (not is_dark_r) and a_r < 28000:
+                min_master_a = max(a_r * 1.35, 600 if a_r < 1200 else 2000)
+                for rl, r_rgb, rch, rhue, rh, a_m, _ic_m in final_reps:
+                    if float(rl[0]) < 18.0 or a_m < min_master_a:
+                        continue
+                    if (ch_r < 9.0) != (rch < 9.0) and max(ch_r, rch) > 13.0:
+                        continue
+                    if any(rep_map.get(nb, nb) == rh for nb in rep_seam_adj.get(r, ())):
+                        continue
+                    co = any(rep_map.get(nb, nb) == rh for nb in rep_same_icon_adj.get(r, ()))
+                    d_rgb = float(np.linalg.norm(rgb_i - r_rgb))
+                    dL = abs(L_r - float(rl[0]))
+                    dh = abs((h_r - rhue + 180.0) % 360.0 - 180.0)
+                    d94 = float(PAL.delta_e94(li, rl))
+                    hue_ok_tiny = (min(ch_r, rch) < 14.0) or (dh <= 24.0) or (d_rgb < 28.0 and dh <= 32.0)
+                    matched = False
+                    if a_r < 1200 and ic_r <= 3:
+                        matched = (d94 < 11.2 and d_rgb < 68.0 and dL <= 8.2 and hue_ok_tiny)
+                    if (not matched) and a_r < 4160 and ic_r <= 3:
+                        matched = (d94 < 11.2 and d_rgb < 50.0 and dL <= 8.2 and hue_ok_tiny)
+                    if (not matched) and (not co) and a_r < 12800 and ic_r <= 3:
+                        hue_ok_med = (min(ch_r, rch) < 12.0) or (dh <= 18.0) or (d_rgb < 22.0 and dh <= 26.0)
+                        matched = (d94 < 8.5 and d_rgb < 38.0 and dL <= 6.8 and hue_ok_med)
+                    if (not matched) and (not co) and a_r < 28000 and ic_r <= 3:
+                        hue_ok_strict = (min(ch_r, rch) < 12.0) or (dh <= 6.0)
+                        matched = (d94 < 5.8 and d_rgb < 28.0 and dL <= 4.5 and hue_ok_strict)
+                    if matched and (best is None or d94 < best[0]):
+                        best = (d94, rh)
+        if best is None:
+            final_reps.append((li, rgb_i, ch_r, h_r, r, a_r, ic_r))
+            rep_map[r] = r
+        else:
+            rep_map[r] = best[1]
+    return {h: rep_map.get(v, v) for h, v in cmap.items()}
+
+
 def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, dark_rgb=17.0, neutral_ch=9.0):
     """Sheet-level palette in CIE76 Lab with hue, chroma & internal-seam guards (largest-area representative).
     - Consolidates cross-icon near-duplicate same-hue fills (`de < 11.2, dh <= 6.5, dRGB < 26.8`) & minor tail shades when not separated by an internal seam.
     - Unifies sheet-wide low-chroma near-black inks (`L < 13.5 & ch < 21` or `L < 18.5 & ch < 16.5`) while keeping dark brown/purple/navy fills separate.
-    - Keeps intentional internal two-tone cel-shading (`SEAM:#c1:#c2`) and cross-hue pastels crisp and distinct.
+    - Runs Stage-2 multi-icon (`>= 4` icons) area-budgeted stray & cross-icon cleanup while preserving transitive seams & same-icon fills.
     - Returns `(svg_with_consolidated_fills_and_synced_seams, cmap)`."""
     agg = {}
     for h, a in regions:
@@ -304,6 +421,10 @@ def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, 
             cmap[h] = h
         else:
             cmap[h] = matched_rh
+    if de_tol >= 6.0:
+        icon_sets, same_icon_adj, n_icons = _parse_icon_graph(svg)
+        if n_icons >= 4:
+            cmap = _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj)
     svg = re.sub(r'fill="(#[0-9a-fA-F]{6})"', lambda mm: f'fill="{cmap.get(mm.group(1).lower(), mm.group(1))}"', svg)
     svg = _resolve_seam_tokens(svg, cmap)
     return svg, cmap

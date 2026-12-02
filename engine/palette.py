@@ -192,7 +192,7 @@ def _is_dark_ink_lab(lab_c, is_ai=False):
     return (lab_c[0] < 14.0) or (lab_c[0] < 22.0 and ch > 18.0) or (lab_c[0] < 19.0 and ch < 16.0)
 
 
-def discover_sheet_palette(img_bgr, merge_de=5.5, max_samples=45000, is_ai=True):
+def discover_sheet_palette(img_bgr, merge_de=5.5, max_samples=60000, is_ai=True):
     """Discover sheet-wide canonical flat-interior palette anchors `(sh_bgr, sh_lab)` across multi-sticker sheets."""
     sub = img_bgr[::4, ::4] if max(img_bgr.shape[:2]) > 2000 else img_bgr
     fg = (255 - sub.min(axis=2)) >= 20
@@ -210,7 +210,7 @@ def discover_sheet_palette(img_bgr, merge_de=5.5, max_samples=45000, is_ai=True)
     samp_bgr = pts_bgr[idx]
     samp_lab = bgr_to_lab_f32(samp_bgr.reshape(-1, 1, 3)).reshape(-1, 3).astype(np.float32)
 
-    k_init = min(72, max(8, n_flat // 180))
+    k_init = min(84, max(8, n_flat // 150))
     if _TC is not None:
         klabels, centers = _TC.kmeans_lab_rs(
             np.ascontiguousarray(samp_lab, dtype=np.float32), int(k_init), 35, 2, 0.25, 42
@@ -232,13 +232,18 @@ def discover_sheet_palette(img_bgr, merge_de=5.5, max_samples=45000, is_ai=True)
         n_c = len(C)
         for a in range(n_c):
             ca = math.hypot(float(C[a][1]), float(C[a][2]))
+            ha = math.degrees(math.atan2(float(C[a][2]), float(C[a][1])))
             da_dk = _is_dark_ink_lab(C[a], is_ai=is_ai)
             for b in range(a + 1, n_c):
                 cb = math.hypot(float(C[b][1]), float(C[b][2]))
                 db_dk = _is_dark_ink_lab(C[b], is_ai=is_ai)
+                both_dk = da_dk and db_dk
+                if (not both_dk) and min(ca, cb) >= 14.0:
+                    hb = math.degrees(math.atan2(float(C[b][2]), float(C[b][1])))
+                    if abs((ha - hb + 180.0) % 360.0 - 180.0) > 14.0:
+                        continue
                 de = float(delta_e94(C[a], C[b]))
                 neutral_mis = ((ca < 9.0) != (cb < 9.0)) and (max(ca, cb) > 14.0)
-                both_dk = da_dk and db_dk
                 if both_dk:
                     thr = 14.0
                 elif da_dk != db_dk:
@@ -263,7 +268,7 @@ def discover_sheet_palette(img_bgr, merge_de=5.5, max_samples=45000, is_ai=True)
         C.pop(b)
         W.pop(b)
 
-    min_w = max(25.0, 0.0005 * len(samp_lab))
+    min_w = max(18.0, 0.00035 * len(samp_lab))
     kept = [C[i] for i in range(len(C)) if W[i] >= min_w]
     if not kept:
         kept = [C[0]]
@@ -745,7 +750,7 @@ def _reclaim_nonwhite_seeds(den, seed_lbl, pal_bgr):
 
 
 def _snap_to_sheet_palette(seed_lbl, pal_bgr, sheet_palette):
-    """Stage G: Phase 11C canonical sheet-palette snapping for eligible local clusters."""
+    """Stage G: Phase 11C/12A canonical sheet-palette snapping for eligible local clusters."""
     if sheet_palette is None or sheet_palette[0] is None or len(sheet_palette[0]) == 0 or len(pal_bgr) < 1:
         return pal_bgr
     sh_bgr, sh_lab = sheet_palette
@@ -754,7 +759,7 @@ def _snap_to_sheet_palette(seed_lbl, pal_bgr, sheet_palette):
     D = delta_e94(loc_lab[:, None, :], sh_lab[None, :, :])
     claimed_sh = set()
     for l in sorted(range(len(pal_bgr)), key=lambda idx: loc_cnt[idx]):
-        if loc_cnt[l] >= 4800 or float(pal_bgr[l].min()) >= 250.0 or float(loc_lab[l, 0]) < 18.0:
+        if loc_cnt[l] >= 16000 or float(pal_bgr[l].min()) >= 250.0 or float(loc_lab[l, 0]) < 24.0:
             continue
         j = int(np.argmin(D[l]))
         d94 = float(D[l, j])
@@ -769,13 +774,19 @@ def _snap_to_sheet_palette(seed_lbl, pal_bgr, sheet_palette):
         if min(ch_l, ch_j) >= 12.0:
             hl = float(np.degrees(np.arctan2(loc_lab[l, 2], loc_lab[l, 1])))
             hj = float(np.degrees(np.arctan2(sh_lab[j, 2], sh_lab[j, 1])))
-            if abs((hl - hj + 180.0) % 360.0 - 180.0) > 12.0:
+            in_red_orange = (-20.0 <= hl <= 65.0) and (-20.0 <= hj <= 65.0) and (min(ch_l, ch_j) >= 20.0)
+            dh_lim = 8.5 if (in_red_orange or loc_cnt[l] >= 4800) else 12.0
+            if abs((hl - hj + 180.0) % 360.0 - 180.0) > dh_lim:
                 continue
-        if abs(float(loc_lab[l, 0] - sh_lab[j, 0])) > 7.0:
+        if loc_cnt[l] < 2000:
+            dL_lim, d94_lim, drgb_lim = 7.0, 6.8, 38.0
+        elif loc_cnt[l] < 4800:
+            dL_lim, d94_lim, drgb_lim = 6.0, 4.5, 24.0
+        else:
+            dL_lim, d94_lim, drgb_lim = 4.0, 3.6, 19.0
+        if abs(float(loc_lab[l, 0] - sh_lab[j, 0])) > dL_lim:
             continue
         d_rgb = float(np.linalg.norm(pal_bgr[l] - sh_bgr[j]))
-        d94_lim = 6.8 if loc_cnt[l] < 2000 else 4.5
-        drgb_lim = 38.0 if loc_cnt[l] < 2000 else 24.0
         if d94 < d94_lim and d_rgb < drgb_lim:
             pal_bgr[l] = sh_bgr[j]
             loc_lab[l] = sh_lab[j]
