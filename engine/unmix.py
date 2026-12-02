@@ -215,16 +215,16 @@ def unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.65, max_pair_dist=2
                     t_proj = float(np.clip(float(((pal_f[lm] - pal_f[kd]) * v_bd).sum()) / vv_bd, 0.0, 1.0))
                     perp_d = float(np.linalg.norm(pal_f[lm] - (pal_f[kd] + t_proj * v_bd)))
                     if perp_d <= 10.0:
-                        triples.append((kb, lm, kd))
+                        triples.append((kb, lm, kd, t_proj))
         if triples:
             D_seed = {}
-            for kb, lm, kd in triples:
+            for kb, lm, kd, _ in triples:
                 for kk in (kb, lm, kd):
                     if kk not in D_seed:
                         D_seed[kk] = _edt(~(clean_seed == kk))
             den_f = den.astype(np.float32)
             Y_den = 0.114 * den_f[:, :, 0] + 0.587 * den_f[:, :, 1] + 0.299 * den_f[:, :, 2]
-            for kb, lm, kd in triples:
+            for kb, lm, kd, t_proj in triples:
                 cand_m = mask & (L == lm) & (D_seed[kd] <= 13.0) & (D_seed[kb] <= 28.0)
                 if not cand_m.any():
                     continue
@@ -235,11 +235,12 @@ def unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.65, max_pair_dist=2
                 vv_bd = float((v_bd * v_bd).sum()) + 1e-6
                 al_kb = np.clip(((ip - pal_f[kd]) * v_bd[None, :]).sum(axis=1) / vv_bd, 0.0, 1.0)
                 res_bd = ((ip - (pal_f[kd] + al_kb[:, None] * v_bd[None, :])) ** 2).sum(axis=1)
+                al_min = max(0.50, 0.45 * t_proj + 0.50)
                 m_corr = (
-                    (Y_den[cy, cx] > PY[lm] + 7.5)
-                    & (res_lm > np.float32(14.5 ** 2))
-                    & (al_kb >= 0.50)
-                    & (res_bd < np.minimum(np.float32(6.5 ** 2), np.float32(0.18) * res_lm))
+                    (Y_den[cy, cx] > PY[lm] + 10.0)
+                    & (res_lm > np.float32(18.5 ** 2))
+                    & (al_kb >= al_min)
+                    & (res_bd < np.minimum(np.float32(2.8 ** 2), np.float32(0.12) * res_lm))
                 )
                 d_kb = D_seed[kb][cy, cx]
                 d_kd = D_seed[kd][cy, cx]
@@ -248,7 +249,7 @@ def unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.65, max_pair_dist=2
                     (clean_seed[cy, cx] < 0)
                     & (d_kb <= 10.0)
                     & (d_kd <= 10.0)
-                    & (d_lm > np.maximum(d_kb, d_kd) + 2.5)
+                    & (d_lm > np.maximum(d_kb, d_kd) + 0.5)
                     & (res_bd < np.float32(12.5 ** 2))
                 )
                 if m_corr.any() or m_br.any():

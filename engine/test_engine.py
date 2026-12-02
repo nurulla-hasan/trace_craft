@@ -2399,6 +2399,42 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         # Region 1 should preserve genuine darker shade RGB [176, 94, 30]
         self.assertLess(float(np.linalg.norm(cols[1] - np.array([176.0, 94.0, 30.0]))), 1.5, f"Genuine darker shade was wrongly snapped: {cols[1]}")
 
+    def test_phase14b_collinear_midtone_bar_meeting_outline_no_concave_bite_or_foot(self) -> None:
+        from . import unmix as UX
+
+        H, W = 100, 100
+        den = np.full((H, W, 3), 255, dtype=np.uint8)
+        mask = np.zeros((H, W), dtype=bool)
+        mask[5:95, 5:95] = True
+
+        # Exact Candy #13 collinear 3-tone palette: 0=#733823, 1=#522419, 2=#1e0706
+        pal_bgr = np.array([[35, 56, 115], [25, 36, 82], [6, 7, 30]], dtype=np.uint8)
+
+        seed_lbl = np.full((H, W), -1, dtype=np.int32)
+        seed_lbl[10:70, 10:42] = 0
+        seed_lbl[10:70, 56:90] = 0
+        seed_lbl[10:68, 44:54] = 1   # dark-brown vertical leg
+        seed_lbl[74:92, 10:90] = 2   # black outline below
+
+        den[10:70, 10:44] = pal_bgr[0]
+        den[10:70, 54:90] = pal_bgr[0]
+        den[10:68, 44:54] = (29, 42, 96)   # slightly warm vertical leg interior (d_lm=15.7, d_bd=3.4)
+        den[68:70, 44:54] = (29, 42, 96)
+        den[74:92, 10:90] = pal_bgr[2]
+        # 50/50 linear AA strip between 0 and 2 outside the leg (plus leg transition at x=44..54)
+        den[70:74, 10:44] = (20, 31, 72)
+        den[70:74, 54:90] = (20, 31, 72)
+        den[70:74, 44:54] = (25, 36, 82)
+
+        L = UX.unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.5)
+
+        leg_frac = float((L[56:68, 46:52] == 1).mean())
+        self.assertGreaterEqual(leg_frac, 0.98, f"Collinear corridor chewed concave bite out of dark-brown bar: leg_frac={leg_frac:.3f}")
+
+        aa_foot_left = int((L[70:74, 15:38] == 1).sum())
+        aa_foot_right = int((L[70:74, 60:85] == 1).sum())
+        self.assertEqual(aa_foot_left + aa_foot_right, 0, f"Linear 0/2 AA hijacked onto collinear midtone bar (foot flare): left={aa_foot_left}, right={aa_foot_right}")
+
 
 if __name__ == "__main__":
     unittest.main()
