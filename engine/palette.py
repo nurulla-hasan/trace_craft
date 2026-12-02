@@ -749,6 +749,47 @@ def _reclaim_nonwhite_seeds(den, seed_lbl, pal_bgr):
     return seed_lbl
 
 
+def _reproject_seeds_to_palette(den, lab, seed_lbl, pal_bgr, is_ai=False):
+    """Protect dark-outline ink borders from being stolen by adjacent dark-brown fills
+    after anti-crush & medoid refinement lifts the dark-ink palette entry."""
+    if len(pal_bgr) < 2:
+        return seed_lbl
+    pal_f = pal_bgr.astype(np.float32)
+    pal_Y = 0.114 * pal_f[:, 0] + 0.587 * pal_f[:, 1] + 0.299 * pal_f[:, 2]
+    ink_k = int(np.argmin(pal_Y))
+    if pal_Y[ink_k] >= 26.0:
+        return seed_lbl
+
+    ys, xs = np.where(seed_lbl >= 0)
+    if len(ys) == 0:
+        return seed_lbl
+
+    cur = seed_lbl[ys, xs]
+    px_f = den[ys, xs].astype(np.float32)
+    Y_px = 0.114 * px_f[:, 0] + 0.587 * px_f[:, 1] + 0.299 * px_f[:, 2]
+    d2_ink = ((px_f - pal_f[ink_k]) ** 2).sum(axis=1)
+    d2_cur = ((px_f - pal_f[cur]) ** 2).sum(axis=1)
+    upd = (
+        (cur != ink_k)
+        & (pal_Y[cur] > pal_Y[ink_k] + 18.0)
+        & (Y_px < pal_Y[ink_k] + 15.0)
+        & (d2_ink < 0.65 * d2_cur)
+    )
+    if not upd.any():
+        return seed_lbl
+
+    cand = np.where(upd, ink_k, cur)
+    orig_counts = np.bincount(cur, minlength=len(pal_bgr))
+    new_counts = np.bincount(cand, minlength=len(pal_bgr))
+    for c in range(len(pal_bgr)):
+        if orig_counts[c] >= 12 and new_counts[c] < 12:
+            cand[(cur == c) & (cand != c)] = c
+
+    out = seed_lbl.copy()
+    out[ys, xs] = cand
+    return out
+
+
 def _snap_to_sheet_palette(seed_lbl, pal_bgr, sheet_palette):
     """Stage G: Phase 11C/12A canonical sheet-palette snapping for eligible local clusters."""
     if sheet_palette is None or sheet_palette[0] is None or len(sheet_palette[0]) == 0 or len(pal_bgr) < 1:
@@ -833,5 +874,6 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
         den, lab, flat_core, seed_lbl, pal_bgr, pal_lab, cnt_l, is_solid_dark, merge_de, dark_de, is_ai, raw_4x
     )
     seed_lbl = _reclaim_nonwhite_seeds(den, seed_lbl, pal_bgr)
+    seed_lbl = _reproject_seeds_to_palette(den, lab, seed_lbl, pal_bgr, is_ai=is_ai)
     pal_bgr = _snap_to_sheet_palette(seed_lbl, pal_bgr, sheet_palette)
     return seed_lbl, np.clip(np.round(pal_bgr), 0, 255).astype(np.uint8)

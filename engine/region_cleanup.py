@@ -103,7 +103,24 @@ def region_colors(Lc, parent, den, pal_bgr, r=3, snap_tol=0.0, thin_mean=False):
                     ch_med = float(med.max() - med.min())
                     if (ch_pal >= 35.0 and ch_med < 0.82 * ch_pal) or (y_med < 60.0 and y_pal >= 75.0):
                         keep_pal = True
-                if not keep_pal and np.linalg.norm(med - bgr) >= snap_tol:       # keep real shading, drop JPEG-noise level deviations
+                d_rgb = float(np.linalg.norm(med - bgr))
+                if (not keep_pal) and y_pal >= 125.0 and snap_tol >= 12.0 and snap_tol <= d_rgb < snap_tol * 1.32:
+                    pair_u8 = np.clip(np.round(np.array([bgr, med])), 0, 255).astype(np.uint8).reshape(2, 1, 3)
+                    lab_p = cv2.cvtColor(pair_u8, cv2.COLOR_BGR2LAB).reshape(2, 3).astype(np.float32)
+                    lab_p[:, 0] *= (100.0 / 255.0)
+                    lab_p[:, 1:] -= 128.0
+                    dL = abs(float(lab_p[1, 0] - lab_p[0, 0]))
+                    dE = float(np.linalg.norm(lab_p[1] - lab_p[0]))
+                    ch_pal = float(np.hypot(lab_p[0, 1], lab_p[0, 2]))
+                    ch_med = float(np.hypot(lab_p[1, 1], lab_p[1, 2]))
+                    dh_ok = True
+                    if min(ch_pal, ch_med) >= 12.0:
+                        h_pal = float(np.degrees(np.arctan2(lab_p[0, 2], lab_p[0, 1])))
+                        h_med = float(np.degrees(np.arctan2(lab_p[1, 2], lab_p[1, 1])))
+                        dh_ok = abs((h_med - h_pal + 180.0) % 360.0 - 180.0) < 3.5
+                    if dL < 4.5 and dE < 5.0 and dh_ok:
+                        keep_pal = True
+                if not keep_pal and d_rgb >= snap_tol:       # keep real shading, drop JPEG-noise level deviations
                     bgr = med
             elif thin_mean and m.sum() >= 3:
                 bgr = den[sl][m > 0].reshape(-1, 3).mean(0)

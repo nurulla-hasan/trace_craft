@@ -174,6 +174,26 @@ def unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.65, max_pair_dist=2
                 rescued = np.where(best_dir_lbl >= 0, best_dir_lbl, np.where(best_aa_lbl >= 0, best_aa_lbl, la_b))
                 L[by, bx] = rescued
 
+        # Dark-outline pinch rescue: keep thin dark-ink gaps between non-ink fills on the dark outline
+        pal_f_dk = pal_bgr.astype(np.float32)
+        PY_dk = 0.114 * pal_f_dk[:, 0] + 0.587 * pal_f_dk[:, 1] + 0.299 * pal_f_dk[:, 2]
+        ink_k = int(np.argmin(PY_dk))
+        if PY_dk[ink_k] < 26.0 and (clean_seed == ink_k).any():
+            unk_dk = mask & (clean_seed < 0) & (L >= 0) & (L != ink_k)
+            if unk_dk.any():
+                dy, dx = np.where(unk_dk)
+                ip_dk = den[dy, dx].astype(np.float32)
+                y_dk = 0.114 * ip_dk[:, 0] + 0.587 * ip_dk[:, 1] + 0.299 * ip_dk[:, 2]
+                la_dk = L[dy, dx]
+                d2_ink = ((ip_dk - pal_f_dk[ink_k]) ** 2).sum(axis=1)
+                d2_cur = ((ip_dk - pal_f_dk[la_dk]) ** 2).sum(axis=1)
+                cand_dk = (PY_dk[la_dk] > PY_dk[ink_k] + 18.0) & (y_dk < PY_dk[ink_k] + 16.0) & (d2_ink < 0.72 * d2_cur)
+                if cand_dk.any():
+                    dist_ink = _edt(~(clean_seed == ink_k))[dy[cand_dk], dx[cand_dk]]
+                    hit_dk = dist_ink <= 14.0
+                    if hit_dk.any():
+                        L[dy[cand_dk][hit_dk], dx[cand_dk][hit_dk]] = ink_k
+
         # 3-tone optical corridor rescue & false midtone AA bridge removal:
         # When midtone `lm` sits collinearly between bright `kb` and dark `kd` in BGR/luma space,
         # unmixing/AI-darkened seeds can trap bright-dark corridors in `lm` or leave false `lm` bridges.

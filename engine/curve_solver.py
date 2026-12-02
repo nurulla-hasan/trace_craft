@@ -984,15 +984,16 @@ def solve_smooth_span(
 def _scan_locked_straight_runs(Q_scan, S=4.0, closed_loop=False):
     """Detect maximal straight wall runs on lightly denoised polyline `Q_scan` BEFORE long-range Taubin.
 
-    Uses a strict sagitta & estimated-radius guard (`R_est >= 40*S`, `|mid_sag| <= 0.075*S`) so smooth
-    circles and ovals are NEVER flattened, while genuine straight borders flanking rounded corners lock crisp.
+    Uses strict RMS, sagitta & estimated-radius guards (`R_est >= 40*S`, `|mid_sag| <= 0.085*S`) so smooth
+    circles and ovals are NEVER flattened, while genuine straight borders with small pixel jitter lock crisp.
     Returns list of `(i0_trimmed, i1_trimmed, centroid, unit_dir)` ordered along `Q_scan`."""
     m = len(Q_scan)
     if m < 10:
         return []
-    max_err = 0.12 * S
+    max_err = 0.17 * S
+    max_rms = 0.095 * S
     max_mid_sag = 0.075 * S
-    min_radius = 40.0 * S
+    min_radius = 45.0 * S
     sin_2deg = float(np.sin(np.radians(2.0)))
     runs = []
     i = 0
@@ -1014,12 +1015,13 @@ def _scan_locked_straight_runs(Q_scan, S=4.0, closed_loop=False):
             if chL >= min_len:
                 n_tls = np.array([-u_tls[1], u_tls[0]], dtype=np.float64)
                 d_perp = (sub - c_tls) @ n_tls
+                rms_tls = float(np.sqrt(np.mean(d_perp * d_perp)))
                 q_mid = len(sub) // 2
                 lo_m = max(1, q_mid - max(1, len(sub) // 6))
                 hi_m = min(len(sub) - 1, q_mid + max(1, len(sub) // 6) + 1)
                 mid_sag = abs(float(np.median(d_perp[lo_m:hi_m]) - 0.5 * (d_perp[0] + d_perp[-1])))
                 r_est = (chL * chL) / max(8.0 * max(mid_sag, 1e-6), 1e-6)
-                if mid_sag <= max_mid_sag and r_est >= min_radius:
+                if rms_tls <= max_rms and mid_sag <= max_mid_sag and r_est >= min_radius:
                     best = (i, j, c_tls, u_tls)
             j += 1
         if best is not None:
@@ -1031,9 +1033,12 @@ def _scan_locked_straight_runs(Q_scan, S=4.0, closed_loop=False):
                 ch_t = sub_t[-1] - sub_t[0]
                 chL_t = float(np.hypot(ch_t[0], ch_t[1]))
                 c_t, u_t, err_t = _fit_line_tls(sub_t)
+                n_t = np.array([-u_t[1], u_t[0]], dtype=np.float64)
+                dp_t = (sub_t - c_t) @ n_t
+                rms_t = float(np.sqrt(np.mean(dp_t * dp_t)))
                 sin_hv_t = min(abs(float(u_t[0])), abs(float(u_t[1])))
                 min_trim = (6.5 * S) if sin_hv_t < sin_2deg else (7.5 * S)
-                if chL_t >= min_trim and err_t <= max_err:
+                if chL_t >= min_trim and err_t <= max_err and rms_t <= max_rms:
                     runs.append((t0, t1, c_t, u_t))
                     i = t1 + 1
                     continue

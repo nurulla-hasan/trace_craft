@@ -2269,6 +2269,136 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
         self.assertEqual(cmap["#b7f864"], "#b7f864", f"Single-icon SVG should skip multi-icon stray pass: {cmap}")
 
+    def test_phase14_reproject_seeds_and_dark_outline_protection(self) -> None:
+        from . import palette as PAL
+        from . import unmix as UX
+
+        H, W = 120, 120
+        den = np.full((H, W, 3), 255, dtype=np.uint8)
+        mask = np.zeros((H, W), dtype=bool)
+        mask[8:112, 8:112] = True
+
+        # Palette: 0 = warm dark outline #180404, 1 = dark brown #4c1f18, 2 = bright yellow #ffcc11
+        bgr_ink = (4, 4, 24)
+        bgr_brown = (24, 31, 76)
+        bgr_yellow = (17, 204, 255)
+        bgr_border = (8, 11, 40)  # #280b08, Y=19.3 (warm dark-outline edge)
+
+        # Paint outline, brown region, and yellow region separated by dark outline + narrow dark pinch
+        den[8:112, 8:112] = bgr_ink
+        den[16:54, 16:104] = bgr_brown
+        den[64:104, 16:104] = bgr_yellow
+        # Stolen outline border strip inside outline (y=54..58) and unseeded pinch gap (y=58..64, x=48..72)
+        den[54:64, 16:104] = bgr_border
+
+        seed_lbl = np.full((H, W), -1, dtype=np.int32)
+        seed_lbl[8:54, 8:16] = 0
+        seed_lbl[8:54, 104:112] = 0
+        seed_lbl[64:112, 8:16] = 0
+        seed_lbl[64:112, 104:112] = 0
+        seed_lbl[104:112, 16:104] = 0
+        seed_lbl[58:64, 16:48] = 0
+        seed_lbl[58:64, 72:104] = 0
+        # Brown interior + intentionally stale outline border seeds (y=54..58 mis-seeded to brown=1)
+        seed_lbl[16:58, 16:104] = 1
+        # Yellow interior
+        seed_lbl[64:104, 16:104] = 2
+        # Unseeded dark pinch gap at y=58..64, x=48..72 stays -1
+
+        pal_bgr = np.array([bgr_ink, bgr_brown, bgr_yellow], dtype=np.uint8)
+        lab = PAL.bgr_to_lab_f32(den)
+
+        fixed_seed = PAL._reproject_seeds_to_palette(den, lab, seed_lbl, pal_bgr, is_ai=True)
+        border_m = np.zeros((H, W), dtype=bool)
+        border_m[54:58, 20:100] = True
+        restored_frac = float((fixed_seed[border_m] == 0).mean())
+        self.assertGreater(restored_frac, 0.95, f"Expected >95% border seeds restored to ink, got {restored_frac:.3f}")
+
+        # Verify dark brown interior remains brown
+        self.assertGreater(float((fixed_seed[20:50, 20:100] == 1).mean()), 0.98)
+
+        L = UX.unmix_edges(den, mask, fixed_seed, pal_bgr, smooth_sigma=0.5)
+        pinch_m = np.zeros((H, W), dtype=bool)
+        pinch_m[58:63, 48:72] = True
+        pinch_ink_frac = float((L[pinch_m] == 0).mean())
+        self.assertGreater(pinch_ink_frac, 0.95, f"Expected >95% pinch outline rescued to ink, got {pinch_ink_frac:.3f}")
+        self.assertGreater(float((L[20:50, 20:100] == 1).mean()), 0.98)
+
+    def test_phase14_straight_wall_locking_with_jitter_preserves_circles(self) -> None:
+        from . import curve_solver as CS
+        from . import planar as PL
+
+        S = 4.0
+        # 26*S straight tilted wall (~8 deg) with localized 0.27*S raster wobble (zero mean sagitta, RMS < 0.145*S)
+        n_pts = 53
+        ang = np.radians(8.0)
+        u_vec = np.array([np.cos(ang), np.sin(ang)])
+        n_vec = np.array([-np.sin(ang), np.cos(ang)])
+        ts = np.linspace(0.0, 26.0 * S, n_pts)
+        wobble = np.zeros(n_pts, dtype=np.float64)
+        for k in (10, 26, 40):
+            wobble[k] = 0.27 * S * (1.0 if k != 26 else -1.0)
+        pts_straight = ts[:, None] * u_vec[None, :] + wobble[:, None] * n_vec[None, :]
+
+        segs_line = PL.fit_chain(
+            pts_straight, err=0.95, smooth=24, max_dev=1.4, S=S, fair=False, mdl_solver=True, line_tol=0.08, arc_tol=0.12
+        )
+        self.assertEqual(len(segs_line), 1, f"Expected jittered straight wall to lock to 1 line segment, got {len(segs_line)}")
+        c = segs_line[0]
+        ch = c[3] - c[0]
+        chL = float(np.hypot(ch[0], ch[1]))
+        nn = np.array([-ch[1], ch[0]]) / chL
+        perp_dev = max(abs(float((c[1] - c[0]) @ nn)), abs(float((c[2] - c[0]) @ nn)))
+        self.assertLess(perp_dev, 0.08 * S, f"Locked segment not straight: perp_dev={perp_dev:.3f}")
+
+        # _scan_locked_straight_runs on 12*S straight run with localized 0.16*S bump before a curved end
+        n_s = 25
+        run_pts = np.column_stack([np.linspace(0.0, 12.0 * S, n_s), np.zeros(n_s)])
+        run_pts[12, 1] = 0.16 * S
+        a_end = np.linspace(-0.5 * np.pi, 0.0, 14)[1:]
+        r_end = 4.0 * S
+        curve_end = np.column_stack([12.0 * S + r_end * np.cos(a_end), r_end + r_end * np.sin(a_end)])
+        poly = np.vstack([run_pts, curve_end])
+        runs = CS._scan_locked_straight_runs(poly, S=S, closed_loop=False)
+        self.assertGreaterEqual(len(runs), 1, f"Expected _scan_locked_straight_runs to detect 12*S run with 0.16*S bump")
+
+        # Smooth circular arc of radius 20*S spanning 50 deg (~17.5*S): must NOT flatten to a line!
+        R_arc = 20.0 * S
+        angs = np.linspace(-np.radians(25.0), np.radians(25.0), 36)
+        pts_arc = np.column_stack([R_arc * np.cos(angs), R_arc * np.sin(angs)])
+        segs_arc = PL.fit_chain(
+            pts_arc, err=0.95, smooth=24, max_dev=1.4, S=S, fair=False, mdl_solver=True, line_tol=0.08, arc_tol=0.12
+        )
+        mid_pts = np.vstack([
+            ((1 - t) ** 3) * s[0] + 3 * ((1 - t) ** 2) * t * s[1] + 3 * (1 - t) * (t ** 2) * s[2] + (t ** 3) * s[3]
+            for s in segs_arc for t in np.linspace(0.0, 1.0, 17)
+        ])
+        rad_err = float(np.max(np.abs(np.hypot(mid_pts[:, 0], mid_pts[:, 1]) - R_arc)))
+        self.assertLess(rad_err, 0.15 * S, f"Smooth circular arc flattened/distorted: rad_err={rad_err:.3f}")
+
+    def test_phase14_region_colors_snaps_minor_same_hue_panel_drift(self) -> None:
+        from . import region_cleanup as RC
+
+        Lc = np.full((120, 120), -1, dtype=np.int32)
+        den = np.full((120, 120, 3), 255, dtype=np.uint8)
+        # Palette 0 = tan #d6863d -> BGR (61, 134, 214)
+        pal_bgr = np.array([[61, 134, 214]], dtype=np.uint8)
+
+        # Region 0: same-hue slight drift #c97a35 -> BGR (53, 122, 201), d_rgb ~ 19.4, dL < 4.5, dh < 3 deg
+        Lc[10:50, 10:110] = 0
+        den[10:50, 10:110] = (53, 122, 201)
+
+        # Region 1: genuine darker shade #b05e1e -> BGR (30, 94, 176), d_rgb ~ 62.6, dL > 10
+        Lc[60:100, 10:110] = 1
+        den[60:100, 10:110] = (30, 94, 176)
+
+        parent = {0: 0, 1: 0}
+        cols = RC.region_colors(Lc, parent, den, pal_bgr, snap_tol=16.0)
+        # Region 0 should snap to palette RGB [214, 134, 61]
+        self.assertLess(float(np.linalg.norm(cols[0] - np.array([214.0, 134.0, 61.0]))), 1.5, f"Same-hue minor panel drift failed to snap: {cols[0]}")
+        # Region 1 should preserve genuine darker shade RGB [176, 94, 30]
+        self.assertLess(float(np.linalg.norm(cols[1] - np.array([176.0, 94.0, 30.0]))), 1.5, f"Genuine darker shade was wrongly snapped: {cols[1]}")
+
 
 if __name__ == "__main__":
     unittest.main()

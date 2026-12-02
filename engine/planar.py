@@ -292,10 +292,21 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
         ch = Q[-1] - Q[0]; chL = np.hypot(*ch)
         if chL > 1e-6:
             nn = np.array([-ch[1], ch[0]]) / chL
+            proj = (Q - Q[0]) @ nn
+            mdev = float(np.abs(proj).max())
             # Snap straight walls, diagonal stripes, and geometric edges cleanly to exact straight lines
             lt = (0.22 if chL >= 5.0 * S else max(lt_eff, 0.16)) * S
-            if np.abs((Q - Q[0]) @ nn).max() < lt:
+            if mdev < lt:
                 segs.append(np.array([Q[0], Q[0] + ch / 3, Q[0] + 2 * ch / 3, Q[-1]])); continue
+            if (not fair) and chL >= 12.0 * S and mdev < 0.30 * S:
+                rms = float(np.sqrt(np.mean(proj * proj)))
+                q_mid = len(Q) // 2
+                lo_m = max(1, q_mid - max(1, len(Q) // 6))
+                hi_m = min(len(Q) - 1, q_mid + max(1, len(Q) // 6) + 1)
+                mid_sag = abs(float(np.median(proj[lo_m:hi_m])))
+                r_est = (chL * chL) / max(8.0 * max(mid_sag, 1e-6), 1e-6)
+                if rms <= 0.13 * S and mid_sag <= 0.09 * S and r_est >= 50.0 * S:
+                    segs.append(np.array([Q[0], Q[0] + ch / 3, Q[0] + 2 * ch / 3, Q[-1]])); continue
         m_q = len(Q)
         if fair:
             sm_q = min(36, max(smooth, int(m_q * 1.2))) if (smooth > 0 and m_q >= 12) else smooth
