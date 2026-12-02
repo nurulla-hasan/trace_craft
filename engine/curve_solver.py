@@ -374,6 +374,30 @@ def _estimate_smooth_tangents(Q, ta, tb):
     return T
 
 
+def _fit_quad_span(sub, t_start, t_end_fwd):
+    """Fit a degree-elevated quadratic Bezier matching endpoint forward tangents; returns (ctrl, max_err, sse) or None."""
+    n = len(sub)
+    if n < 3:
+        return None
+    p0, p3 = sub[0], sub[-1]
+    ch = p3 - p0
+    chL = float(np.hypot(ch[0], ch[1]))
+    det = float(t_start[0] * t_end_fwd[1] - t_start[1] * t_end_fwd[0])
+    if abs(det) < 1e-4 or chL < 1e-7:
+        return None
+    s = float((ch[0] * t_end_fwd[1] - ch[1] * t_end_fwd[0]) / det)
+    r = float((t_start[0] * ch[1] - t_start[1] * ch[0]) / det)
+    if not (0.06 * chL < s < 1.15 * chL and 0.06 * chL < r < 1.15 * chL):
+        return None
+    q1 = 0.5 * ((p0 + s * t_start) + (p3 - r * t_end_fwd))
+    ctrl = np.array([p0, (p0 + 2.0 * q1) / 3.0, (p3 + 2.0 * q1) / 3.0, p3], dtype=np.float64)
+    u = BF._chord_param(sub)
+    u = BF._reparam(sub, ctrl, u)
+    u = BF._reparam(sub, ctrl, u)
+    d2 = np.sum((BF._bez(ctrl, u) - sub) ** 2, axis=1)
+    return ctrl, float(np.sqrt(d2.max())), float(d2.sum())
+
+
 def _fit_cubic_span(sub, t_start, t_end_in, err):
     """Fit a single Schneider cubic with Newton reparam only when needed; returns (ctrl, max_err, sse)."""
     n = len(sub)
@@ -464,7 +488,7 @@ def fit_mdl_dp(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.13, arc_t
                 for seg in reversed(fb):
                     out.append(('C', seg))
             else:
-                kind = 'L' if kind_code == 1 else ('A' if kind_code == 2 else 'C')
+                kind = 'L' if kind_code == 1 else ('A' if kind_code == 2 else ('Q' if kind_code == 5 else 'C'))
                 out.append((kind, prev_ctrl[cur].copy()))
             cur = a
         out.reverse()
@@ -474,16 +498,12 @@ def fit_mdl_dp(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.13, arc_t
         return out
 
     # Pure-Python fallback when Numba is unavailable
-    # Scale-aware MDL complexity weights:
-    # - Crisp 1x sub-pixel monochrome (S <= 1.5): tight fidelity (sigma = 0.40*err, BIC = 2.6/3.1/4.2)
-    # - 4x upscaled colored raster (S >= 2.0): stronger parsimony (sigma = 0.52*err, BIC = 4.5/5.5/8.5)
-    #   so DP glides smoothly over sub-0.2px JPG/AI ripples with minimal Illustrator-grade nodes!
     if S >= 2.0:
         sigma2 = max((0.56 * err) ** 2, 1e-6)
-        BIC_L, BIC_A, BIC_C = 5.8, 6.8, 11.8
+        BIC_L, BIC_A, BIC_Q, BIC_C = 5.8, 6.8, 7.6, 10.4
     else:
         sigma2 = max((0.41 * err) ** 2, 1e-6)
-        BIC_L, BIC_A, BIC_C = 2.9, 3.4, 4.8
+        BIC_L, BIC_A, BIC_Q, BIC_C = 2.9, 3.4, 3.8, 4.6
     lt_short = line_tol * S
     lt_long = max(line_tol * 1.45, 0.19) * S
     at = arc_tol * S
@@ -535,9 +555,9 @@ def fit_mdl_dp(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.13, arc_t
             if max_eL <= lt:
                 # Tangent check at interior joins: allow clean straight runs without creating sharp kinks
                 tan_ok = True
-                if ia > 0 and float(u_ch @ T[ia]) < 0.965:  # > ~15 deg mismatch
+                if ia > 0 and float(u_ch @ T[ia]) < 0.988:
                     tan_ok = False
-                if ib < m - 1 and float(u_ch @ T[ib]) < 0.965:
+                if ib < m - 1 and float(u_ch @ T[ib]) < 0.988:
                     tan_ok = False
                 if tan_ok:
                     sse_L = float((perp * perp).sum())
@@ -561,6 +581,16 @@ def fit_mdl_dp(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.13, arc_t
                                 ctrl_A = _arc_to_cubic(sub[0], sub[-1], cen, r, sgn, span)
                                 best_seg = (cost_A, 'A', ctrl_A)
 
+            # 2b) Test Native Quadratic Bezier 'Q'
+            if len(sub) >= 3 and (best_seg is None or best_seg[1] != 'L' or max_eL > 0.04 * S):
+                qfit = _fit_quad_span(sub, T[ia], T[ib])
+                if qfit is not None:
+                    q_ctrl, max_eQ, sse_Q = qfit
+                    if max_eQ <= err:
+                        cost_Q = BIC_Q + sse_Q / sigma2
+                        if best_seg is None or cost_Q < best_seg[0]:
+                            best_seg = (cost_Q, 'Q', q_ctrl)
+
             # 3) Test Tangent-Locked Cubic Bezier 'C'
             # Skip cubic test if straight line already fits to sub-pixel perfection
             if best_seg is None or best_seg[1] != 'L' or max_eL > 0.05 * S:
@@ -569,7 +599,7 @@ def fit_mdl_dp(Q, ta, tb, err=0.95, S=4.0, allow_arcs=True, line_tol=0.13, arc_t
                     # Reject extreme handles or nasty curvature loops
                     h1 = float(np.hypot(*(c_ctrl[1] - c_ctrl[0])))
                     h2 = float(np.hypot(*(c_ctrl[3] - c_ctrl[2])))
-                    if h1 <= 2.2 * chL + 1e-6 and h2 <= 2.2 * chL + 1e-6:
+                    if h1 <= 1.05 * chL + 1e-6 and h2 <= 1.05 * chL + 1e-6:
                         rough = _cubic_curv_roughness(c_ctrl, S=S)
                         cost_C = BIC_C + sse_C / sigma2 + 0.15 * rough
                         if best_seg is None or cost_C < best_seg[0]:

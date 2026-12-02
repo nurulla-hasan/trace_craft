@@ -1536,6 +1536,147 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         self.assertEqual(len(kept), 2, "Expected exact H/V wall not tilted/merged with 1.5*S corner-entry stub")
         self.assertLess(abs(float(kept[0][3, 1]) - y_w), 1e-6)
 
+    def test_phase10a_raw_raster_prevents_ai_black_crush(self) -> None:
+        from . import segment as SEG
+
+        # Warm dark-brown outline RGB(34, 14, 10) -> BGR(10, 14, 34) surrounding cream fill RGB(248, 236, 209)
+        crop_bgr = np.full((64, 64, 3), 255, dtype=np.uint8)
+        yy1, xx1 = np.mgrid[0:64, 0:64]
+        r1 = np.hypot(xx1 - 32.0, yy1 - 32.0)
+        crop_bgr[r1 <= 24.0] = (10, 14, 34)      # warm espresso brown
+        crop_bgr[r1 <= 15.0] = (209, 236, 248)   # warm cream interior
+
+        # Artificially crush dark pixels to (0, 0, 0) in 4x AI upscaled image
+        up_4x = cv2.resize(crop_bgr, (256, 256), interpolation=cv2.INTER_NEAREST)
+        up_4x[np.max(up_4x, axis=2) < 60] = (0, 0, 0)
+
+        _, pal_bgr, _, _ = SEG.segment_sticker(crop_bgr, up_4x=up_4x)
+        # Find the dark outline entry (smallest luma)
+        lumas = 0.114 * pal_bgr[:, 0] + 0.587 * pal_bgr[:, 1] + 0.299 * pal_bgr[:, 2]
+        dark_bgr = pal_bgr[int(np.argmin(lumas))]
+        self.assertGreaterEqual(int(dark_bgr[2]), 22, f"Expected warm espresso outline R>=22 recovered from raw 1x, got BGR={dark_bgr.tolist()}")
+
+    def test_phase10a_preserves_subtle_cel_shading(self) -> None:
+        from . import segment as SEG
+
+        # Large sticker (96x96) with two large flat brown tones separated by Delta-E94 ~6.0
+        # Base brown RGB(122, 66, 44) -> BGR(44, 66, 122), Shade brown RGB(102, 50, 32) -> BGR(32, 50, 102)
+        crop_bgr = np.full((96, 96, 3), 255, dtype=np.uint8)
+        yy1, xx1 = np.mgrid[0:96, 0:96]
+        r1 = np.hypot(xx1 - 48.0, yy1 - 48.0)
+        crop_bgr[r1 <= 38.0] = (14, 18, 36)        # dark outline
+        crop_bgr[r1 <= 32.0] = (44, 66, 122)       # base medium brown
+        crop_bgr[(r1 <= 32.0) & (yy1 >= 54)] = (32, 50, 102)  # subtle cel shade bottom
+
+        up_4x = cv2.resize(crop_bgr, (384, 384), interpolation=cv2.INTER_LINEAR)
+        L_map, pal_bgr, _, _ = SEG.segment_sticker(crop_bgr, up_4x=up_4x)
+        # Expect outline + cream/brown base + brown shade (>= 3 distinct foreground regions with significant area)
+        large_labels = [l for l in range(len(pal_bgr)) if int((L_map == l).sum()) >= 200]
+        self.assertGreaterEqual(len(large_labels), 3, f"Subtle cel-shading merged! Palette BGR={pal_bgr.tolist()}")
+
+    def test_phase10b_zero_overshoot_handles(self) -> None:
+        from . import bezier_fit as BF
+
+        # Short asymmetric/skewed curve where unconstrained Schneider can produce huge handles (> 1.5*chord)
+        t = np.linspace(0.0, 1.0, 10)
+        p0 = np.array([0.0, 0.0])
+        p1 = np.array([4.5, 0.0])
+        p2 = np.array([-1.5, 4.0])
+        p3 = np.array([3.5, 3.8])
+        ctrl_ref = np.array([p0, p1, p2, p3], dtype=np.float64)
+        Q = BF._bez(ctrl_ref, t)
+        t1 = BF._unit(np.array([1.0, 0.0]))
+        t2 = BF._unit(np.array([-1.0, 0.0]))
+        segs = BF.fit_cubic(Q, t1, t2, err=0.95)
+        for s in segs:
+            ch = float(np.hypot(*(s[3] - s[0])))
+            h1 = float(np.hypot(*(s[1] - s[0])))
+            h2 = float(np.hypot(*(s[3] - s[2])))
+            if ch > 1e-4:
+                self.assertLessEqual(h1, 1.05 * ch + 1e-4, f"Overshoot handle h1={h1:.3f} vs ch={ch:.3f}")
+                self.assertLessEqual(h2, 1.05 * ch + 1e-4, f"Overshoot handle h2={h2:.3f} vs ch={ch:.3f}")
+
+    def test_phase10b_wide_curve_no_flat_apex_faceting(self) -> None:
+        from . import global_optimizer as GO
+
+        S = 4.0
+        # Simulated 3-segment rim: C -> flat tangent H apex (10*S = 40 units long!) -> C, following a smooth ellipse y = 1.6*S*(x/30*S)^2
+        def _ellipse_pt(x):
+            return np.array([x, 1.8 * S * (x / (30.0 * S)) ** 2], dtype=np.float64)
+
+        xs = np.linspace(-30.0 * S, 30.0 * S, 61)
+        Q = np.array([_ellipse_pt(float(x)) for x in xs], dtype=np.float64)
+        # Artificially build C -> 10*S flat horizontal L -> C matching Candy #38's flat-apex lock
+        pL0 = Q[0]; pL1 = Q[25]; pR0 = Q[35]; pR1 = Q[-1]
+        c_left = np.array([pL0, pL0 + (pL1 - pL0) / 3.0 + [0, 1.5], pL1 - [10.0, 0.2], pL1], dtype=np.float64)
+        c_mid = np.array([pL1, pL1 + (pR0 - pL1) / 3.0, pL1 + 2.0 * (pR0 - pL1) / 3.0, pR0], dtype=np.float64)
+        c_right = np.array([pR0, pR0 + [10.0, 0.2], pR1 - (pR1 - pR0) / 3.0 + [0, 1.5], pR1], dtype=np.float64)
+
+        opt = GO.optimize_smooth_run([('C', c_left), ('L', c_mid), ('C', c_right)], Q, S=S, err=0.95, closed=False)
+        # Flat-apex middle segment must be unlocked and absorbed into smooth curves (no >= 6*S flat straight line!)
+        for s in opt:
+            ch = s[3] - s[0]
+            L = float(np.hypot(*ch))
+            nn = np.array([-ch[1], ch[0]]) / max(L, 1e-9)
+            dev = max(abs(float((s[1] - s[0]) @ nn)), abs(float((s[2] - s[0]) @ nn)))
+            self.assertFalse(L >= 6.0 * S and dev < 0.02 * S, f"Flat apex was locked as straight wall: L={L:.1f}, dev={dev:.4f}")
+
+    def test_phase10b_native_quad_mdl(self) -> None:
+        from . import curve_solver as CS
+        from . import svg_emit as EMIT
+
+        S = 4.0
+        t = np.linspace(0.0, 1.0, 29)
+        Q0 = np.array([0.0, 0.0])
+        Q1 = np.array([32.0, -28.0])
+        Q2 = np.array([64.0, 0.0])
+        pts = ((1.0 - t)[:, None] ** 2) * Q0 + (2.0 * (1.0 - t) * t)[:, None] * Q1 + (t[:, None] ** 2) * Q2
+        ta = (Q1 - Q0) / np.hypot(*(Q1 - Q0))
+        tb = (Q1 - Q2) / np.hypot(*(Q1 - Q2))
+        typed = CS.fit_mdl_dp(pts, ta, tb, err=0.95, S=S, allow_arcs=True)
+        self.assertEqual(len(typed), 1, f"Expected single quadratic fit, got {[(k, len(c)) for k, c in typed]}")
+        self.assertEqual(typed[0][0], 'Q', f"Expected native 'Q' in MDL DP, got {typed[0][0]}")
+        cmd, _ = EMIT.seg_rel(typed[0][1], S=S, ox=0.0, oy=0.0, cur=(0, 0))
+        self.assertTrue(cmd.startswith('q'), f"Expected SVG 'q' emission, got {cmd}")
+
+    def test_phase10c_thin_dark_seam_no_aa_brown(self) -> None:
+        from . import palette as PAL
+
+        # 160x160 4x image: warm cream interior (#f9eac3 = BGR(195,234,249)), dark ink outline (#1c0c00 = BGR(0,12,28)),
+        # plus a 3px-wide Stage-B gamma-AA brown ridge (#806338 = BGR(56,99,128)) bridging cream and ink (NOT flat_core!).
+        H, W = 160, 160
+        den = np.full((H, W, 3), 255, dtype=np.uint8)
+        mask = np.zeros((H, W), dtype=bool)
+        mask[16:144, 16:144] = True
+        den[16:144, 16:144] = (195, 234, 249)
+        den[16:36, 16:144] = (0, 12, 28)       # thick dark ink block
+        den[76:84, 24:136] = (0, 12, 28)       # horizontal dark bandage seam
+        # Thin 1.5px-at-4x AA brown streak along BOTH edges of the bandage seam (area ~ 2*2*112 = 448? keep small comp ~ 2*80=160)
+        den[74:76, 30:105] = (56, 99, 128)     # #806338 gamma-AA mix
+
+        lab = PAL.bgr_to_lab_f32(den)
+        fc = np.zeros((H, W), dtype=bool)
+        fc[38:73, 24:136] = True               # cream flat core (1px-at-4x border outside AA slope)
+        fc[87:136, 24:136] = True
+        fc[18:34, 24:136] = True               # dark ink flat core
+        ridge = np.zeros((H, W), dtype=bool)
+        ridge[76:84, 24:136] = True
+        ridge[74:76, 30:105] = True
+
+        _, pal_bgr = PAL.build_adaptive_palette(
+            den, lab, fc, ridge, merge_de=8.0, dark_de=15.5, comp_de=10.0, comp_min=14, is_ai=True, mask=mask
+        )
+        self.assertEqual(len(pal_bgr), 2, f"Expected phantom #806338 AA seam brown to be pruned, got {pal_bgr.tolist()}")
+
+    def test_phase10c_cie94_sheet_consolidation(self) -> None:
+        from . import build_planar as BP
+
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"><path fill="#ff7a0e" d="M0 0h10v10z"/><path fill="#eb8512" d="M20 0h10v10z"/></svg>'
+        # Two high-chroma oranges with CIE94 < 5.5, d_rgb ~ 23 < 30, dL ~ 2.5, NO seam between them
+        regions = [("#ff7a0e", 5000), ("#eb8512", 4000)]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#eb8512"], "#ff7a0e", f"Expected CIE94 sheet consolidation of same-hue saturated fills, got {cmap}")
+
 
 if __name__ == "__main__":
     unittest.main()

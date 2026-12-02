@@ -487,15 +487,19 @@ def segment_sticker(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), flat_grad=2.6, fla
     is_ai = up_4x is not None
     mask_sigma = 0.80 if is_ai else 0.75
     smooth_sigma = 0.50 if is_ai else smooth_sigma
-    eff_dark_de = 16.5 if is_ai else dark_de
+    eff_dark_de = 15.5 if is_ai else dark_de
     _, den, mask, (w, h) = upscale_and_mask(crop_bgr, S=S, pad=pad, bil=bil, mask_sigma=mask_sigma, up_4x=up_4x)
+    raw_4x = None
+    if is_ai:
+        crop_pad = cv2.copyMakeBorder(crop_bgr, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        raw_4x = cv2.resize(crop_pad, (den.shape[1], den.shape[0]), interpolation=cv2.INTER_NEAREST)
     is_pastel = bool(mask.any() and float(np.median(np.abs(den[mask].astype(np.int32) - 255).max(axis=1))) < 65.0)
     eff_merge_de = min(merge_de, 5.2) if is_pastel else merge_de
     eff_comp_de = min(comp_de, 7.2) if is_pastel else comp_de
     lab = bgr_to_lab_f32(den)
     flat_core, ridge = detect_flat_and_ridges(den, lab, mask, flat_grad=flat_grad, flat_span=flat_span, ridge_rgb=ridge_rgb, is_ai=is_ai)
     seed_lbl, pal_bgr = build_adaptive_palette(
-        den, lab, flat_core, ridge, merge_de=eff_merge_de, dark_de=eff_dark_de, comp_de=eff_comp_de, comp_min=comp_min, is_ai=is_ai, mask=mask
+        den, lab, flat_core, ridge, merge_de=eff_merge_de, dark_de=eff_dark_de, comp_de=eff_comp_de, comp_min=comp_min, is_ai=is_ai, mask=mask, raw_4x=raw_4x
     )
     L = unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=smooth_sigma)
     return L, pal_bgr, den, (w, h)

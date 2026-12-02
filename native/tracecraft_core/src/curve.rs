@@ -187,9 +187,26 @@ fn gen_bezier_slice(
     } else {
         (0.0, 0.0)
     };
-    if a1 < 1e-6 * seg || a2 < 1e-6 * seg || a1 > 4.0 * seg || a2 > 4.0 * seg {
+    if a1 < 1e-6 * seg || a2 < 1e-6 * seg {
         a1 = seg / 3.0;
         a2 = a1;
+    } else {
+        if a1 > 1.05 * seg {
+            a1 = seg;
+        }
+        if a2 > 1.05 * seg {
+            a2 = seg;
+        }
+        if seg > 1e-9 && seg < 12.0 {
+            let ux = (p3x - p0x) / seg;
+            let uy = (p3y - p0y) / seg;
+            if (t1x * ux + t1y * uy) < -0.15 && a1 > 0.35 * seg {
+                a1 = 0.35 * seg;
+            }
+            if ((-t2x) * ux + (-t2y) * uy) < -0.15 && a2 > 0.35 * seg {
+                a2 = 0.35 * seg;
+            }
+        }
     }
 
     ctrl_out[0] = [p0x, p0y];
@@ -578,6 +595,52 @@ fn cubic_curv_roughness(ctrl: &[[f64; 2]; 4], s: f64) -> f64 {
     rough
 }
 
+#[inline]
+fn fit_quad_span_slice(
+    q: &[f64],
+    ia: usize,
+    ib: usize,
+    t0x: f64,
+    t0y: f64,
+    t1x: f64,
+    t1y: f64,
+    u_buf: &mut [f64],
+    ctrl_out: &mut [[f64; 2]; 4],
+) -> (bool, f64, f64) {
+    let n = ib - ia + 1;
+    if n < 3 {
+        return (false, 1e9, 1e9);
+    }
+    let (p0x, p0y) = (q[ia * 2], q[ia * 2 + 1]);
+    let (p3x, p3y) = (q[ib * 2], q[ib * 2 + 1]);
+    let chx = p3x - p0x;
+    let chy = p3y - p0y;
+    let ch_l = hypot2(chx, chy);
+    let det = t0x * t1y - t0y * t1x;
+    if det.abs() < 1e-4 || ch_l < 1e-7 {
+        return (false, 1e9, 1e9);
+    }
+    let s = (chx * t1y - chy * t1x) / det;
+    let r = (t0x * chy - t0y * chx) / det;
+    if !(0.06 * ch_l < s && s < 1.15 * ch_l && 0.06 * ch_l < r && r < 1.15 * ch_l) {
+        return (false, 1e9, 1e9);
+    }
+    let q1x = 0.5 * ((p0x + s * t0x) + (p3x - r * t1x));
+    let q1y = 0.5 * ((p0y + s * t0y) + (p3y - r * t1y));
+
+    ctrl_out[0] = [p0x, p0y];
+    ctrl_out[1] = [(p0x + 2.0 * q1x) / 3.0, (p0y + 2.0 * q1y) / 3.0];
+    ctrl_out[2] = [(p3x + 2.0 * q1x) / 3.0, (p3y + 2.0 * q1y) / 3.0];
+    ctrl_out[3] = [p3x, p3y];
+
+    let u = &mut u_buf[..n];
+    chord_param_slice(q, ia, ib, u);
+    reparam_slice(q, ia, ib, ctrl_out, u);
+    reparam_slice(q, ia, ib, ctrl_out, u);
+    let (e2, _, sse) = max_err_sse_slice(q, ia, ib, ctrl_out, u);
+    (true, e2.sqrt(), sse)
+}
+
 pub fn fit_mdl_dp(
     q: &[f64],
     t_arr: &[f64],
@@ -590,10 +653,10 @@ pub fn fit_mdl_dp(
     arc_tol: f64,
 ) -> (Vec<f64>, Vec<i32>, Vec<i8>, Vec<f64>) {
     let k_nodes = nodes.len();
-    let (sigma2, bic_l, bic_a, bic_c) = if s >= 2.0 {
-        ((0.56 * err).powi(2).max(1e-6), 5.8, 6.8, 11.8)
+    let (sigma2, bic_l, bic_a, bic_q, bic_c) = if s >= 2.0 {
+        ((0.56 * err).powi(2).max(1e-6), 5.8, 6.8, 7.6, 10.4)
     } else {
-        ((0.41 * err).powi(2).max(1e-6), 2.9, 3.4, 4.8)
+        ((0.41 * err).powi(2).max(1e-6), 2.9, 3.4, 3.8, 4.6)
     };
 
     let lt_short = line_tol * s;
@@ -681,10 +744,10 @@ pub fn fit_mdl_dp(
             let lt = if ch_l >= 5.0 * s { lt_long } else { lt_short };
             if max_e_l <= lt {
                 let mut tan_ok = true;
-                if ia > 0 && (ux * t_arr[ia * 2] + uy * t_arr[ia * 2 + 1]) < 0.965 {
+                if ia > 0 && (ux * t_arr[ia * 2] + uy * t_arr[ia * 2 + 1]) < 0.988 {
                     tan_ok = false;
                 }
-                if ib + 1 < m && (ux * t_arr[ib * 2] + uy * t_arr[ib * 2 + 1]) < 0.965 {
+                if ib + 1 < m && (ux * t_arr[ib * 2] + uy * t_arr[ib * 2 + 1]) < 0.988 {
                     tan_ok = false;
                 }
                 if tan_ok {
@@ -726,6 +789,25 @@ pub fn fit_mdl_dp(
                 }
             }
 
+            // 2b) Native Quadratic Bezier 'Q'
+            if n_sub >= 3 && (!has_best || best_kind != 1 || max_e_l > 0.04 * s) {
+                let (ok_q, max_e_q, sse_q) = fit_quad_span_slice(
+                    q, ia, ib,
+                    t_arr[ia * 2], t_arr[ia * 2 + 1],
+                    t_arr[ib * 2], t_arr[ib * 2 + 1],
+                    &mut u_buf, &mut ctrl_c,
+                );
+                if ok_q && max_e_q <= err {
+                    let cost_q = bic_q + sse_q / sigma2;
+                    if !has_best || cost_q < best_cost {
+                        has_best = true;
+                        best_cost = cost_q;
+                        best_kind = 5;
+                        best_ctrl = ctrl_c;
+                    }
+                }
+            }
+
             // 3) Tangent-Locked Cubic Bezier 'C'
             if !has_best || best_kind != 1 || max_e_l > 0.05 * s {
                 let (max_e_c, sse_c) = fit_cubic_span_slice(
@@ -737,7 +819,7 @@ pub fn fit_mdl_dp(
                 if max_e_c <= err {
                     let h1 = hypot2(ctrl_c[1][0] - ctrl_c[0][0], ctrl_c[1][1] - ctrl_c[0][1]);
                     let h2 = hypot2(ctrl_c[3][0] - ctrl_c[2][0], ctrl_c[3][1] - ctrl_c[2][1]);
-                    if h1 <= 2.2 * ch_l + 1e-6 && h2 <= 2.2 * ch_l + 1e-6 {
+                    if h1 <= 1.05 * ch_l + 1e-6 && h2 <= 1.05 * ch_l + 1e-6 {
                         let rough = cubic_curv_roughness(&ctrl_c, s);
                         let cost_c = bic_c + sse_c / sigma2 + 0.15 * rough;
                         if !has_best || cost_c < best_cost {

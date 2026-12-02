@@ -86,8 +86,19 @@ def _gen_bezier(pts, u, t1, t2):
         a1 = (X0 * C11 - X1 * C01) / det; a2 = (C00 * X1 - C01 * X0) / det
     else:
         a1 = a2 = 0.0
-    if a1 < 1e-6 * seg or a2 < 1e-6 * seg or a1 > 4 * seg or a2 > 4 * seg:
+    if a1 < 1e-6 * seg or a2 < 1e-6 * seg:
         a1 = a2 = seg / 3.0
+    else:
+        if a1 > 1.05 * seg:
+            a1 = seg
+        if a2 > 1.05 * seg:
+            a2 = seg
+        if 1e-9 < seg < 12.0:
+            u_ch = (p3 - p0) / seg
+            if float(t1 @ u_ch) < -0.15:
+                a1 = min(a1, 0.35 * seg)
+            if float((-t2) @ u_ch) < -0.15:
+                a2 = min(a2, 0.35 * seg)
     return np.array([p0, p0 + t1 * a1, p3 + t2 * a2, p3])
 
 

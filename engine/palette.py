@@ -67,6 +67,21 @@ def _seg_eval_rgb(c, a, b):
     dist = np.sqrt(((c - proj) ** 2).sum(axis=2))
     return dist, t, ab_len
 
+
+def _lin_aa_perp_dist(bgr_c, bgr_a, bgr_b):
+    """Perpendicular distance (255-scaled) of `bgr_c` to linear-light segment `[bgr_a, bgr_b]`; returns None if off-segment."""
+    a_l = (bgr_a / 255.0) ** 2.2
+    b_l = (bgr_b / 255.0) ** 2.2
+    c_l = (bgr_c / 255.0) ** 2.2
+    ab_l = b_l - a_l
+    ab2_l = float((ab_l * ab_l).sum())
+    if ab2_l <= 1e-6:
+        return None
+    al_l = float(np.clip(((c_l - a_l) @ ab_l) / ab2_l, 0.0, 1.0))
+    if 0.08 < al_l < 0.92:
+        return float(np.linalg.norm(c_l - (a_l + al_l * ab_l))) * 255.0
+    return None
+
 def detect_flat_and_ridges(den, lab, mask, flat_grad=2.6, flat_span=10.0, ridge_rgb=28.0, is_ai=False):
     """Separate pure flat interiors & genuine thin 1D ridges from linear RGB anti-aliasing transitions.
 
@@ -168,7 +183,7 @@ def detect_flat_and_ridges(den, lab, mask, flat_grad=2.6, flat_span=10.0, ridge_
 
     return flat_core, ridge
 
-def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.0, comp_de=10.5, comp_min=20, is_ai=False, mask=None):
+def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.0, comp_de=10.5, comp_min=20, is_ai=False, mask=None, raw_4x=None):
     """Discover the icon's true adaptive palette strictly from pure interior & ridge pixels (no forced k=16)."""
     pure_seeds = flat_core | ridge
     if pure_seeds.sum() < 100:
@@ -204,7 +219,7 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
         # while keeping rich dark-brown / dark-purple chromatic fills (e.g. #763a22 L=31.7 ch=32, #413545 L=23.6) separate.
         ch = float(np.hypot(lab_c[1], lab_c[2]))
         if is_ai:
-            return (lab_c[0] < 13.5) or (lab_c[0] < 19.0 and ch < 16.0)
+            return (lab_c[0] < 13.0) or (lab_c[0] < 17.5 and ch < 13.0)
         return (lab_c[0] < 14.0) or (lab_c[0] < 22.0 and ch > 18.0) or (lab_c[0] < 19.0 and ch < 16.0)
 
     def _merge_clusters(C, W):
@@ -238,6 +253,8 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                         thr = dark_de
                     elif neutral_mismatch:
                         thr = 5.0
+                    elif min(W[a], W[b]) >= 900.0:
+                        thr = min(merge_de, 5.8)
                     else:
                         thr = merge_de
                     if de < thr and (best is None or de < best[0]):
@@ -361,7 +378,9 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                         al = float(np.clip(((med_bgr - c_bgr[ia]) @ ab) / ab2, 0.0, 1.0))
                         if 0.08 < al < 0.92:
                             proj = c_bgr[ia] + al * ab
-                            if float(np.linalg.norm(med_bgr - proj)) < 36.0:
+                            perp_s = float(np.linalg.norm(med_bgr - proj))
+                            lin_d = _lin_aa_perp_dist(med_bgr, c_bgr[ia], c_ink_bgr) if (perp_s >= 36.0 and flat_ratio < 0.28 and area < 200) else None
+                            if perp_s < 36.0 or (lin_d is not None and lin_d < 28.0):
                                 is_aa_blob = True
                                 break
                 if is_aa_blob:
@@ -513,7 +532,8 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                             and max(float(C_arr_kept[ia][0]), float(C_arr_kept[ib][0])) > 62.0
                         )
                         perp_thr = 36.0 if is_dark_valley else 25.0
-                        if perp < perp_thr:
+                        lin_d = _lin_aa_perp_dist(c_bgr_k[k], c_bgr_k[ia], c_bgr_k[ib]) if (perp >= perp_thr and is_dark_valley and p90_r[k] < 3.0) else None
+                        if perp < perp_thr or (lin_d is not None and lin_d < 28.0):
                             active.discard(k)
                             pruned = True
                             break
@@ -530,8 +550,10 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
 
     pal_bgr = np.zeros((K, 3), np.float32)
     pal_lab = np.zeros((K, 3), np.float32)
+    cnt_l = np.zeros(K, dtype=np.int32)
     for l in range(K):
         m_l = seed_lbl == l
+        cnt_l[l] = int(m_l.sum())
         m_flat = m_l & flat_core
         m_use = m_flat if int(m_flat.sum()) >= 16 else m_l
         if int(m_use.sum()) >= 60:
@@ -542,17 +564,29 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
         pix_lab = lab[m_use]
         med_lab = np.median(pix_lab, axis=0)
         ch = float(np.hypot(med_lab[1], med_lab[2]))
-        if _is_dark_ink(med_lab):
-            # Dark ink outline: on AI 4x use 35th percentile of eroded interior so jet-black outlines stay crisp
-            # while warm dark-chocolate outlines center cleanly without mislabeling adjacent dark-brown fills.
+        is_dk = _is_dark_ink(med_lab)
+
+        med_den_bgr = np.median(pix_bgr, axis=0)
+        ai_crushed_dark = is_dk and (float(med_den_bgr.max()) < 18.0)
+
+        if is_dk:
             if is_ai:
-                pal_bgr[l] = np.percentile(den[m_use].astype(np.float32), 35, axis=0)
+                if ai_crushed_dark and raw_4x is not None:
+                    m_raw = cv2.erode(m_use.astype(np.uint8), _el(2)) > 0
+                    pix_raw = raw_4x[m_raw if int(m_raw.sum()) >= 16 else m_use].astype(np.float32)
+                    med_raw_bgr = np.median(pix_raw, axis=0)
+                    if float(med_raw_bgr.mean()) < 60.0 and float(med_raw_bgr.max()) > float(med_den_bgr.max()) + 4.0:
+                        pal_bgr[l] = med_raw_bgr
+                    else:
+                        pal_bgr[l] = np.percentile(pix_bgr, 35, axis=0)
+                else:
+                    pal_bgr[l] = np.percentile(pix_bgr, 35, axis=0)
             else:
                 pal_bgr[l] = np.percentile(den[m_l].astype(np.float32), 10, axis=0)
         elif med_lab[0] > 94.0 and ch < 5.0 and float(np.percentile(np.abs(pix_bgr - 255.0).max(axis=1), 25)) < 12.0:
             pal_bgr[l] = np.array([255.0, 255.0, 255.0], np.float32)
         else:
-            pal_bgr[l] = np.median(pix_bgr, axis=0)
+            pal_bgr[l] = med_den_bgr
         pal_lab[l] = bgr_to_lab_f32(pal_bgr[l].reshape(1, 1, 3).clip(0, 255).astype(np.uint8))[0, 0]
 
     # Final dedup pass in CIE94
@@ -564,7 +598,13 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
         for ui, u in enumerate(used):
             is_du = _is_dark_ink(pal_lab[u])
             de = float(delta_e94(pal_lab[l], pal_lab[u]))
-            if de < (dark_de * 0.85 if (is_dl and is_du) else merge_de * 0.75):
+            if is_dl and is_du:
+                dedup_thr = dark_de * 0.85
+            elif int(cnt_l[l]) >= 900 and int(cnt_l[u]) >= 900:
+                dedup_thr = min(merge_de * 0.75, 4.9)
+            else:
+                dedup_thr = merge_de * 0.75
+            if de < dedup_thr:
                 matched = ui
                 break
         if matched >= 0:

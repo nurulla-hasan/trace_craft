@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from . import planar
 from . import segment as SEG
+from . import palette as PAL
 from . import monochrome as MONO
 from . import _jit_kernels as JK
 
@@ -247,6 +248,22 @@ def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, 
                         t_de, t_rgb = de_tol, max_rgb
                 else:
                     t_de, t_rgb = de_tol, max_rgb
+                if (
+                    de_tol >= 6.0
+                    and (not shares_seam)
+                    and chi >= 16.0
+                    and rch >= 16.0
+                    and dh <= 12.0
+                    and ch_ratio >= 0.88
+                    and dL <= 6.0
+                    and d_rgb < 24.5
+                ):
+                    d_de94 = float(PAL.delta_e94(li, rl))
+                    if d_de94 < 5.6:
+                        cand_score = min(d_de, d_de94)
+                        if best is None or cand_score < best[0]:
+                            best = (cand_score, rh)
+                        continue
             if d_rgb >= t_rgb:
                 continue
             if d_de < t_de and (best is None or d_de < best[0]):

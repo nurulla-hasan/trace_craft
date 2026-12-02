@@ -213,9 +213,23 @@ def _jit_gen_bezier_slice(
         a1 = 0.0
         a2 = 0.0
 
-    if a1 < 1e-6 * seg or a2 < 1e-6 * seg or a1 > 4.0 * seg or a2 > 4.0 * seg:
+    if a1 < 1e-6 * seg or a2 < 1e-6 * seg:
         a1 = seg / 3.0
         a2 = a1
+    else:
+        if a1 > 1.05 * seg:
+            a1 = seg
+        if a2 > 1.05 * seg:
+            a2 = seg
+        if 1e-9 < seg < 12.0:
+            ux = (p3x - p0x) / seg
+            uy = (p3y - p0y) / seg
+            if (t1x * ux + t1y * uy) < -0.15:
+                if a1 > 0.35 * seg:
+                    a1 = 0.35 * seg
+            if ((-t2x) * ux + (-t2y) * uy) < -0.15:
+                if a2 > 0.35 * seg:
+                    a2 = 0.35 * seg
 
     ctrl_out[0, 0] = p0x
     ctrl_out[0, 1] = p0y
@@ -615,6 +629,55 @@ def _jit_cubic_curv_roughness(ctrl: np.ndarray, S: float) -> float:
 
 
 @njit(nogil=True, cache=True)
+def _jit_fit_quad_span_slice(
+    Q: np.ndarray,
+    ia: int,
+    ib: int,
+    t0x: float,
+    t0y: float,
+    t1x: float,
+    t1y: float,
+    u_buf: np.ndarray,
+    ctrl_out: np.ndarray,
+) -> tuple[bool, float, float]:
+    n = ib - ia + 1
+    if n < 3:
+        return False, 1e9, 1e9
+    p0x, p0y = Q[ia, 0], Q[ia, 1]
+    p3x, p3y = Q[ib, 0], Q[ib, 1]
+    chx = p3x - p0x
+    chy = p3y - p0y
+    chL = math.hypot(chx, chy)
+    det = t0x * t1y - t0y * t1x
+    if abs(det) < 1e-4 or chL < 1e-7:
+        return False, 1e9, 1e9
+
+    s = (chx * t1y - chy * t1x) / det
+    r = (t0x * chy - t0y * chx) / det
+    if not (0.06 * chL < s < 1.15 * chL and 0.06 * chL < r < 1.15 * chL):
+        return False, 1e9, 1e9
+
+    q1x = 0.5 * ((p0x + s * t0x) + (p3x - r * t1x))
+    q1y = 0.5 * ((p0y + s * t0y) + (p3y - r * t1y))
+
+    ctrl_out[0, 0] = p0x
+    ctrl_out[0, 1] = p0y
+    ctrl_out[1, 0] = (p0x + 2.0 * q1x) / 3.0
+    ctrl_out[1, 1] = (p0y + 2.0 * q1y) / 3.0
+    ctrl_out[2, 0] = (p3x + 2.0 * q1x) / 3.0
+    ctrl_out[2, 1] = (p3y + 2.0 * q1y) / 3.0
+    ctrl_out[3, 0] = p3x
+    ctrl_out[3, 1] = p3y
+
+    u = u_buf[:n]
+    _jit_chord_param_slice(Q, ia, ib, u)
+    _jit_reparam_slice(Q, ia, ib, ctrl_out, u)
+    _jit_reparam_slice(Q, ia, ib, ctrl_out, u)
+    e2, _, sse = _jit_max_err_sse_slice(Q, ia, ib, ctrl_out, u)
+    return True, math.sqrt(e2), sse
+
+
+@njit(nogil=True, cache=True)
 def jit_fit_mdl_dp(
     Q: np.ndarray,
     T: np.ndarray,
@@ -625,16 +688,16 @@ def jit_fit_mdl_dp(
     line_tol: float,
     arc_tol: float,
 ):
-    """Exact Numba O(K^2) Global MDL Dynamic Programming solver over L / A / C."""
+    """Exact Numba O(K^2) Global MDL Dynamic Programming solver over L / A / Q / C."""
     m = Q.shape[0]
     K = nodes.shape[0]
 
     if S >= 2.0:
         sigma2 = max((0.56 * err) ** 2, 1e-6)
-        BIC_L, BIC_A, BIC_C = 5.8, 6.8, 11.8
+        BIC_L, BIC_A, BIC_Q, BIC_C = 5.8, 6.8, 7.6, 10.4
     else:
         sigma2 = max((0.41 * err) ** 2, 1e-6)
-        BIC_L, BIC_A, BIC_C = 2.9, 3.4, 4.8
+        BIC_L, BIC_A, BIC_Q, BIC_C = 2.9, 3.4, 3.8, 4.6
 
     lt_short = line_tol * S
     lt_long = max(line_tol * 1.45, 0.19) * S
@@ -713,9 +776,9 @@ def jit_fit_mdl_dp(
             lt = lt_long if chL >= 5.0 * S else lt_short
             if max_eL <= lt:
                 tan_ok = True
-                if ia > 0 and (ux * T[ia, 0] + uy * T[ia, 1]) < 0.965:
+                if ia > 0 and (ux * T[ia, 0] + uy * T[ia, 1]) < 0.988:
                     tan_ok = False
-                if ib < m - 1 and (ux * T[ib, 0] + uy * T[ib, 1]) < 0.965:
+                if ib < m - 1 and (ux * T[ib, 0] + uy * T[ib, 1]) < 0.988:
                     tan_ok = False
                 if tan_ok:
                     ang_hv = min(abs(ux), abs(uy))
@@ -754,6 +817,21 @@ def jit_fit_mdl_dp(
                             best_ctrl[3, 0] = p3x
                             best_ctrl[3, 1] = p3y
 
+            # 2b) Test Native Quadratic Bezier 'Q'
+            if n_sub >= 3 and ((not has_best) or best_kind != 1 or max_eL > 0.04 * S):
+                ok_q, max_eQ, sse_Q = _jit_fit_quad_span_slice(
+                    Q, ia, ib, T[ia, 0], T[ia, 1], T[ib, 0], T[ib, 1], u_buf, ctrl_c
+                )
+                if ok_q and max_eQ <= err:
+                    cost_Q = BIC_Q + sse_Q / sigma2
+                    if (not has_best) or cost_Q < best_cost:
+                        has_best = True
+                        best_cost = cost_Q
+                        best_kind = 5
+                        for r_i in range(4):
+                            best_ctrl[r_i, 0] = ctrl_c[r_i, 0]
+                            best_ctrl[r_i, 1] = ctrl_c[r_i, 1]
+
             # 3) Test Tangent-Locked Cubic Bezier 'C'
             if (not has_best) or best_kind != 1 or max_eL > 0.05 * S:
                 max_eC, sse_C = _jit_fit_cubic_span_slice(
@@ -762,7 +840,7 @@ def jit_fit_mdl_dp(
                 if max_eC <= err:
                     h1 = math.hypot(ctrl_c[1, 0] - ctrl_c[0, 0], ctrl_c[1, 1] - ctrl_c[0, 1])
                     h2 = math.hypot(ctrl_c[3, 0] - ctrl_c[2, 0], ctrl_c[3, 1] - ctrl_c[2, 1])
-                    if h1 <= 2.2 * chL + 1e-6 and h2 <= 2.2 * chL + 1e-6:
+                    if h1 <= 1.05 * chL + 1e-6 and h2 <= 1.05 * chL + 1e-6:
                         rough = _jit_cubic_curv_roughness(ctrl_c, S)
                         cost_C = BIC_C + sse_C / sigma2 + 0.15 * rough
                         if (not has_best) or cost_C < best_cost:

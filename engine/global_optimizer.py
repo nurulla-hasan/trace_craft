@@ -547,13 +547,16 @@ def optimize_global_g2(
     base_th_list = []
     base_n_list = []
     a_init = []
+    a_lo = []
     a_hi = []
 
     if closed:
         join_indices = range(M)
     else:
-        a_init.append(max(0.08 * S, float(np.hypot(*(segs[0][1] - segs[0][0])))))
-        a_hi.append(max(0.5 * S, 1.65 * float(np.hypot(*(segs[0][3] - segs[0][0])))))
+        ch0 = float(np.hypot(*(segs[0][3] - segs[0][0])))
+        a_init.append(max(0.04 * S, float(np.hypot(*(segs[0][1] - segs[0][0])))))
+        a_lo.append(min(0.04 * S, 0.25 * ch0))
+        a_hi.append(max(0.06 * S, 1.05 * ch0))
         join_indices = range(1, M)
 
     for k in join_indices:
@@ -571,27 +574,31 @@ def optimize_global_g2(
         base_n_list.append(np.array([-tm[1], tm[0]], dtype=np.float64))
         ch_prev = float(np.hypot(*(prev_seg[3] - prev_seg[0])))
         ch_next = float(np.hypot(*(next_seg[3] - next_seg[0])))
-        if closed:
-            # Ordered handle lengths per segment k: (a_k^+, a_k^-) mapped after loop for clarity
-            pass
-        else:
-            a_init.append(max(0.08 * S, float(np.hypot(*v_l))))
-            a_hi.append(max(0.5 * S, 1.65 * ch_prev))
-            a_init.append(max(0.08 * S, float(np.hypot(*v_r))))
-            a_hi.append(max(0.5 * S, 1.65 * ch_next))
+        if not closed:
+            a_init.append(max(0.04 * S, float(np.hypot(*v_l))))
+            a_lo.append(min(0.04 * S, 0.25 * ch_prev))
+            a_hi.append(max(0.06 * S, 1.05 * ch_prev))
+            a_init.append(max(0.04 * S, float(np.hypot(*v_r))))
+            a_lo.append(min(0.04 * S, 0.25 * ch_next))
+            a_hi.append(max(0.06 * S, 1.05 * ch_next))
 
     if closed:
         a_init = []
+        a_lo = []
         a_hi = []
         for k in range(M):
             ch_k = float(np.hypot(*(segs[k][3] - segs[k][0])))
-            hi_k = max(0.5 * S, 1.65 * ch_k)
-            a_init.append(max(0.08 * S, float(np.hypot(*(segs[k][1] - segs[k][0])))))
-            a_init.append(max(0.08 * S, float(np.hypot(*(segs[k][3] - segs[k][2])))))
+            lo_k = min(0.04 * S, 0.25 * ch_k)
+            hi_k = max(0.06 * S, 1.05 * ch_k)
+            a_init.append(max(lo_k, float(np.hypot(*(segs[k][1] - segs[k][0])))))
+            a_init.append(max(lo_k, float(np.hypot(*(segs[k][3] - segs[k][2])))))
+            a_lo.extend([lo_k, lo_k])
             a_hi.extend([hi_k, hi_k])
     else:
-        a_init.append(max(0.08 * S, float(np.hypot(*(segs[-1][3] - segs[-1][2])))))
-        a_hi.append(max(0.5 * S, 1.65 * float(np.hypot(*(segs[-1][3] - segs[-1][0])))))
+        chn = float(np.hypot(*(segs[-1][3] - segs[-1][0])))
+        a_init.append(max(0.04 * S, float(np.hypot(*(segs[-1][3] - segs[-1][2])))))
+        a_lo.append(min(0.04 * S, 0.25 * chn))
+        a_hi.append(max(0.06 * S, 1.05 * chn))
 
     t_start = _unit(segs[0][1] - segs[0][0])
     t_end = _unit(segs[-1][3] - segs[-1][2])
@@ -617,7 +624,7 @@ def optimize_global_g2(
         np.full(n_nodes_var, -shift_lim, dtype=np.float64),
         np.full(n_nodes_var, -0.36, dtype=np.float64),
         np.full(n_end_th, -0.10, dtype=np.float64),
-        np.full(2 * M, 0.04 * S, dtype=np.float64),
+        np.asarray(a_lo, dtype=np.float64),
     ])
     ub = np.concatenate([
         np.full(n_nodes_var, shift_lim, dtype=np.float64),
@@ -822,7 +829,8 @@ def reduce_smooth_knots(
         if max_eC <= err_lim:
             h1 = float(np.hypot(*(c_m[1] - c_m[0])))
             h2 = float(np.hypot(*(c_m[3] - c_m[2])))
-            if h1 <= 1.55 * chL and h2 <= 1.55 * chL:
+            bwd_short = (chL < 3.0 * S) and (float(t_s @ u_ch) < -0.15 or float(t_e @ u_ch) < -0.15)
+            if h1 <= 1.05 * chL + 1e-6 and h2 <= 1.05 * chL + 1e-6 and not bwd_short:
                 r1 = _cubic_curv_roughness(c1, S=S)
                 r2 = _cubic_curv_roughness(c2, S=S)
                 rm = _cubic_curv_roughness(c_m, S=S)
@@ -924,7 +932,7 @@ def optimize_smooth_run(
         return [typed_segs[0][1].copy()]
 
     Q = np.asarray(Q, dtype=np.float64)
-    smooth_kinds = ('C', 'A')
+    smooth_kinds = ('C', 'A', 'Q')
     lam_g2 = 0.42 if S >= 2.0 else 0.30
     lam_bend = 0.006 if S >= 2.0 else 0.002
     mns_eff = max_node_shift if S >= 2.0 else min(max_node_shift, 0.22)
@@ -944,28 +952,50 @@ def optimize_smooth_run(
             typed_segs = [(kind, c[::-1].copy()) for kind, c in reversed(typed_segs)]
             lock_start_tan, lock_end_tan = lock_end_tan, lock_start_tan
 
-    def _is_locked_wall(c_k: np.ndarray) -> bool:
+    def _is_locked_wall(k_idx: int, seg_list: list[tuple[str, np.ndarray]]) -> bool:
+        c_k = seg_list[k_idx][1]
         d = c_k[3] - c_k[0]
         dx = abs(float(d[0]))
         dy = abs(float(d[1]))
         chL = math.hypot(dx, dy)
-        if chL > 16.0 * S:
+        if chL > 20.0 * S:
             return True
         if chL >= 6.0 * S and min(dx, dy) <= 0.035 * chL:
+            n_lst = len(seg_list)
+            if chL <= 18.0 * S and (closed or (0 < k_idx < n_lst - 1)) and n_lst >= 3:
+                p_kd, p_c = seg_list[(k_idx - 1) % n_lst]
+                n_kd, n_c = seg_list[(k_idx + 1) % n_lst]
+                u_cur = _unit(d)
+                dot_l = float(_unit(p_c[3] - p_c[2]) @ _unit(c_k[1] - c_k[0]))
+                dot_r = float(_unit(c_k[3] - c_k[2]) @ _unit(n_c[1] - n_c[0]))
+                ch_dot_l = float(_unit(p_c[3] - p_c[0]) @ u_cur)
+                ch_dot_r = float(u_cur @ _unit(n_c[3] - n_c[0]))
+                left_smooth = (p_kd in smooth_kinds or (p_kd == 'L' and dot_l <= 0.99985)) and dot_l >= 0.975
+                right_smooth = (n_kd in smooth_kinds or (n_kd == 'L' and dot_r <= 0.99985)) and dot_r >= 0.975
+                # Unlock flat tangent apex on wide smooth curves (gentle neighbor chords <= 20 deg)
+                # while keeping corner-bounded rounded-rect walls (quarter-circle neighbor ~45 deg) locked.
+                if left_smooth and right_smooth and ch_dot_l >= 0.94 and ch_dot_r >= 0.94:
+                    return False
             return True
         return False
 
     # Promote non-locked curved 'L' micro-stubs & polygonal chord chains to 'C' so smooth curves
-    # (like curved hat brims or rounded corners) coalesce into clean arcs/G2 cubics against dense Q.
+    # (like curved hat brims, flat curve apices, or rounded corners) coalesce into clean curves against dense Q.
     n_orig = len(typed_segs)
     if n_orig >= 2:
         promoted = list(typed_segs)
-        # Case 1: short smooth 'L' stub adjacent to a smooth curve ('C' or 'A')
+        # Case 1: smooth 'L' stub or unlocked flat apex adjacent to a smooth curve ('C' / 'A' / 'Q')
         for k, (kd, c_k) in enumerate(typed_segs):
-            if kd != 'L' or _is_locked_wall(c_k):
+            if kd != 'L' or _is_locked_wall(k, typed_segs):
                 continue
             chL = float(np.hypot(*(c_k[3] - c_k[0])))
-            if chL > 8.0 * S:
+            if chL > 18.0 * S:
+                continue
+            if chL > 8.0 * S and not (
+                (0 < k < n_orig - 1 or closed)
+                and typed_segs[(k - 1) % n_orig][0] in smooth_kinds
+                and typed_segs[(k + 1) % n_orig][0] in smooth_kinds
+            ):
                 continue
             has_smooth_nbr = (k > 0 and typed_segs[k - 1][0] in smooth_kinds) or (
                 k + 1 < n_orig and typed_segs[k + 1][0] in smooth_kinds
@@ -985,11 +1015,11 @@ def optimize_smooth_run(
         k_run = 0
         while k_run < n_orig:
             kd, ck = promoted[k_run]
-            if kd != 'L' or _is_locked_wall(ck):
+            if kd != 'L' or _is_locked_wall(k_run, promoted):
                 k_run += 1
                 continue
             k_end = k_run
-            while k_end + 1 < n_orig and promoted[k_end + 1][0] == 'L' and not _is_locked_wall(promoted[k_end + 1][1]):
+            while k_end + 1 < n_orig and promoted[k_end + 1][0] == 'L' and not _is_locked_wall(k_end + 1, promoted):
                 c_a = promoted[k_end][1]
                 c_b = promoted[k_end + 1][1]
                 dot_ab = float(_unit(c_a[3] - c_a[2]) @ _unit(c_b[1] - c_b[0]))
