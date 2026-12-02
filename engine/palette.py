@@ -219,7 +219,7 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
         # while keeping rich dark-brown / dark-purple chromatic fills (e.g. #763a22 L=31.7 ch=32, #413545 L=23.6) separate.
         ch = float(np.hypot(lab_c[1], lab_c[2]))
         if is_ai:
-            return (lab_c[0] < 13.0) or (lab_c[0] < 17.5 and ch < 13.0)
+            return (lab_c[0] < 8.5) or (lab_c[0] < 17.5 and ch < 9.0)
         return (lab_c[0] < 14.0) or (lab_c[0] < 22.0 and ch > 18.0) or (lab_c[0] < 19.0 and ch < 16.0)
 
     def _merge_clusters(C, W):
@@ -251,6 +251,8 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                     if is_dark:
                         # All near-black / JPEG-chroma-bled dark ink clusters merge into ONE crisp ink!
                         thr = dark_de
+                    elif is_ai and (da_ink != db_ink) and min(W[a], W[b]) >= 400.0:
+                        thr = min(merge_de, 5.0)
                     elif neutral_mismatch:
                         thr = 5.0
                     elif min(W[a], W[b]) >= 900.0:
@@ -509,13 +511,21 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                 adj_ids = {int(u) for u, cnt in zip(u_a, c_a) if int(u) in active and cnt >= 4}
 
             cands = sorted(a for a in active if a != k and counts_k[a] > counts_k[k])
+            has_non_dark_adj = any(not is_dark_k[a] for a in adj_ids)
             pruned = False
             for ii in range(len(cands)):
                 ia = cands[ii]
                 for jj in range(ii + 1, len(cands)):
                     ib = cands[jj]
                     both_adj = (ia in adj_ids) and (ib in adj_ids)
-                    ink_adj = (bg_ring_frac < 0.20) and (((ia in adj_ids) and is_dark_k[ib]) or ((ib in adj_ids) and is_dark_k[ia]))
+                    ink_adj = (
+                        has_non_dark_adj
+                        and (bg_ring_frac < 0.20)
+                        and (
+                            ((ia in adj_ids) and (not is_dark_k[ia]) and is_dark_k[ib])
+                            or ((ib in adj_ids) and (not is_dark_k[ib]) and is_dark_k[ia])
+                        )
+                    )
                     if not (both_adj or ink_adj):
                         continue
                     ab = c_bgr_k[ib] - c_bgr_k[ia]
@@ -551,11 +561,12 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
     pal_bgr = np.zeros((K, 3), np.float32)
     pal_lab = np.zeros((K, 3), np.float32)
     cnt_l = np.zeros(K, dtype=np.int32)
-    for l in range(K):
-        m_l = seed_lbl == l
-        cnt_l[l] = int(m_l.sum())
+    is_solid_dark = [False] * K
+
+    def _sample_cluster_bgr(m_l, is_solid_dark_l):
         m_flat = m_l & flat_core
-        m_use = m_flat if int(m_flat.sum()) >= 16 else m_l
+        fc_cnt = int(m_flat.sum())
+        m_use = m_flat if fc_cnt >= 16 else m_l
         if int(m_use.sum()) >= 60:
             er = cv2.erode(m_use.astype(np.uint8), _el(2)) > 0
             if int(er.sum()) >= 20:
@@ -564,42 +575,71 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
         pix_lab = lab[m_use]
         med_lab = np.median(pix_lab, axis=0)
         ch = float(np.hypot(med_lab[1], med_lab[2]))
-        is_dk = _is_dark_ink(med_lab)
-
         med_den_bgr = np.median(pix_bgr, axis=0)
-        ai_crushed_dark = is_dk and (float(med_den_bgr.max()) < 18.0)
+        is_dk = _is_dark_ink(med_lab) and (not is_solid_dark_l)
 
         if is_dk:
             if is_ai:
-                if ai_crushed_dark and raw_4x is not None:
-                    m_raw = cv2.erode(m_use.astype(np.uint8), _el(2)) > 0
-                    pix_raw = raw_4x[m_raw if int(m_raw.sum()) >= 16 else m_use].astype(np.float32)
-                    med_raw_bgr = np.median(pix_raw, axis=0)
-                    if float(med_raw_bgr.mean()) < 60.0 and float(med_raw_bgr.max()) > float(med_den_bgr.max()) + 4.0:
-                        pal_bgr[l] = med_raw_bgr
+                p35_den_bgr = np.percentile(pix_bgr, 35, axis=0)
+                if float(p35_den_bgr.max()) < 18.0:
+                    if float(med_den_bgr.max()) >= 18.0:
+                        bgr_out = 0.65 * med_den_bgr + 0.35 * p35_den_bgr
+                    elif raw_4x is not None:
+                        m_raw = cv2.erode(m_use.astype(np.uint8), _el(2)) > 0
+                        pix_raw = raw_4x[m_raw if int(m_raw.sum()) >= 16 else m_use].astype(np.float32)
+                        med_raw_bgr = np.median(pix_raw, axis=0)
+                        if float(med_raw_bgr.mean()) < 60.0 and float(med_raw_bgr.max()) > float(med_den_bgr.max()) + 4.0:
+                            bgr_out = med_raw_bgr
+                        else:
+                            bgr_out = p35_den_bgr
                     else:
-                        pal_bgr[l] = np.percentile(pix_bgr, 35, axis=0)
+                        bgr_out = p35_den_bgr
                 else:
-                    pal_bgr[l] = np.percentile(pix_bgr, 35, axis=0)
+                    bgr_out = p35_den_bgr
             else:
-                pal_bgr[l] = np.percentile(den[m_l].astype(np.float32), 10, axis=0)
+                bgr_out = np.percentile(den[m_l].astype(np.float32), 10, axis=0)
         elif med_lab[0] > 94.0 and ch < 5.0 and float(np.percentile(np.abs(pix_bgr - 255.0).max(axis=1), 25)) < 12.0:
-            pal_bgr[l] = np.array([255.0, 255.0, 255.0], np.float32)
+            bgr_out = np.array([255.0, 255.0, 255.0], np.float32)
         else:
-            pal_bgr[l] = med_den_bgr
-        pal_lab[l] = bgr_to_lab_f32(pal_bgr[l].reshape(1, 1, 3).clip(0, 255).astype(np.uint8))[0, 0]
+            bgr_out = med_den_bgr
+        lab_out = bgr_to_lab_f32(bgr_out.reshape(1, 1, 3).clip(0, 255).astype(np.uint8))[0, 0]
+        return bgr_out, lab_out
+
+    for l in range(K):
+        m_l = seed_lbl == l
+        cnt_l[l] = int(m_l.sum())
+        m_flat = m_l & flat_core
+        fc_cnt = int(m_flat.sum())
+        m_use_chk = m_flat if fc_cnt >= 16 else m_l
+        med_lab_chk = np.median(lab[m_use_chk], axis=0)
+        ch_chk = float(np.hypot(med_lab_chk[1], med_lab_chk[2]))
+        is_solid_dark_l = False
+        if is_ai and fc_cnt >= 1200 and 7.5 <= float(med_lab_chk[0]) < 20.0 and ch_chk >= 7.5:
+            ys_m, xs_m = np.where(m_l)
+            if ys_m.size:
+                y0_m, y1_m = int(ys_m.min()), int(ys_m.max()) + 1
+                x0_m, x1_m = int(xs_m.min()), int(xs_m.max()) + 1
+                sub_m_l = np.pad(m_l[y0_m:y1_m, x0_m:x1_m], 1, mode="constant", constant_values=False)
+                d_m_l = _edt(sub_m_l)
+                p90_l = float(np.percentile(d_m_l[sub_m_l], 90))
+                is_solid_dark_l = p90_l >= 5.5
+        is_solid_dark[l] = is_solid_dark_l
+        pal_bgr[l], pal_lab[l] = _sample_cluster_bgr(m_l, is_solid_dark_l)
 
     # Final dedup pass in CIE94
     used = []
+    absorbed_any = []
     final_remap = np.arange(K, dtype=np.int32)
     for l in range(K):
-        is_dl = _is_dark_ink(pal_lab[l])
+        is_dl = _is_dark_ink(pal_lab[l]) and (not is_solid_dark[l])
         matched = -1
         for ui, u in enumerate(used):
-            is_du = _is_dark_ink(pal_lab[u])
+            is_du = _is_dark_ink(pal_lab[u]) and (not is_solid_dark[u])
             de = float(delta_e94(pal_lab[l], pal_lab[u]))
             if is_dl and is_du:
                 dedup_thr = dark_de * 0.85
+            elif (is_solid_dark[l] and is_du) or (is_solid_dark[u] and is_dl):
+                dedup_thr = 3.5
             elif int(cnt_l[l]) >= 900 and int(cnt_l[u]) >= 900:
                 dedup_thr = min(merge_de * 0.75, 4.9)
             else:
@@ -609,13 +649,18 @@ def build_adaptive_palette(den, lab, flat_core, ridge, merge_de=8.5, dark_de=15.
                 break
         if matched >= 0:
             final_remap[l] = matched
+            absorbed_any[matched] = True
         else:
             final_remap[l] = len(used)
             used.append(l)
+            absorbed_any.append(False)
 
     if len(used) < K:
         seed_lbl = np.where(seed_lbl >= 0, final_remap[np.clip(seed_lbl, 0, None)], -1)
         pal_bgr = pal_bgr[used]
+        for ui, u in enumerate(used):
+            if absorbed_any[ui] and _is_dark_ink(pal_lab[u]) and (not is_solid_dark[u]):
+                pal_bgr[ui], _ = _sample_cluster_bgr(seed_lbl == ui, False)
 
     if len(pal_bgr) >= 2:
         diff_den = np.abs(den.astype(np.int32) - 255).max(axis=2)

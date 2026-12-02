@@ -200,9 +200,12 @@ def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, 
     if not hexes:
         return _resolve_seam_tokens(svg), {}
     seam_pairs = set()
+    seam_adj = {}
     for c1, c2 in re.findall(r'stroke="SEAM:(#[0-9a-fA-F]{6}):(#[0-9a-fA-F]{6})"', svg):
         h1, h2 = c1.lower(), c2.lower()
         seam_pairs.add((h1, h2) if h1 <= h2 else (h2, h1))
+        seam_adj.setdefault(h1, set()).add(h2)
+        seam_adj.setdefault(h2, set()).add(h1)
     bgr_u8 = np.array([[int(h[i:i + 2], 16) for i in (5, 3, 1)] for h in hexes], np.uint8)
     rgbf = bgr_u8[:, ::-1].astype(float)
     lab = SEG.bgr_to_lab_f32(bgr_u8.reshape(-1, 1, 3)).reshape(-1, 3)
@@ -224,7 +227,16 @@ def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, 
             d_rgb = float(np.linalg.norm(ci_rgb - r_rgb))
             d_de = float(np.linalg.norm(li - rl))
             if de_tol >= 6.0 and ink_i and ink_r:
-                t_de, t_rgb = 23.0, 80.0
+                pair_key = (h, rh) if h <= rh else (rh, h)
+                shares_dark_seam = (pair_key in seam_pairs) or any(
+                    cmap.get(nb, nb) == rh for nb in seam_adj.get(h, ())
+                )
+                if shares_dark_seam and max(chi, rch) >= 8.0 and (abs(float(li[0] - rl[0])) >= 4.0 or abs(chi - rch) >= 4.0):
+                    continue
+                if float(li[0]) >= 8.0 and chi >= 8.0 and float(rl[0]) >= 8.0 and rch >= 8.0:
+                    t_de, t_rgb = dark_de, dark_rgb
+                else:
+                    t_de, t_rgb = 23.0, 80.0
             elif ink_i or ink_r or min(float(li[0]), float(rl[0])) < 24.0:
                 if (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
                     continue

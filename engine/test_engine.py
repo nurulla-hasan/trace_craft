@@ -1677,6 +1677,122 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
         self.assertEqual(cmap["#eb8512"], "#ff7a0e", f"Expected CIE94 sheet consolidation of same-hue saturated fills, got {cmap}")
 
+    def test_phase11a_dark_body_fill_survives_separate_from_outline(self) -> None:
+        from . import segment as SEG, palette as PAL
+
+        # 96x96 1x crop: cream head (#f9ebd1) + large dark plum jumpsuit (#29161d)
+        # surrounded by thin 3px dark outline (#080001) on white background.
+        crop_bgr = np.full((96, 96, 3), 255, dtype=np.uint8)
+        crop_bgr[12:84, 18:78] = (1, 0, 8)         # #080001 outline
+        crop_bgr[15:42, 21:75] = (209, 235, 249)   # #f9ebd1 cream
+        crop_bgr[45:81, 21:75] = (29, 22, 41)      # #29161d dark plum jumpsuit
+        up_4x = cv2.resize(crop_bgr, (384, 384), interpolation=cv2.INTER_NEAREST)
+
+        L_map, pal_bgr, _, _ = SEG.segment_sticker(crop_bgr, up_4x=up_4x)
+        surviving_labs = []
+        for i, bgr in enumerate(pal_bgr):
+            if int((L_map == i).sum()) >= 400:
+                lv = PAL.bgr_to_lab_f32(np.asarray(bgr, dtype=np.uint8).reshape(1, 1, 3))[0, 0]
+                surviving_labs.append((float(lv[0]), float(np.hypot(lv[1], lv[2])), bgr.tolist()))
+
+        self.assertGreaterEqual(len(surviving_labs), 3, f"Expected >=3 distinct fills, got {surviving_labs}")
+        self.assertTrue(any(L < 6.5 for L, _, _ in surviving_labs), f"Missing dark outline: {surviving_labs}")
+        self.assertTrue(any(7.5 <= L <= 15.0 and ch >= 7.5 for L, ch, _ in surviving_labs), f"Dark plum fill collapsed into outline: {surviving_labs}")
+        self.assertTrue(any(L > 85.0 for L, _, _ in surviving_labs), f"Missing cream fill: {surviving_labs}")
+
+    def test_phase11a_consolidate_colors_lab_dark_seam_guard(self) -> None:
+        from . import build_planar as BP
+
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'
+            '<path stroke="SEAM:#14080a:#29161d" fill="none" d="M0 0L10 0"/>'
+            '<path stroke="SEAM:#150909:#27151b" fill="none" d="M10 0L20 0"/>'
+            '<path stroke="SEAM:#14080a:#341417" fill="none" d="M20 0L30 0"/>'
+            '<path fill="#14080a" d="M0 0"/>'
+            '<path fill="#150909" d="M1 0"/>'
+            '<path fill="#29161d" d="M2 0"/>'
+            '<path fill="#341417" d="M3 0"/>'
+            '<path fill="#27151b" d="M4 0"/>'
+            '</svg>'
+        )
+        regions = [
+            ("#14080a", 50000),
+            ("#150909", 8000),
+            ("#29161d", 4000),
+            ("#341417", 3500),
+            ("#27151b", 3000),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#150909"], "#14080a", f"Cross-sticker outlines should unify: {cmap}")
+        self.assertEqual(cmap["#29161d"], "#29161d", f"Plum should stay separate from outline: {cmap}")
+        self.assertEqual(cmap["#27151b"], "#29161d", f"Second plum should unify with #29161d, not #14080a: {cmap}")
+        self.assertEqual(cmap["#341417"], "#341417", f"Burgundy should stay separate: {cmap}")
+
+    def test_phase11a_enclosed_dark_highlight_not_pruned_by_ink_adj(self) -> None:
+        from . import palette as PAL
+
+        H, W = 160, 160
+        den = np.full((H, W, 3), 255, dtype=np.uint8)
+        mask = np.zeros((H, W), dtype=bool)
+        mask[12:148, 12:148] = True
+        den[16:72, 16:144] = (209, 236, 248)   # #f8ecd1 cream
+        den[72:144, 16:144] = (5, 4, 10)       # #0a0405 dark ink
+        den[102:110, 60:100] = (102, 100, 108) # #6c6466 enclosed mid-grey highlight
+
+        lab = PAL.bgr_to_lab_f32(den)
+        fc = np.zeros((H, W), dtype=bool)
+        fc[18:70, 18:142] = True
+        fc[74:142, 18:142] = True
+        fc[102:110, 60:100] = True
+        ridge = np.zeros((H, W), dtype=bool)
+
+        _, pal_bgr = PAL.build_adaptive_palette(
+            den, lab, fc, ridge, merge_de=8.0, dark_de=15.5, comp_de=10.0, comp_min=14, is_ai=True, mask=mask
+        )
+        self.assertEqual(len(pal_bgr), 3, f"Expected enclosed #6c6466 highlight preserved, got {pal_bgr.tolist()}")
+        grey = np.array([102.0, 100.0, 108.0], dtype=np.float32)
+        self.assertTrue(
+            any(float(np.linalg.norm(c.astype(np.float32) - grey)) < 20.0 for c in pal_bgr),
+            f"Enclosed #6c6466 missing from {pal_bgr.tolist()}",
+        )
+
+    def test_phase11a_p35_crushed_dark_outline_never_emits_pure_black(self) -> None:
+        from . import palette as PAL
+
+        # 160x160 4x image: cream fill + dark outline where 40% of outline pixels in `den` are
+        # AI-crushed (0,0,0) and 60% are warm espresso (10,17,31), so med_den=[10,17,31] (max>=18)
+        # while p35_den=[0,0,0]. Raw 1x has warm espresso (20,22,36) throughout.
+        H, W = 160, 160
+        den = np.full((H, W, 3), 255, dtype=np.uint8)
+        raw_4x = np.full((H, W, 3), 255, dtype=np.uint8)
+        mask = np.zeros((H, W), dtype=bool)
+        mask[12:148, 12:148] = True
+
+        den[16:72, 16:144] = (209, 236, 248)
+        raw_4x[16:72, 16:144] = (209, 236, 248)
+
+        # Outline band rows 72..144 (72*128 = 9216 px): bottom 40% crushed black, top 60% espresso
+        den[72:144, 16:144] = (10, 17, 31)
+        den[115:144, 16:144] = (0, 0, 0)
+        raw_4x[72:144, 16:144] = (20, 22, 36)
+
+        lab = PAL.bgr_to_lab_f32(den)
+        fc = np.zeros((H, W), dtype=bool)
+        fc[18:70, 18:142] = True
+        fc[74:142, 18:142] = True
+        ridge = np.zeros((H, W), dtype=bool)
+
+        _, pal_bgr = PAL.build_adaptive_palette(
+            den, lab, fc, ridge, merge_de=8.0, dark_de=15.5, comp_de=10.0, comp_min=14, is_ai=True, mask=mask, raw_4x=raw_4x
+        )
+        lumas = 0.114 * pal_bgr[:, 0] + 0.587 * pal_bgr[:, 1] + 0.299 * pal_bgr[:, 2]
+        dark_bgr = pal_bgr[int(np.argmin(lumas))]
+        self.assertGreaterEqual(
+            float(dark_bgr.max()),
+            12.0,
+            f"AI-crushed p35 emitted pure black dark_bgr={dark_bgr.tolist()} from pal={pal_bgr.tolist()}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
