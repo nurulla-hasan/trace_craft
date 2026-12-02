@@ -1079,6 +1079,13 @@ def _fit_curved_gap(G_raw, p_start, p_end, u_prev, u_next, sm_c, md_c, err_c, S,
         G = BF.taubin(G, sm_g, False, max_dev=md_c)
         G[0] = p_start
         G[-1] = p_end
+    ch_g = G[-1] - G[0]
+    chL_g = float(np.hypot(ch_g[0], ch_g[1]))
+    if len(G) < 8 and chL_g > 1e-6:
+        nn_g = np.array([-ch_g[1], ch_g[0]], dtype=np.float64) / chL_g
+        max_perp_g = float(np.abs((G - G[0]) @ nn_g).max())
+        if chL_g <= 1.6 * S and max_perp_g <= 0.12 * S:
+            return [np.array([G[0], G[0] + ch_g / 3.0, G[0] + 2.0 * ch_g / 3.0, G[-1]], dtype=np.float64)]
     k_t = min(3, len(G) - 1)
     ta_nat = _unit(G[k_t] - G[0])
     tb_nat = _unit(G[-1 - k_t] - G[-1])
@@ -1093,7 +1100,32 @@ def _fit_curved_gap(G_raw, p_start, p_end, u_prev, u_next, sm_c, md_c, err_c, S,
             polish_g2=True, fair_weight=fw, max_node_shift=mns,
             closed=False, lock_start_tan=lock_s, lock_end_tan=lock_e,
         )
-    return BF.fit_cubic(G, ta, tb, err_c)
+    segs = BF.fit_cubic(G, ta, tb, err_c)
+    out_segs = []
+    for c in segs:
+        dc = c[3] - c[0]
+        Lc = float(np.hypot(dc[0], dc[1]))
+        if 1e-6 < Lc < 2.5 * S:
+            uc = dc / Lc
+            p1_proj = float((c[1] - c[0]) @ uc)
+            p2_proj = float((c[3] - c[2]) @ uc)
+            if p1_proj < -0.05 * Lc or p2_proj < -0.05 * Lc:
+                out_segs.append(np.array([c[0], c[0] + dc / 3.0, c[0] + 2.0 * dc / 3.0, c[3]], dtype=np.float64))
+                continue
+            if p1_proj + p2_proj > 1.05 * Lc:
+                h1 = float(np.hypot(*(c[1] - c[0])))
+                h2 = float(np.hypot(*(c[3] - c[2])))
+                max_h = max(h1, h2)
+                if max_h > 0.45 * Lc:
+                    sc = (0.45 * Lc) / max_h
+                    c = np.array([
+                        c[0],
+                        c[0] + sc * (c[1] - c[0]),
+                        c[3] + sc * (c[2] - c[3]),
+                        c[3],
+                    ], dtype=np.float64)
+        out_segs.append(c)
+    return out_segs
 
 
 def _fallback_smooth_fit(Q_w, sm_c, md_c, err_c, S, lt_eff, at_eff, fair_weight, max_node_shift, closed_loop):

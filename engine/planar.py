@@ -50,7 +50,7 @@ def _is_line_seg(s, S=4):
     if L < 1e-6:
         return True
     nn = np.array([-d[1], d[0]], dtype=np.float64) / L
-    return max(abs(float((s[1] - s[0]) @ nn)), abs(float((s[2] - s[0]) @ nn))) <= 0.06 * S
+    return max(abs(float((s[1] - s[0]) @ nn)), abs(float((s[2] - s[0]) @ nn))) <= 0.080 * S
 
 def _merge_collinear_line_segs(segs, S=4, closed=False):
     """Collapse consecutive micro-stepped straight line cubics onto one exact single straight cubic."""
@@ -72,20 +72,41 @@ def _merge_collinear_line_segs(segs, S=4, closed=False):
         else:
             dev_lim = min(0.68 * S, 0.010 * L_tot)
             cos_lim = math.cos(math.radians(6.5))
+        d_first = run[0][3] - run[0][0]
+        d_last = run[-1][3] - run[-1][0]
+        l_first = float(np.hypot(d_first[0], d_first[1]))
+        l_last = float(np.hypot(d_last[0], d_last[1]))
+        both_parallel_hv = (
+            l_first >= 6.0 * S
+            and l_last >= 6.0 * S
+            and (
+                (abs(float(d_first[1])) < 1e-4 and abs(float(d_last[1])) < 1e-4 and abs(float(p1[1] - p0[1])) <= 0.22 * S)
+                or (abs(float(d_first[0])) < 1e-4 and abs(float(d_last[0])) < 1e-4 and abs(float(p1[0] - p0[0])) <= 0.22 * S)
+            )
+        )
+        cos_3_5 = math.cos(math.radians(3.5))
+        n_long6 = sum(1 for sk in run if float(np.hypot(*(sk[3] - sk[0]))) >= 6.0 * S)
+        all_aligned_3_5 = (15.0 * S <= L_tot < 45.0 * S) and (n_long6 >= 2)
         for sk in run:
             dk = sk[3] - sk[0]
             Lk = float(np.hypot(dk[0], dk[1]))
             if Lk > 1e-6 and float(dk @ u) <= 0.0:
                 return False
-            if Lk >= 2.0 * S and float((dk / Lk) @ u) < cos_lim:
-                return False
+            if Lk >= 2.0 * S:
+                dot_u = float((dk / Lk) @ u)
+                if dot_u < cos_lim:
+                    return False
+                if all_aligned_3_5 and dot_u < cos_3_5:
+                    all_aligned_3_5 = False
             if 1.0 * S <= Lk < 2.0 * S and float((dk / Lk) @ u) < math.cos(math.radians(10.0)):
                 return False
-            if Lk >= 8.0 * S:
+            if Lk >= 8.0 * S and not both_parallel_hv:
                 if abs(float(dk[1])) < 1e-4 and (abs(float(p0[1] - sk[0, 1])) > 0.08 * S or abs(float(p1[1] - sk[0, 1])) > 0.08 * S):
                     return False
                 if abs(float(dk[0])) < 1e-4 and (abs(float(p0[0] - sk[0, 0])) > 0.08 * S or abs(float(p1[0] - sk[0, 0])) > 0.08 * S):
                     return False
+        if all_aligned_3_5:
+            dev_lim = max(dev_lim, 0.265 * S)
         for sk in run[:-1]:
             if abs(float((sk[3] - p0) @ nn)) > dev_lim:
                 return False
@@ -121,6 +142,69 @@ def _merge_collinear_line_segs(segs, S=4, closed=False):
             d = p1 - p0
             out[0] = np.array([p0, p0 + d / 3.0, p0 + 2.0 * d / 3.0, p1], dtype=np.float64)
             out.pop()
+    return out
+
+
+def _try_absorb_end_notch(stub, long_seg, stub_first, S=4):
+    """Absorb a tiny T-junction end notch into an adjacent long straight segment keeping endpoints exact."""
+    d_stub = stub[3] - stub[0]
+    d_long = long_seg[3] - long_seg[0]
+    L_stub = float(np.hypot(d_stub[0], d_stub[1]))
+    L_long = float(np.hypot(d_long[0], d_long[1]))
+    if not (1e-6 < L_stub <= 2.5 * S and L_long >= 6.0 * S and L_stub < 0.25 * L_long):
+        return None
+    if not _is_line_seg(long_seg, S):
+        return None
+    u_long = d_long / L_long
+    if float(d_stub @ u_long) < 0.85 * L_stub:
+        return None
+    if L_long >= 8.0 * S:
+        p_outer = stub[0] if stub_first else stub[3]
+        if abs(float(d_long[1])) < 1e-4 and abs(float(p_outer[1] - long_seg[0, 1])) > 0.08 * S:
+            return None
+        if abs(float(d_long[0])) < 1e-4 and abs(float(p_outer[0] - long_seg[0, 0])) > 0.08 * S:
+            return None
+    p0 = stub[0] if stub_first else long_seg[0]
+    p1 = long_seg[3] if stub_first else stub[3]
+    p_mid = stub[3] if stub_first else long_seg[3]
+    d_c = p1 - p0
+    Lc = float(np.hypot(d_c[0], d_c[1]))
+    if Lc < 1e-6:
+        return None
+    n_c = np.array([-d_c[1], d_c[0]], dtype=np.float64) / Lc
+    if abs(float((p_mid - p0) @ n_c)) > 0.25 * S:
+        return None
+    pts_s = BF._bez(stub, np.array([0.25, 0.5, 0.75], dtype=np.float64))
+    if float(np.abs((pts_s - p0) @ n_c).max()) > 0.35 * S:
+        return None
+    return np.array([p0, p0 + d_c / 3.0, p0 + 2.0 * d_c / 3.0, p1], dtype=np.float64)
+
+
+def _cleanup_open_end_notches(segs, S=4):
+    """Collapse short end micro-notches onto flanking long straight segments on open T-junction chains."""
+    if not segs or len(segs) < 2:
+        return segs
+    out = list(segs)
+    if len(out) == 2:
+        l0 = float(np.hypot(*(out[0][3] - out[0][0])))
+        l1 = float(np.hypot(*(out[1][3] - out[1][0])))
+        if l0 < l1:
+            merged = _try_absorb_end_notch(out[0], out[1], True, S=S)
+            return [merged] if merged is not None else out
+        if l1 < l0:
+            merged = _try_absorb_end_notch(out[1], out[0], False, S=S)
+            return [merged] if merged is not None else out
+        return out
+    while len(out) >= 2:
+        merged = _try_absorb_end_notch(out[0], out[1], True, S=S)
+        if merged is None:
+            break
+        out[:2] = [merged]
+    while len(out) >= 2:
+        merged = _try_absorb_end_notch(out[-1], out[-2], False, S=S)
+        if merged is None:
+            break
+        out[-2:] = [merged]
     return out
 
 def _select_corners(n, ang, ang_m, lk_set, corner_deg, win=3, closed=False):
@@ -238,6 +322,9 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
             else:
                 segs += BF.fit_hybrid(Q, ta, tb, err_q, S=S) if len(Q) >= 16 else BF.fit_cubic(Q, ta, tb, err_q)
     segs = _merge_collinear_line_segs(segs, S=S, closed=False)
+    if mdl_solver and len(segs) >= 2:
+        segs = _cleanup_open_end_notches(segs, S=S)
+        segs = _merge_collinear_line_segs(segs, S=S, closed=False)
     if mdl_solver and len(segs) >= 3:
         segs = CS.snap_hv_open_segs(segs, S=S, angle_deg=1.8, min_len=4.0, line_tol=max(lt_eff, 0.16))
     return segs

@@ -1793,6 +1793,112 @@ class TestTraceCraftEngineV4(unittest.TestCase):
             f"AI-crushed p35 emitted pure black dark_bgr={dark_bgr.tolist()} from pal={pal_bgr.tolist()}",
         )
 
+    def test_phase11b_tilted_long_lines_and_parallel_hv_jog_merge(self) -> None:
+        from . import planar as PL
+
+        S = 4.0
+
+        def _line_cubic(a, b):
+            a = np.asarray(a, dtype=np.float64)
+            b = np.asarray(b, dtype=np.float64)
+            d = b - a
+            return np.array([a, a + d / 3.0, a + 2.0 * d / 3.0, b], dtype=np.float64)
+
+        # (a) Tilted long ridges from Candy #20 + near-line entry stub (dev=0.073*S <= 0.115*S)
+        p_pre = np.array([-0.68 * S, -2.35 * S], dtype=np.float64)
+        p0 = np.array([0.0, 0.0], dtype=np.float64)
+        p1 = np.array([3.06 * S, 9.56 * S], dtype=np.float64)
+        p2 = np.array([6.33 * S, 21.63 * S], dtype=np.float64)
+        d_pre = p0 - p_pre
+        n_pre = np.array([-d_pre[1], d_pre[0]], dtype=np.float64) / float(np.hypot(*d_pre))
+        c_pre = np.array([
+            p_pre,
+            p_pre + d_pre / 3.0 + 0.073 * S * n_pre,
+            p_pre + 2.0 * d_pre / 3.0 + 0.073 * S * n_pre,
+            p0,
+        ], dtype=np.float64)
+        merged = PL._merge_collinear_line_segs([c_pre, _line_cubic(p0, p1), _line_cubic(p1, p2)], S=S, closed=False)
+        self.assertEqual(len(merged), 1, f"Expected 3 collinear tilted ridges merged into 1, got {len(merged)}")
+        self.assertLess(float(np.hypot(*(merged[0][0] - p_pre))), 1e-6)
+        self.assertLess(float(np.hypot(*(merged[0][3] - p2))), 1e-6)
+
+        # (b) Two parallel exact vertical walls separated by 0.18*S jog (Candy #20 [15] geometry)
+        v0 = np.array([0.0, 0.0], dtype=np.float64)
+        v1 = np.array([0.0, -7.99 * S], dtype=np.float64)
+        v2 = np.array([-0.18 * S, -9.00 * S], dtype=np.float64)
+        v3 = np.array([-0.18 * S, -23.71 * S], dtype=np.float64)
+        merged_v = PL._merge_collinear_line_segs(
+            [_line_cubic(v0, v1), _line_cubic(v1, v2), _line_cubic(v2, v3)], S=S, closed=False
+        )
+        self.assertEqual(len(merged_v), 1, f"Expected parallel V walls with 0.18*S jog merged into 1, got {len(merged_v)}")
+        self.assertLess(float(np.hypot(*(merged_v[0][0] - v0))), 1e-6)
+        self.assertLess(float(np.hypot(*(merged_v[0][3] - v3))), 1e-6)
+
+    def test_phase11b_short_gap_no_zigzag_handle_loop(self) -> None:
+        from . import curve_solver as CS
+
+        S = 4.0
+        # Exact Candy #20 Ridge 11 end gap geometry: ~1.0*S gap with mismatched flanking tangent u_prev
+        G_raw = np.array(
+            [[0.0, 0.0], [0.02, 0.25], [0.06, 0.50], [0.02, 0.78], [-0.15, 0.93]],
+            dtype=np.float64,
+        ) * S
+        u_prev = np.array([0.082, 0.997], dtype=np.float64)
+        u_prev /= float(np.hypot(*u_prev))
+        segs = CS._fit_curved_gap(
+            G_raw, G_raw[0].copy(), G_raw[-1].copy(), u_prev, None,
+            sm_c=12, md_c=0.85, err_c=0.95, S=S, lt_eff=0.10, at_eff=0.14, fw=0.08, mns=0.24,
+        )
+        for c in segs:
+            d = c[3] - c[0]
+            L = float(np.hypot(*d))
+            u = d / max(L, 1e-9)
+            nn = np.array([-u[1], u[0]], dtype=np.float64)
+            p1_proj = float((c[1] - c[0]) @ u)
+            p2_proj = float((c[3] - c[2]) @ u)
+            dev = max(abs(float((c[1] - c[0]) @ nn)), abs(float((c[2] - c[0]) @ nn)))
+            self.assertLessEqual(p1_proj + p2_proj, 1.15 * L + 1e-6, f"Zig-zag handle overshoot: {p1_proj}+{p2_proj} > 1.15*{L}")
+            self.assertLessEqual(dev, 0.12 * S, f"Expected straight gap instead of zig-zag cubic, got dev={dev/S:.3f}*S")
+
+    def test_phase11b_open_end_tjunction_micro_notch_cleanup(self) -> None:
+        from . import planar as PL
+
+        S = 4.0
+
+        def _line_cubic(a, b):
+            a = np.asarray(a, dtype=np.float64)
+            b = np.asarray(b, dtype=np.float64)
+            d = b - a
+            return np.array([a, a + d / 3.0, a + 2.0 * d / 3.0, b], dtype=np.float64)
+
+        # Case A: long straight + 0.94*S end notch (Candy #20 Ridge 11)
+        a0 = np.array([0.0, 0.0], dtype=np.float64)
+        a1 = np.array([2.15 * S, 26.07 * S], dtype=np.float64)
+        a2 = np.array([2.00 * S, 27.00 * S], dtype=np.float64)
+        out_a = PL._cleanup_open_end_notches([_line_cubic(a0, a1), _line_cubic(a1, a2)], S=S)
+        self.assertEqual(len(out_a), 1, f"Case A should merge end notch, got {len(out_a)}")
+        self.assertLess(float(np.hypot(*(out_a[0][0] - a0))), 1e-6)
+        self.assertLess(float(np.hypot(*(out_a[0][3] - a2))), 1e-6)
+
+        # Case B: 2.06*S curved start notch + long straight (Candy #20 Ridge 9)
+        b0 = np.array([0.0, 0.0], dtype=np.float64)
+        b1 = np.array([0.16 * S, 2.06 * S], dtype=np.float64)
+        b2 = np.array([1.78 * S, 22.24 * S], dtype=np.float64)
+        d_b = b1 - b0
+        n_b = np.array([-d_b[1], d_b[0]], dtype=np.float64) / float(np.hypot(*d_b))
+        c_b0 = np.array([b0, b0 + d_b / 3.0 + 0.22 * S * n_b, b0 + 2.0 * d_b / 3.0 + 0.15 * S * n_b, b1], dtype=np.float64)
+        out_b = PL._cleanup_open_end_notches([c_b0, _line_cubic(b1, b2)], S=S)
+        self.assertEqual(len(out_b), 1, f"Case B should merge start curved notch, got {len(out_b)}")
+        self.assertLess(float(np.hypot(*(out_b[0][0] - b0))), 1e-6)
+        self.assertLess(float(np.hypot(*(out_b[0][3] - b2))), 1e-6)
+
+        # Case C: exact H wall + 1.46*S corner-entry stub (Candy #13 guard) MUST stay separate
+        c0 = np.array([0.0, 0.0], dtype=np.float64)
+        c1 = np.array([-61.5 * S, 0.0], dtype=np.float64)
+        c2 = np.array([-62.92 * S, 0.32 * S], dtype=np.float64)
+        out_c = PL._cleanup_open_end_notches([_line_cubic(c0, c1), _line_cubic(c1, c2)], S=S)
+        self.assertEqual(len(out_c), 2, "Exact H wall + corner-entry stub must NOT be absorbed")
+
 
 if __name__ == "__main__":
     unittest.main()
