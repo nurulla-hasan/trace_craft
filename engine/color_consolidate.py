@@ -369,7 +369,7 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                     matched = False
                     if a_r < 1200 and ic_r <= 3:
                         matched = (d94 < 11.2 and d_rgb < 68.0 and dL <= 8.2 and hue_ok_tiny)
-                    if (not matched) and a_r < 4160 and ic_r <= 3:
+                    if (not matched) and (not co) and a_r < 4160 and ic_r <= 3:
                         matched = (d94 < 11.2 and d_rgb < 50.0 and dL <= 8.2 and hue_ok_tiny)
                     if (not matched) and (not co) and a_r < 12800 and ic_r <= 3:
                         hue_ok_med = (min(ch_r, rch) < 12.0) or (dh <= 18.0) or (d_rgb < 22.0 and dh <= 26.0)

@@ -2190,15 +2190,16 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         )
         self.assertEqual(len(pal_dedup), 2, f"Compact chromatic dark fill collapsed into outline during dedup: {pal_dedup}")
 
-    def test_phase12a_sheet_palette_snaps_medium_body_fill_and_guards_crimson_hue(self) -> None:
+    def test_phase13_sheet_palette_protects_medium_body_fill_and_guards_crimson_hue(self) -> None:
         from . import palette as PAL
 
         den = np.full((140, 140, 3), 255, np.uint8)
         mask = np.zeros((140, 140), dtype=bool)
         den[10:130, 10:130] = (12, 11, 21)         # dark outline (BGR)
         mask[10:130, 10:130] = True
-        den[16:104, 16:104] = (52, 134, 224)       # ~7744 4x-px medium body fill, slightly drifted from sh_orange
-        den[84:124, 84:124] = (39, 72, 224)        # ~1600 4x-px deep crimson #e04827
+        den[16:104, 16:104] = (52, 134, 224)       # ~7744 4x-px medium body fill (>= 4800, protected pre-unmix)
+        den[84:124, 84:124] = (39, 72, 224)        # ~1600 4x-px deep crimson #e04827 (red/orange hue guard)
+        den[18:54, 86:122] = (72, 206, 126)        # ~1296 4x-px drifted green accent (< 2000, snaps cleanly)
 
         lab = PAL.bgr_to_lab_f32(den)
         flat_core = np.zeros((140, 140), dtype=bool)
@@ -2206,8 +2207,9 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         ridge = np.zeros((140, 140), dtype=bool)
 
         sh_bgr = np.array([
-            [48.0, 138.0, 232.0],   # sh_orange (close to drifted medium body fill)
-            [38.0, 112.0, 238.0],   # orange-red >10 deg hue away from deep crimson
+            [48.0, 138.0, 232.0],   # sh_orange (close to protected >=4800 body fill)
+            [38.0, 112.0, 238.0],   # orange-red >8.5 deg hue away from deep crimson
+            [68.0, 203.0, 121.0],   # sh_green (close to <2000 green accent)
         ], dtype=np.float32)
         sh_lab = PAL.bgr_to_lab_f32(sh_bgr.reshape(-1, 1, 3).astype(np.uint8)).reshape(-1, 3)
 
@@ -2215,10 +2217,12 @@ class TestTraceCraftEngineV4(unittest.TestCase):
             den, lab, flat_core, ridge, merge_de=8.0, dark_de=15.5, comp_de=10.0, comp_min=14,
             is_ai=True, mask=mask, raw_4x=den.copy(), sheet_palette=(sh_bgr, sh_lab),
         )
-        d_orange = float(np.linalg.norm(pal_bgr.astype(np.float32) - sh_bgr[0], axis=1).min())
-        self.assertLessEqual(d_orange, 2.5, f"Medium body fill (~7744 px) should snap to sh_orange: {pal_bgr.tolist()}")
+        d_orange_orig = float(np.linalg.norm(pal_bgr.astype(np.float32) - np.array([52.0, 134.0, 224.0]), axis=1).min())
+        self.assertLessEqual(d_orange_orig, 2.0, f"Medium body fill (>=4800 px) drifted prematurely: {pal_bgr.tolist()}")
         d_crim = float(np.linalg.norm(pal_bgr.astype(np.float32) - np.array([39.0, 72.0, 224.0]), axis=1).min())
         self.assertLessEqual(d_crim, 3.0, f"Deep crimson drifted across >8.5deg hue guard: {pal_bgr.tolist()}")
+        d_green_sh = float(np.linalg.norm(pal_bgr.astype(np.float32) - sh_bgr[2], axis=1).min())
+        self.assertLessEqual(d_green_sh, 2.5, f"Small drifted accent (<2000 px) failed to snap to sh_green: {pal_bgr.tolist()}")
 
     def test_phase12a_cross_icon_stray_consolidation_merges_strays_preserves_seams_and_same_icon(self) -> None:
         from . import build_planar as BP
@@ -2227,26 +2231,29 @@ class TestTraceCraftEngineV4(unittest.TestCase):
             '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'
             '<g id="icon-01"><path fill="#fa5361" d="M0 0"/><path fill="#a6e773" d="M1 0"/><path fill="#e8a96a" d="M2 0"/></g>'
             '<g id="icon-02"><path fill="#fa5361" d="M0 0"/><path fill="#413545" d="M1 0"/><path fill="#e8a96a" d="M2 0"/><path fill="#d06270" d="M3 0"/></g>'
-            '<g id="icon-03"><path fill="#fa5361" d="M0 0"/><path fill="#413545" d="M1 0"/></g>'
+            '<g id="icon-03"><path fill="#fa5361" d="M0 0"/><path fill="#413545" d="M1 0"/><path fill="#8a45b0" d="M2 0"/><path fill="#a460d0" d="M3 0"/></g>'
             '<g id="icon-04"><path fill="#a6e773" d="M0 0"/><path fill="#44283a" d="M1 0"/></g>'
             '<g id="icon-05"><path fill="#a6e773" d="M0 0"/><path fill="#e8a96a" d="M1 0"/><path fill="#dd9b5c" d="M2 0"/><path stroke="SEAM:#dd9b5c:#e8a96a" fill="none" d="M0 0L5 0"/></g>'
             '<g id="icon-06"><path fill="#413545" d="M0 0"/><path fill="#b7f864" d="M1 0"/></g>'
             '</svg>'
         )
         regions = [
+            ("#8a45b0", 50000),
             ("#e8a96a", 25000),
             ("#fa5361", 20000),
             ("#a6e773", 18000),
             ("#413545", 18000),
             ("#44283a", 6000),
             ("#d06270", 6000),
+            ("#a460d0", 2500),
             ("#dd9b5c", 2500),
             ("#b7f864", 1400),
         ]
         _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
-        self.assertEqual(cmap["#b7f864"], "#a6e773", f"Tiny 1-icon stray #b7f864 failed to merge: {cmap}")
+        self.assertEqual(cmap["#b7f864"], "#a6e773", f"Cross-icon small stray #b7f864 failed to merge: {cmap}")
         self.assertEqual(cmap["#44283a"], "#413545", f"Cross-icon medium drift #44283a failed to merge: {cmap}")
         self.assertEqual(cmap["#d06270"], "#d06270", f"Same-icon distinct fill #d06270 was collapsed: {cmap}")
+        self.assertEqual(cmap["#a460d0"], "#a460d0", f"Same-icon small accent #a460d0 was collapsed: {cmap}")
         self.assertEqual(cmap["#dd9b5c"], "#dd9b5c", f"Seam-separated shade #dd9b5c was collapsed: {cmap}")
 
     def test_phase12a_single_icon_svg_skips_multi_icon_stray_pass(self) -> None:
