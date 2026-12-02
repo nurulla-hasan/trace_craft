@@ -130,10 +130,13 @@ def evaluate(model: torch.nn.Module, val_loader: DataLoader, device: torch.devic
     raw_model.eval()
     psnrs: list[float] = []
     pastel_maes: list[float] = []
+    dark_maes: list[float] = []
+    flat_maes: list[float] = []
     edge_maes: list[float] = []
     corner_maes: list[float] = []
 
     kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=device).view(1, 1, 3, 3).repeat(3, 1, 1, 1) / 8.0
+    ky = torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]], device=device).view(1, 1, 3, 3).repeat(3, 1, 1, 1) / 8.0
     klap = torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]], device=device).view(1, 1, 3, 3).repeat(3, 1, 1, 1) / 4.0
 
     for lr, hr in val_loader:
@@ -149,9 +152,22 @@ def evaluate(model: torch.nn.Module, val_loader: DataLoader, device: torch.devic
             p_err = (pred - hr).abs().mean(dim=1, keepdim=True)[pmask].mean()
             pastel_maes.append(float(p_err) * 255.0)
 
+        gt_luma = 0.299 * hr[:, 0:1] + 0.587 * hr[:, 1:2] + 0.114 * hr[:, 2:3]
+        dmask = (gt_luma >= 4.0 / 255.0) & (gt_luma <= 48.0 / 255.0)
+        if dmask.any():
+            d_err = (pred - hr).abs().mean(dim=1, keepdim=True)[dmask].mean()
+            dark_maes.append(float(d_err) * 255.0)
+
         gx_p = torch.nn.functional.conv2d(pred, kx, padding=1, groups=3)
         gx_t = torch.nn.functional.conv2d(hr, kx, padding=1, groups=3)
+        gy_t = torch.nn.functional.conv2d(hr, ky, padding=1, groups=3)
         edge_maes.append(float((gx_p - gx_t).abs().mean()) * 255.0)
+
+        fmask = (gx_t.abs() + gy_t.abs()).amax(dim=1, keepdim=True) < 0.01
+        flat4 = fmask[:, :, 4:, :] & fmask[:, :, :-4, :] & ((hr[:, :, 4:, :] - hr[:, :, :-4, :]).abs().amax(dim=1, keepdim=True) < 0.006)
+        if flat4.any():
+            f_err = (pred[:, :, 4:, :] - pred[:, :, :-4, :]).abs().mean(dim=1, keepdim=True)[flat4].mean()
+            flat_maes.append(float(f_err) * 255.0)
 
         lap_p = torch.nn.functional.conv2d(pred, klap, padding=1, groups=3)
         lap_t = torch.nn.functional.conv2d(hr, klap, padding=1, groups=3)
@@ -160,6 +176,8 @@ def evaluate(model: torch.nn.Module, val_loader: DataLoader, device: torch.devic
     return {
         "val_psnr": round(float(np.mean(psnrs)), 3) if psnrs else 0.0,
         "val_pastel_mae": round(float(np.mean(pastel_maes)), 3) if pastel_maes else 0.0,
+        "val_dark_mae": round(float(np.mean(dark_maes)), 3) if dark_maes else 0.0,
+        "val_flat_mae": round(float(np.mean(flat_maes)), 3) if flat_maes else 0.0,
         "val_edge_mae": round(float(np.mean(edge_maes)), 3) if edge_maes else 0.0,
         "val_corner_mae": round(float(np.mean(corner_maes)), 3) if corner_maes else 0.0,
     }
@@ -181,6 +199,8 @@ def main() -> None:
     p.add_argument("--gan-start-epoch", type=int, default=0, help="Epoch to start Stage-2 PatchGAN sharpening (0 = disabled)")
     p.add_argument("--w-gan", type=float, default=0.008, help="Generator LSGAN weight during Stage 2")
     p.add_argument("--gan-lr", type=float, default=1e-4, help="PatchGAN discriminator learning rate")
+    p.add_argument("--w-dark-ink", type=float, default=1.6, help="Warm dark-ink anti-crush loss weight")
+    p.add_argument("--w-multi-flat", type=float, default=0.35, help="Multi-scale flat-panel uniformity loss weight")
     p.add_argument("--init-from", help="Optional pretrained `.pt` checkpoint to fine-tune weights from")
     p.add_argument("--resume", help="Optional `last.pt` checkpoint to resume epoch + optimizer + scheduler")
     p.add_argument("--auto-export", help="Optional FP32 `.onnx` path to export best checkpoint automatically at end")
@@ -212,7 +232,7 @@ def main() -> None:
 
     base_model: torch.nn.Module = build_model(preset=args.preset, scale=args.scale).to(device)
     model: torch.nn.Module = torch.nn.DataParallel(base_model) if use_dp else base_model
-    criterion = VectorCleanLoss().to(device)
+    criterion = VectorCleanLoss(w_dark_ink=args.w_dark_ink, w_multi_flat=args.w_multi_flat).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs), eta_min=1e-6)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -350,6 +370,7 @@ def main() -> None:
         print(
             f"[Epoch {epoch:03d}/{args.epochs:03d} {stage_tag}] loss={row['train_loss']:.5f} "
             f"val_psnr={row['val_psnr']:.3f}dB pastel={row['val_pastel_mae']:.3f} "
+            f"dark={row['val_dark_mae']:.3f} flat={row['val_flat_mae']:.3f} "
             f"edge={row['val_edge_mae']:.3f} corner={row['val_corner_mae']:.3f} ({dt:.1f}s)"
         )
 

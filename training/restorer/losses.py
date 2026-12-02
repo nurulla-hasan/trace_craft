@@ -29,6 +29,8 @@ class VectorCleanLoss(nn.Module):
         w_flat_tv: float = 0.25,
         w_filament: float = 0.75,
         w_corner: float = 0.6,
+        w_dark_ink: float = 1.6,
+        w_multi_flat: float = 0.35,
         eps: float = 1e-4,
     ) -> None:
         super().__init__()
@@ -38,6 +40,8 @@ class VectorCleanLoss(nn.Module):
         self.w_flat_tv = float(w_flat_tv)
         self.w_filament = float(w_filament)
         self.w_corner = float(w_corner)
+        self.w_dark_ink = float(w_dark_ink)
+        self.w_multi_flat = float(w_multi_flat)
         self.eps2 = float(eps * eps)
 
         kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=torch.float32) / 8.0
@@ -116,6 +120,35 @@ class VectorCleanLoss(nn.Module):
             diag_err = 0.5 * ((pd1 - td1).abs() + (pd2 - td2).abs())
             l_corner = ((lap_err + 0.5 * diag_err) * (1.0 + 3.0 * corner_weight)).mean()
 
+            # 7) Warm dark-ink anti-crush loss (prevents #180404/#1e0706 outlines crushing toward #000000)
+            gt_luma = 0.299 * gt[:, 0:1] + 0.587 * gt[:, 1:2] + 0.114 * gt[:, 2:3]
+            pred_luma = 0.299 * pred[:, 0:1] + 0.587 * pred[:, 1:2] + 0.114 * pred[:, 2:3]
+            dark_mask = ((gt_luma >= (4.0 / 255.0)) & (gt_luma <= (48.0 / 255.0))).float()
+            dark_chroma_err = ((pred - pred_luma) - (gt - gt_luma)).abs()
+            l_dark_ink = ((charb + 1.5 * dark_chroma_err) * dark_mask).sum() / (dark_mask.sum() * 3.0 + 1e-6)
+
+            # 8) Multi-scale flat-panel uniformity loss (flattens subtle JPEG luminance drift at 4px & 8px strides)
+            l_multi_flat = pred.new_tensor(0.0)
+            for stride_d in (4, 8):
+                span_flat = (
+                    F.avg_pool2d(flat_mask, kernel_size=stride_d + 1, stride=1, padding=stride_d // 2) > 0.92
+                ).float()
+                flat_h = (
+                    flat_mask[:, :, stride_d:, :]
+                    * flat_mask[:, :, :-stride_d, :]
+                    * span_flat[:, :, stride_d:, :]
+                    * ((gt[:, :, stride_d:, :] - gt[:, :, :-stride_d, :]).abs().amax(dim=1, keepdim=True) < 0.006).float()
+                )
+                flat_w = (
+                    flat_mask[:, :, :, stride_d:]
+                    * flat_mask[:, :, :, :-stride_d]
+                    * span_flat[:, :, :, stride_d:]
+                    * ((gt[:, :, :, stride_d:] - gt[:, :, :, :-stride_d]).abs().amax(dim=1, keepdim=True) < 0.006).float()
+                )
+                term_h = ((pred[:, :, stride_d:, :] - pred[:, :, :-stride_d, :]).abs() * flat_h).sum() / (flat_h.sum() * 3.0 + 1e-6)
+                term_w = ((pred[:, :, :, stride_d:] - pred[:, :, :, :-stride_d]).abs() * flat_w).sum() / (flat_w.sum() * 3.0 + 1e-6)
+                l_multi_flat = l_multi_flat + 0.25 * (term_h + term_w)
+
             total = (
                 self.w_pix * l_pix
                 + self.w_pastel * l_pastel
@@ -123,6 +156,8 @@ class VectorCleanLoss(nn.Module):
                 + self.w_flat_tv * l_flat_tv
                 + self.w_filament * l_filament
                 + self.w_corner * l_corner
+                + self.w_dark_ink * l_dark_ink
+                + self.w_multi_flat * l_multi_flat
             )
             metrics = {
                 "loss": float(total.detach()),
@@ -132,6 +167,8 @@ class VectorCleanLoss(nn.Module):
                 "l_flat_tv": float(l_flat_tv.detach()),
                 "l_filament": float(l_filament.detach()),
                 "l_corner": float(l_corner.detach()),
+                "l_dark_ink": float(l_dark_ink.detach()),
+                "l_multi_flat": float(l_multi_flat.detach()),
             }
             return total, metrics
 

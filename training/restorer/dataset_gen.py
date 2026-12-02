@@ -47,7 +47,19 @@ CATEGORIES = (
     "sharp_rect_corners",
     "sharp_star_spikes",
     "dense_stripes_checks",
+    "collinear_tjunction",
+    "tilted_parallel_ribs",
+    "tight_outline_pinch",
 )
+
+
+def _hex_to_rgb_t(hx: str) -> tuple[int, int, int]:
+    h = hx.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def _rgb_to_hex(rgb: tuple[int, int, int]) -> str:
+    return f"#{max(0, min(255, int(rgb[0]))):02x}{max(0, min(255, int(rgb[1]))):02x}{max(0, min(255, int(rgb[2]))):02x}"
 
 _HEX_COLOR_RE = re.compile(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b")
 _SVG_OPEN_TAG_RE = re.compile(r"<svg\b([^>]*)>", re.IGNORECASE)
@@ -330,6 +342,120 @@ def generate_procedural_svg(
             )
         elems.append("</g>")
 
+    elif cat == "collinear_tjunction":
+        # Medium-tone flat fill + nested collinear dark-tone bars meeting a thick warm dark-ink diagonal divider
+        ink_hx = _rand_dark_ink(rng)
+        fill_hx = _rand_dark_brown(rng) if rng.random() < 0.45 else _rand_vivid(rng)
+        i_rgb = _hex_to_rgb_t(ink_hx)
+        f_rgb = _hex_to_rgb_t(fill_hx)
+        # Blend fill somewhat brighter when dark brown so collinear midtone has clean separation
+        if sum(f_rgb) < 240:
+            f_rgb = tuple(min(235, int(v * 1.45 + 15)) for v in f_rgb)
+            fill_hx = _rgb_to_hex(f_rgb)
+        t_mid = rng.uniform(0.46, 0.70)
+        leg_hx = _rgb_to_hex(tuple(int(round(i_rgb[k] + t_mid * (f_rgb[k] - i_rgb[k]))) for k in range(3)))
+        bot_hx = rng.choice(["#c5c9ca", _rand_pastel(rng), _rand_vivid(rng)])
+
+        bx, by = 0.14 * s, 0.08 * s
+        bw, bh = 0.72 * s, 0.80 * s
+        y_split_l = 0.46 * s + rng.uniform(-0.06, 0.06) * s
+        y_split_r = 0.56 * s + rng.uniform(-0.06, 0.06) * s
+        sw = rng.uniform(11.0, 16.0)
+        rot_a = rng.uniform(-6.0, 6.0)
+
+        elems.append(f'<g transform="rotate({rot_a:.1f} {cx:.1f} {cy:.1f})">')
+        elems.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="{fill_hx}"/>')
+        # 2 or 3 crisp inner rectangular square frames whose legs hit the diagonal divider cleanly
+        n_cols = rng.choice([2, 3])
+        col_w = (bw - 0.10 * s) / n_cols
+        bar_sw = rng.uniform(8.0, 12.0)
+        for ci in range(n_cols):
+            rx_c = bx + 0.06 * s + ci * col_w
+            rw_c = col_w * 0.76
+            elems.append(
+                f'<rect x="{rx_c:.1f}" y="{by + 0.06*s:.1f}" width="{rw_c:.1f}" height="{0.56*s:.1f}" '
+                f'rx="3" fill="none" stroke="{leg_hx}" stroke-width="{bar_sw:.1f}"/>'
+            )
+        # Diagonal wrapper polygon + thick warm dark-ink divider & outer border
+        elems.append(
+            f'<polygon points="{bx:.1f},{y_split_l:.1f} {bx+bw:.1f},{y_split_r:.1f} {bx+bw:.1f},{by+bh:.1f} {bx:.1f},{by+bh:.1f}" fill="{bot_hx}"/>'
+        )
+        elems.append(
+            f'<line x1="{bx:.1f}" y1="{y_split_l:.1f}" x2="{bx+bw:.1f}" y2="{y_split_r:.1f}" stroke="{ink_hx}" stroke-width="{sw:.1f}" stroke-linecap="round"/>'
+        )
+        elems.append(
+            f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="none" stroke="{ink_hx}" stroke-width="{sw:.1f}" stroke-linejoin="round"/>'
+        )
+        elems.append("</g>")
+
+    elif cat == "tilted_parallel_ribs":
+        # Fluted cup/panel with 6-9 narrow tilted ribs of two close hues + scalloped dark rim
+        ink_hx = _rand_dark_ink(rng)
+        pal_pairs = [
+            ("#d6863d", "#944a1e", "#aa5a2a"),
+            ("#e9aa6b", "#b86d35", "#c97c3e"),
+            ("#f5c238", "#c48418", "#db9e24"),
+            ("#6bc4d9", "#34849c", "#47a3ba"),
+        ]
+        rib_light, rib_dark, cap_hx = rng.choice(pal_pairs)
+        top_x0, top_x1 = 0.08 * s, 0.92 * s
+        bot_x0, bot_x1 = 0.22 * s, 0.78 * s
+        y_top, y_bot = 0.28 * s, 0.84 * s
+        sw = rng.uniform(11.0, 15.0)
+        cup_poly = f"{top_x0:.1f},{y_top:.1f} {top_x1:.1f},{y_top:.1f} {bot_x1:.1f},{y_bot:.1f} {bot_x0:.1f},{y_bot:.1f}"
+        elems.append(f'<defs><clipPath id="cup_cp"><polygon points="{cup_poly}"/></clipPath></defs>')
+        inner_r = [f'<rect x="0" y="0" width="{s}" height="{s}" fill="{rib_light}"/>']
+        n_ribs = rng.randint(6, 9)
+        for ri in range(n_ribs):
+            t0 = (ri + 0.15) / n_ribs
+            t1 = t0 + 0.42 / n_ribs
+            xt0 = top_x0 + t0 * (top_x1 - top_x0)
+            xt1 = top_x0 + t1 * (top_x1 - top_x0)
+            xb0 = bot_x0 + t0 * (bot_x1 - bot_x0)
+            xb1 = bot_x0 + t1 * (bot_x1 - bot_x0)
+            inner_r.append(
+                f'<polygon points="{xt0:.1f},{y_top:.1f} {xt1:.1f},{y_top:.1f} {xb1:.1f},{y_bot:.1f} {xb0:.1f},{y_bot:.1f}" fill="{rib_dark}"/>'
+            )
+        elems.append(f'<g clip-path="url(#cup_cp)">{"".join(inner_r)}</g>')
+        elems.append(f'<polygon points="{cup_poly}" fill="none" stroke="{ink_hx}" stroke-width="{sw:.1f}" stroke-linejoin="round"/>')
+        # Wavy/scalloped top cap over the ribs
+        wave_pts = [f"{top_x0 - 4:.1f},{0.12*s:.1f}", f"{top_x1 + 4:.1f},{0.12*s:.1f}"]
+        steps_w = 12
+        for wi in range(steps_w, -1, -1):
+            wx = (top_x0 - 4) + ((top_x1 - top_x0 + 8) * wi / steps_w)
+            wy = y_top + 0.04 * s * (1 if wi % 2 == 0 else -1)
+            wave_pts.append(f"{wx:.1f},{wy:.1f}")
+        elems.append(f'<polygon points="{" ".join(wave_pts)}" fill="{cap_hx}" stroke="{ink_hx}" stroke-width="{sw:.1f}" stroke-linejoin="round"/>')
+
+    elif cat == "tight_outline_pinch":
+        # Tightly packed cel-shaded ovals (including dark brown next to vivid yellow/orange) with warm dark outlines & narrow white pinch gaps
+        ink_hx = _rand_dark_ink(rng)
+        colors = [_rand_dark_brown(rng), "#ffcc11", "#ff7a08", "#73c73d", "#e83131"]
+        rng.shuffle(colors)
+        sw = rng.uniform(11.0, 15.0)
+        centers = [
+            (0.32 * s, 0.30 * s),
+            (0.68 * s, 0.32 * s),
+            (0.30 * s, 0.68 * s),
+            (0.68 * s, 0.68 * s),
+            (0.50 * s, 0.49 * s),
+        ]
+        for (ox, oy), col in zip(centers, colors):
+            rx_o = rng.uniform(0.16, 0.21) * s
+            ry_o = rng.uniform(0.12, 0.16) * s
+            ang_o = rng.uniform(-22.0, 22.0)
+            elems.append(
+                f'<ellipse cx="{ox:.1f}" cy="{oy:.1f}" rx="{rx_o:.1f}" ry="{ry_o:.1f}" '
+                f'transform="rotate({ang_o:.1f} {ox:.1f} {oy:.1f})" fill="{col}" stroke="{ink_hx}" stroke-width="{sw:.1f}"/>'
+            )
+            # Soft glossy highlight oval inside each bean
+            c_rgb = _hex_to_rgb_t(col)
+            hi_hx = _rgb_to_hex(tuple(min(252, int(v + 0.38 * (255 - v))) for v in c_rgb))
+            elems.append(
+                f'<ellipse cx="{ox - 0.03*s:.1f}" cy="{oy - 0.03*s:.1f}" rx="{rx_o*0.42:.1f}" ry="{ry_o*0.26:.1f}" '
+                f'transform="rotate({ang_o - 10:.1f} {ox:.1f} {oy:.1f})" fill="{hi_hx}"/>'
+            )
+
     else:  # sharp_typography
         bg_badge = _rand_pastel(rng) if rng.random() < 0.5 else _rand_vivid(rng)
         ink = _rand_dark_ink(rng) if bg_badge.startswith("#e") or bg_badge.startswith("#f") or bg_badge.startswith("#d") else "#ffffff"
@@ -388,7 +514,14 @@ def degrade_hr_to_lr(
     interp = rng.choice((cv2.INTER_AREA, cv2.INTER_CUBIC, cv2.INTER_LINEAR))
     lr = cv2.resize(work, (lr_w, lr_h), interpolation=interp)
 
-    q1 = rng.randint(55, 96)
+    # 20% chance of subtle low-frequency JPEG panel/block shading bias on foreground pixels
+    if rng.random() < 0.20:
+        bias_g = np.random.default_rng(rng.randint(0, 2**31 - 1)).normal(0.0, 2.2, size=(4, 4, 3)).astype(np.float32)
+        bias_up = cv2.resize(bias_g, (lr_w, lr_h), interpolation=cv2.INTER_CUBIC)
+        fg_lr = np.max(255 - lr, axis=2, keepdims=True) > 12
+        lr = np.clip(lr.astype(np.float32) + np.where(fg_lr, bias_up, 0.0), 0.0, 255.0).astype(np.uint8)
+
+    q1 = rng.randint(48, 96)
     sub = rng.choices((2, 1, 0), weights=(0.70, 0.15, 0.15), k=1)[0]
     buf = io.BytesIO()
     Image.fromarray(lr).save(buf, format="JPEG", quality=q1, subsampling=sub)
