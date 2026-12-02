@@ -333,13 +333,19 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                         continue
 
             # (3c) Dark-ink blotch consolidation: small or narrow JPEG/AA dark/olive blotches bordering a larger dark ink region
-            # unify cleanly into a single crisp ink shade.
+            # unify cleanly into a single crisp ink shade, while protecting thinner darker outlines & thick chromatic dark fills.
             ch_b = float(np.hypot(lab_map[b][1], lab_map[b][2]))
             if (lum_map[b] < 54.0 or (lum_map[b] < 78.0 and ch_b < 24.0)) and (area1[b] < 140.0 or thick1[b] < 1.45) and fg_border > 0:
                 absorbed_dk = False
                 for a_dk, cnt in nbrs:
                     if (a_dk in col and lum_map[a_dk] < 32.0 and area1[a_dk] > area1[b]
                             and cnt >= 0.35 * fg_border):
+                        # Never let a lighter dark body fill swallow a significantly darker thin outline!
+                        if lum_map[a_dk] > lum_map[b] + 6.0:
+                            continue
+                        # Never let dark outline ink swallow a compact, thick chromatic dark body fill!
+                        if ch_b >= 9.0 and area1[b] >= 35.0 and thick1[b] >= 1.35 and lum_map[b] >= lum_map[a_dk] + 10.0:
+                            continue
                         d_rgb = float(np.linalg.norm(col[a_dk] - col[b]))
                         d_de = float(np.linalg.norm(lab_map[a_dk] - lab_map[b]))
                         if d_rgb < 58.0 or d_de < 18.0:

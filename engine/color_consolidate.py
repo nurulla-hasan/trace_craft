@@ -176,7 +176,11 @@ def _match_consolidated_rep(
             if (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
                 continue
             pair_key = (h, rh) if h <= rh else (rh, h)
-            shares_seam = pair_key in seam_pairs
+            shares_seam = (pair_key in seam_pairs) or any(
+                cmap.get(nb, nb) == rh for nb in seam_adj.get(h, ())
+            )
+            if shares_seam and (d_de >= 3.0 or d_rgb >= 8.0):
+                continue
             if (
                 de_tol >= 6.0
                 and (not ink_i)
@@ -195,7 +199,11 @@ def _match_consolidated_rep(
             if (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
                 continue
             pair_key = (h, rh) if h <= rh else (rh, h)
-            shares_seam = pair_key in seam_pairs
+            shares_seam = (pair_key in seam_pairs) or any(
+                cmap.get(nb, nb) == rh for nb in seam_adj.get(h, ())
+            )
+            if shares_seam and (d_de >= 3.0 or d_rgb >= 8.0):
+                continue
             dh = abs((hi - rhue + 180.0) % 360.0 - 180.0)
             ch_ratio = min(chi, rch) / max(chi, rch, 1e-6)
             dL = abs(float(li[0] - rl[0]))
@@ -244,9 +252,10 @@ def _match_consolidated_rep(
                     d_de94 = float(PAL.delta_e94(li, rl))
                     if d_de94 < 5.8 and (tail_best is None or d_de94 < tail_best[0]):
                         tail_best = (d_de94, rh)
-                elif dL <= 6.5 and d_rgb < 38.0 and (min(chi, rch) < 10.0 or (dh <= 12.0 and ch_ratio >= 0.72)):
+                elif (dL <= (4.5 if area_i >= 2500 else 6.5)) and d_rgb < 38.0 and (min(chi, rch) < 10.0 or (dh <= 12.0 and ch_ratio >= 0.72)):
                     d_de94 = float(PAL.delta_e94(li, rl))
-                    if d_de94 < 6.6 and (tail_best is None or d_de94 < tail_best[0]):
+                    de94_lim = 5.6 if area_i >= 2500 else 6.6
+                    if d_de94 < de94_lim and (tail_best is None or d_de94 < tail_best[0]):
                         tail_best = (d_de94, rh)
                 elif area_i < 4000 and dL <= 8.5 and d_rgb < 48.0 and (min(chi, rch) < 10.0 or dh <= 18.0):
                     d_de94 = float(PAL.delta_e94(li, rl))

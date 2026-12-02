@@ -616,21 +616,25 @@ def _prune_thin_aa_ribbons(lab, pure_seeds, ys, xs, seed_lbl, C_arr_kept, mask, 
 
 
 def _detect_solid_dark_fill(lab, flat_core, m_l, is_ai):
-    """Detect thick chromatic dark fills so Phase 11A keeps them distinct from dark outlines."""
+    """Detect thick chromatic dark fills so Phase 11A/12B keep them distinct from dark outlines."""
     m_flat = m_l & flat_core
     fc_cnt = int(m_flat.sum())
     m_use_chk = m_flat if fc_cnt >= 16 else m_l
     med_lab_chk = np.median(lab[m_use_chk], axis=0)
     ch_chk = float(np.hypot(med_lab_chk[1], med_lab_chk[2]))
-    if is_ai and fc_cnt >= 1200 and 7.5 <= float(med_lab_chk[0]) < 20.0 and ch_chk >= 7.5:
-        ys_m, xs_m = np.where(m_l)
-        if ys_m.size:
-            y0_m, y1_m = int(ys_m.min()), int(ys_m.max()) + 1
-            x0_m, x1_m = int(xs_m.min()), int(xs_m.max()) + 1
-            sub_m_l = np.pad(m_l[y0_m:y1_m, x0_m:x1_m], 1, mode="constant", constant_values=False)
-            d_m_l = _edt(sub_m_l)
-            p90_l = float(np.percentile(d_m_l[sub_m_l], 90))
-            return p90_l >= 5.5
+    if is_ai and 7.5 <= float(med_lab_chk[0]) < 20.0:
+        is_large_dark = (fc_cnt >= 1200 and ch_chk >= 7.5)
+        is_compact_chroma_dark = (fc_cnt >= 450 and ch_chk >= 9.5)
+        if is_large_dark or is_compact_chroma_dark:
+            ys_m, xs_m = np.where(m_l)
+            if ys_m.size:
+                y0_m, y1_m = int(ys_m.min()), int(ys_m.max()) + 1
+                x0_m, x1_m = int(xs_m.min()), int(xs_m.max()) + 1
+                sub_m_l = np.pad(m_l[y0_m:y1_m, x0_m:x1_m], 1, mode="constant", constant_values=False)
+                d_m_l = _edt(sub_m_l)
+                p90_l = float(np.percentile(d_m_l[sub_m_l], 90))
+                min_p90 = 5.5 if is_large_dark else 4.2
+                return p90_l >= min_p90
     return False
 
 

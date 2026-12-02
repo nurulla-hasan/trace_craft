@@ -2072,6 +2072,124 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         ):
             self.assertTrue(callable(getattr(SEG, helper)))
 
+    def test_phase12_transitive_seam_protects_cel_shade_consolidation(self) -> None:
+        from . import build_planar as BP
+
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'
+            '<path stroke="SEAM:#dd9b5c:#ebab6a" fill="none" d="M0 0L10 0"/>'
+            '<path fill="#e8a96a" d="M0 0"/>'
+            '<path fill="#ebab6a" d="M1 0"/>'
+            '<path fill="#dd9b5c" d="M2 0"/>'
+            '<path fill="#e9aa6b" d="M3 0"/>'
+            '</svg>'
+        )
+        regions = [
+            ("#e8a96a", 30000),
+            ("#ebab6a", 26000),
+            ("#dd9b5c", 14700),
+            ("#e9aa6b", 5000),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#ebab6a"], "#e8a96a", f"Expected #ebab6a to merge into #e8a96a: {cmap}")
+        self.assertEqual(cmap["#e9aa6b"], "#e8a96a", f"Expected unseamed #e9aa6b to merge into #e8a96a: {cmap}")
+        self.assertNotEqual(cmap["#dd9b5c"], "#e8a96a", f"Transitive seam-protected #dd9b5c collapsed into #e8a96a: {cmap}")
+
+    def test_phase12_large_darker_crimson_not_washed_by_tail_consolidation(self) -> None:
+        from . import build_planar as BP
+
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'
+            '<path fill="#f25b34" d="M0 0"/>'
+            '<path fill="#e04827" d="M1 0"/>'
+            '<path fill="#c8500e" d="M2 0"/>'
+            '<path fill="#c55f26" d="M3 0"/>'
+            '</svg>'
+        )
+        regions = [
+            ("#f25b34", 30000),
+            ("#e04827", 4621),
+            ("#c8500e", 15000),
+            ("#c55f26", 2000),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#e04827"], "#e04827", f"Large darker crimson #e04827 washed out into #f25b34: {cmap}")
+        self.assertEqual(cmap["#c55f26"], "#c8500e", f"Small low-dL tail #c55f26 failed to consolidate: {cmap}")
+
+    def test_phase12_absorb_halos_preserves_thin_dark_outline_and_solid_dark_fill(self) -> None:
+        from . import region_cleanup as RC
+
+        # Synthetic 4x grid (240x160):
+        # Region 2: cream fill (#f8ecd1)
+        # Region 1: large dark-maroon body fill (#2a171c, lum~30.8, area1~120)
+        # Region 0: thin darker outline (#110808, lum~10.7, area1~15.7, thick1~0.50) bordering Region 1
+        # Region 4: large black outline (#110808, area1~160)
+        # Region 3: compact thick chromatic dark-maroon fill (#341417, 28x28 4x-px -> area1=49) inside Region 4
+        # Region 5: thin low-chroma olive AA blotch (#2c2b24) bordering Region 4
+        L = np.full((160, 240), -1, np.int32)
+        L[10:150, 10:115] = 2
+        L[25:85, 30:70] = 1
+        L[25:85, 26:30] = 0   # thin 4x60 = 240 4x-px (area1=15.0, thick1=0.47) darker outline touching Region 1 (60px)
+        L[20:100, 130:220] = 4
+        L[36:64, 150:178] = 3  # compact 28x28 = 784 4x-px (area1=49) dark-maroon fill inside Region 4
+        L[72:76, 150:200] = 5  # thin 4x50 = 200 4x-px (area1=12.5) olive blotch inside Region 4
+
+        cols = {
+            0: (17.0, 8.0, 8.0),
+            1: (42.0, 23.0, 28.0),
+            2: (248.0, 236.0, 209.0),
+            3: (52.0, 20.0, 23.0),
+            4: (17.0, 8.0, 8.0),
+            5: (44.0, 43.0, 36.0),
+        }
+        den = np.full((160, 240, 3), 255, np.uint8)
+        for rid, rgb in cols.items():
+            den[L == rid] = (int(rgb[2]), int(rgb[1]), int(rgb[0]))
+
+        L_out, cols_out = RC.absorb_halos(L, cols, den, S=4)
+        self.assertGreater(int((L_out == 0).sum()), 150, "Thin dark outline #110808 was swallowed by #2a171c!")
+        self.assertGreater(int((L_out == 3).sum()), 500, "Compact chromatic dark fill #341417 was swallowed by outline!")
+        self.assertEqual(int((L_out == 5).sum()), 0, f"Low-chroma AA blotch #2c2b24 should be absorbed! cols={cols_out}")
+
+    def test_phase12_compact_chromatic_dark_fill_survives_palette_dedup(self) -> None:
+        from . import palette as PAL
+
+        den = np.full((120, 120, 3), 255, np.uint8)
+        # Thin dark outline (#150b0c, L~3.9) + fill + compact 26x26 chromatic dark-maroon fill (#281112, BGR=(18,17,40), L~8.1, ch~12.6)
+        den[12:108, 12:108] = (12, 11, 21)     # #150b0c dark outline (BGR)
+        den[17:103, 17:103] = (68, 118, 239)   # #ef7644 fill (BGR)
+        den[45:71, 45:71] = (18, 17, 40)       # compact chromatic dark fill (fc=676 < 1200, L~8.1, ch~12.6)
+
+        lab = PAL.bgr_to_lab_f32(den)
+        flat_core = np.zeros((120, 120), dtype=bool)
+        flat_core[13:107, 13:107] = True
+
+        m_fill = (den[:, :, 2] == 40) & (den[:, :, 0] == 18)
+        m_out = (den[:, :, 2] == 21) & (den[:, :, 0] == 12)
+        self.assertTrue(
+            PAL._detect_solid_dark_fill(lab, flat_core, m_fill, True),
+            "Compact high-chroma dark fill (676 px) should be protected as solid dark fill",
+        )
+        self.assertFalse(
+            PAL._detect_solid_dark_fill(lab, flat_core, m_out, True),
+            "Thin low-chroma dark outline must NOT be marked as solid dark fill",
+        )
+
+        seed_lbl = np.full((120, 120), -1, np.int32)
+        seed_lbl[m_out] = 0
+        seed_lbl[m_fill] = 1
+        pal_bgr = np.array([[12.0, 11.0, 21.0], [18.0, 17.0, 40.0]], dtype=np.float32)
+        pal_lab = np.array([lab[m_out][0], lab[m_fill][0]], dtype=np.float32)
+        cnt_l = np.array([int(m_out.sum()), int(m_fill.sum())], dtype=np.int32)
+        is_sd = [
+            PAL._detect_solid_dark_fill(lab, flat_core, m_out, True),
+            PAL._detect_solid_dark_fill(lab, flat_core, m_fill, True),
+        ]
+        _, pal_dedup = PAL._dedup_palette_clusters(
+            den, lab, flat_core, seed_lbl, pal_bgr, pal_lab, cnt_l, is_sd, 8.0, 15.5, True, den.copy()
+        )
+        self.assertEqual(len(pal_dedup), 2, f"Compact chromatic dark fill collapsed into outline during dedup: {pal_dedup}")
+
 
 if __name__ == "__main__":
     unittest.main()
