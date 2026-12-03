@@ -24,13 +24,14 @@ class VectorCleanLoss(nn.Module):
     def __init__(
         self,
         w_pix: float = 1.0,
-        w_pastel: float = 1.5,
+        w_pastel: float = 2.0,
         w_edge: float = 0.5,
         w_flat_tv: float = 0.25,
-        w_filament: float = 0.75,
-        w_corner: float = 0.6,
+        w_filament: float = 1.0,
+        w_corner: float = 0.75,
         w_dark_ink: float = 1.6,
-        w_multi_flat: float = 0.35,
+        w_multi_flat: float = 0.45,
+        w_thin_dark: float = 2.0,
         eps: float = 1e-4,
     ) -> None:
         super().__init__()
@@ -42,6 +43,7 @@ class VectorCleanLoss(nn.Module):
         self.w_corner = float(w_corner)
         self.w_dark_ink = float(w_dark_ink)
         self.w_multi_flat = float(w_multi_flat)
+        self.w_thin_dark = float(w_thin_dark)
         self.eps2 = float(eps * eps)
 
         kx = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=torch.float32) / 8.0
@@ -73,9 +75,9 @@ class VectorCleanLoss(nn.Module):
             charb = self._charbonnier(pred, gt)
             l_pix = charb.mean()
 
-            # 2) Pastel / near-white region guard: distance from white in [10/255, 90/255]
+            # 2) Pastel / near-white region guard: distance from white in [8/255, 95/255]
             dist_white = (1.0 - gt).amax(dim=1, keepdim=True)
-            pastel_mask = ((dist_white >= (10.0 / 255.0)) & (dist_white <= (90.0 / 255.0))).float()
+            pastel_mask = ((dist_white >= (8.0 / 255.0)) & (dist_white <= (95.0 / 255.0))).float()
             l_pastel = (charb * pastel_mask).sum() / (pastel_mask.sum() * 3.0 + 1e-6)
 
             # 3) Sobel edge-gradient L1
@@ -149,6 +151,12 @@ class VectorCleanLoss(nn.Module):
                 term_w = ((pred[:, :, :, stride_d:] - pred[:, :, :, :-stride_d]).abs() * flat_w).sum() / (flat_w.sum() * 3.0 + 1e-6)
                 l_multi_flat = l_multi_flat + 0.25 * (term_h + term_w)
 
+            # 9) Ultra-thin dark stroke anti-fade loss (stops 1px black lines over bright fills washing out)
+            local_max_y = F.max_pool2d(gt_luma, kernel_size=9, stride=1, padding=4)
+            thin_dark_mask = ((gt_luma <= (52.0 / 255.0)) & ((local_max_y - gt_luma) >= (90.0 / 255.0))).float()
+            fade_pen = F.relu(pred_luma - gt_luma)
+            l_thin_dark = ((charb + 1.5 * fade_pen) * thin_dark_mask).sum() / (thin_dark_mask.sum() * 3.0 + 1e-6)
+
             total = (
                 self.w_pix * l_pix
                 + self.w_pastel * l_pastel
@@ -158,6 +166,7 @@ class VectorCleanLoss(nn.Module):
                 + self.w_corner * l_corner
                 + self.w_dark_ink * l_dark_ink
                 + self.w_multi_flat * l_multi_flat
+                + self.w_thin_dark * l_thin_dark
             )
             metrics = {
                 "loss": float(total.detach()),
@@ -169,6 +178,7 @@ class VectorCleanLoss(nn.Module):
                 "l_corner": float(l_corner.detach()),
                 "l_dark_ink": float(l_dark_ink.detach()),
                 "l_multi_flat": float(l_multi_flat.detach()),
+                "l_thin_dark": float(l_thin_dark.detach()),
             }
             return total, metrics
 

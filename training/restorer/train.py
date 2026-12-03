@@ -67,9 +67,10 @@ class VectorTrainDataset(Dataset):
     """On-the-fly random crop + geometric/channel augmentation + fresh JPEG degradation."""
 
     def __init__(self, hr_dir: str, patch_lr: int = 64, scale: int = 4, seed: int = 42) -> None:
-        self.paths = sorted(str(p) for p in Path(hr_dir).glob("*.png"))
-        if not self.paths:
+        paths = sorted(str(p) for p in Path(hr_dir).glob("*.png"))
+        if not paths:
             raise RuntimeError(f"No PNG training images found in {hr_dir}")
+        self.paths = np.array(paths, dtype=np.bytes_)
         self.patch_lr = int(patch_lr)
         self.scale = int(scale)
         self.patch_hr = self.patch_lr * self.scale
@@ -79,7 +80,7 @@ class VectorTrainDataset(Dataset):
         return len(self.paths)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-        hr = _load_rgb(self.paths[idx])
+        hr = _load_rgb(self.paths[idx].decode("utf-8"))
         H, W = hr.shape[:2]
         ps = self.patch_hr
         if H < ps or W < ps:
@@ -132,6 +133,7 @@ def evaluate(model: torch.nn.Module, val_loader: DataLoader, device: torch.devic
     psnrs: list[float] = []
     pastel_maes: list[float] = []
     dark_maes: list[float] = []
+    thin_dark_maes: list[float] = []
     flat_maes: list[float] = []
     edge_maes: list[float] = []
     corner_maes: list[float] = []
@@ -159,6 +161,12 @@ def evaluate(model: torch.nn.Module, val_loader: DataLoader, device: torch.devic
             d_err = (pred - hr).abs().mean(dim=1, keepdim=True)[dmask].mean()
             dark_maes.append(float(d_err) * 255.0)
 
+        local_max_y = torch.nn.functional.max_pool2d(gt_luma, kernel_size=9, stride=1, padding=4)
+        td_mask = (gt_luma <= 52.0 / 255.0) & ((local_max_y - gt_luma) >= 90.0 / 255.0)
+        if td_mask.any():
+            td_err = (pred - hr).abs().mean(dim=1, keepdim=True)[td_mask].mean()
+            thin_dark_maes.append(float(td_err) * 255.0)
+
         gx_p = torch.nn.functional.conv2d(pred, kx, padding=1, groups=3)
         gx_t = torch.nn.functional.conv2d(hr, kx, padding=1, groups=3)
         gy_t = torch.nn.functional.conv2d(hr, ky, padding=1, groups=3)
@@ -178,6 +186,7 @@ def evaluate(model: torch.nn.Module, val_loader: DataLoader, device: torch.devic
         "val_psnr": round(float(np.mean(psnrs)), 3) if psnrs else 0.0,
         "val_pastel_mae": round(float(np.mean(pastel_maes)), 3) if pastel_maes else 0.0,
         "val_dark_mae": round(float(np.mean(dark_maes)), 3) if dark_maes else 0.0,
+        "val_thin_dark_mae": round(float(np.mean(thin_dark_maes)), 3) if thin_dark_maes else 0.0,
         "val_flat_mae": round(float(np.mean(flat_maes)), 3) if flat_maes else 0.0,
         "val_edge_mae": round(float(np.mean(edge_maes)), 3) if edge_maes else 0.0,
         "val_corner_mae": round(float(np.mean(corner_maes)), 3) if corner_maes else 0.0,
@@ -201,7 +210,11 @@ def main() -> None:
     p.add_argument("--w-gan", type=float, default=0.008, help="Generator LSGAN weight during Stage 2")
     p.add_argument("--gan-lr", type=float, default=1e-4, help="PatchGAN discriminator learning rate")
     p.add_argument("--w-dark-ink", type=float, default=1.6, help="Warm dark-ink anti-crush loss weight")
-    p.add_argument("--w-multi-flat", type=float, default=0.35, help="Multi-scale flat-panel uniformity loss weight")
+    p.add_argument("--w-multi-flat", type=float, default=0.45, help="Multi-scale flat-panel uniformity loss weight")
+    p.add_argument("--w-thin-dark", type=float, default=2.0, help="Thin dark stroke anti-fade loss weight")
+    p.add_argument("--w-pastel", type=float, default=2.0, help="Pastel & cream fidelity loss weight")
+    p.add_argument("--w-filament", type=float, default=1.0, help="Thin filament contrast loss weight")
+    p.add_argument("--w-corner", type=float, default=0.75, help="Sharp 90-deg corner loss weight")
     p.add_argument("--init-from", help="Optional pretrained `.pt` checkpoint to fine-tune weights from")
     p.add_argument("--resume", help="Optional `last.pt` checkpoint to resume epoch + optimizer + scheduler")
     p.add_argument("--auto-export", help="Optional FP32 `.onnx` path to export best checkpoint automatically at end")
@@ -224,8 +237,8 @@ def main() -> None:
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.workers,
-        pin_memory=(device.type == "cuda"),
-        persistent_workers=(args.workers > 0),
+        pin_memory=False,
+        persistent_workers=False,
         worker_init_fn=_seed_worker if args.workers > 0 else None,
         drop_last=(use_dp and len(train_ds) > args.batch_size),
     )
@@ -233,7 +246,14 @@ def main() -> None:
 
     base_model: torch.nn.Module = build_model(preset=args.preset, scale=args.scale).to(device)
     model: torch.nn.Module = torch.nn.DataParallel(base_model) if use_dp else base_model
-    criterion = VectorCleanLoss(w_dark_ink=args.w_dark_ink, w_multi_flat=args.w_multi_flat).to(device)
+    criterion = VectorCleanLoss(
+        w_pastel=args.w_pastel,
+        w_filament=args.w_filament,
+        w_corner=args.w_corner,
+        w_dark_ink=args.w_dark_ink,
+        w_multi_flat=args.w_multi_flat,
+        w_thin_dark=args.w_thin_dark,
+    ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs), eta_min=1e-6)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -371,7 +391,7 @@ def main() -> None:
         print(
             f"[Epoch {epoch:03d}/{args.epochs:03d} {stage_tag}] loss={row['train_loss']:.5f} "
             f"val_psnr={row['val_psnr']:.3f}dB pastel={row['val_pastel_mae']:.3f} "
-            f"dark={row['val_dark_mae']:.3f} flat={row['val_flat_mae']:.3f} "
+            f"dark={row['val_dark_mae']:.3f} tdrk={row['val_thin_dark_mae']:.3f} flat={row['val_flat_mae']:.3f} "
             f"edge={row['val_edge_mae']:.3f} corner={row['val_corner_mae']:.3f} ({dt:.1f}s)"
         )
 

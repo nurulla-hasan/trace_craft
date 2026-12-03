@@ -50,6 +50,10 @@ CATEGORIES = (
     "collinear_tjunction",
     "tilted_parallel_ribs",
     "tight_outline_pinch",
+    "ultra_thin_dark_ribs",
+    "small_glossy_accents",
+    "thin_eye_rings_and_pupils",
+    "heavy_jpeg_purple_shading",
 )
 
 
@@ -456,6 +460,127 @@ def generate_procedural_svg(
                 f'transform="rotate({ang_o - 10:.1f} {ox:.1f} {oy:.1f})" fill="{hi_hx}"/>'
             )
 
+    elif cat == "ultra_thin_dark_ribs":
+        # 0.8-1.4px at 1x (stroke 3.2-5.6 at 256 HR) dark ink ribs separating bright cream & yellow fills
+        ink_hx = rng.choice(["#120b0c", "#1f0b06", _rand_dark_ink(rng)])
+        fill_hx = rng.choice(["#f9ecc5", "#fef5d4", "#f9c268", "#ffcd57", "#fdf5d1"])
+        outer_sw = rng.uniform(10.0, 13.0)
+        thin_sw = rng.uniform(3.2, 5.6)
+        bx, by = 0.14 * s, 0.16 * s
+        bw, bh = 0.72 * s, 0.68 * s
+        elems.append(f'<defs><clipPath id="utdr_cp"><rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="{0.18*s:.1f}"/></clipPath></defs>')
+        inner_r = [f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="{fill_hx}"/>']
+        n_divs = rng.randint(4, 6)
+        for di in range(1, n_divs):
+            x_top = bx + (bw * di / n_divs) + rng.uniform(-0.04, 0.04) * s
+            x_bot = x_top + rng.uniform(-0.10, 0.10) * s
+            ctrl_x = 0.5 * (x_top + x_bot) + rng.uniform(-0.08, 0.08) * s
+            inner_r.append(
+                f'<path d="M {x_top:.1f} {by:.1f} Q {ctrl_x:.1f} {cy:.1f} {x_bot:.1f} {by+bh:.1f}" '
+                f'fill="none" stroke="{ink_hx}" stroke-width="{thin_sw:.1f}" stroke-linecap="round"/>'
+            )
+        if rng.random() < 0.6:
+            y_mid = cy + rng.uniform(-0.10, 0.10) * s
+            inner_r.append(
+                f'<path d="M {bx:.1f} {y_mid:.1f} Q {cx:.1f} {y_mid + rng.uniform(-0.08, 0.08)*s:.1f} {bx+bw:.1f} {y_mid:.1f}" '
+                f'fill="none" stroke="{ink_hx}" stroke-width="{thin_sw:.1f}"/>'
+            )
+        elems.append(f'<g clip-path="url(#utdr_cp)">{"".join(inner_r)}</g>')
+        elems.append(
+            f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="{0.18*s:.1f}" '
+            f'fill="none" stroke="{ink_hx}" stroke-width="{outer_sw:.1f}"/>'
+        )
+
+    elif cat == "small_glossy_accents":
+        # Tight dark-outlined candy blobs with crisp small highlights (10-28px at HR) & vivid rims
+        ink_hx = _rand_dark_ink(rng)
+        pairs = [
+            ("#6d2e8c", "#ff8a24"),
+            ("#a3389c", "#ffd426"),
+            ("#5c2473", "#fb6f92"),
+            ("#4e8f3d", "#eaff7b"),
+            ("#6e3622", "#ffcc33"),
+        ]
+        base_hx, acc_hx = rng.choice(pairs)
+        sw = rng.uniform(10.0, 14.0)
+        rx1, ry1 = rng.uniform(0.24, 0.30) * s, rng.uniform(0.20, 0.26) * s
+        ang = rng.uniform(-25.0, 25.0)
+        elems.append(
+            f'<ellipse cx="{cx:.1f}" cy="{cy:.1f}" rx="{rx1:.1f}" ry="{ry1:.1f}" '
+            f'transform="rotate({ang:.1f} {cx:.1f} {cy:.1f})" fill="{base_hx}" stroke="{ink_hx}" stroke-width="{sw:.1f}"/>'
+        )
+        # Sharp contrasting shade band
+        b_rgb = _hex_to_rgb_t(base_hx)
+        shade_hx = _rgb_to_hex(tuple(max(12, int(v * 0.68)) for v in b_rgb))
+        elems.append(
+            f'<ellipse cx="{cx + 0.04*s:.1f}" cy="{cy + 0.06*s:.1f}" rx="{rx1*0.68:.1f}" ry="{ry1*0.52:.1f}" '
+            f'transform="rotate({ang:.1f} {cx:.1f} {cy:.1f})" fill="{shade_hx}"/>'
+        )
+        # Small crisp vivid accent highlights (10-28px HR)
+        for hx_off, hy_off, arx, ary in [
+            (-0.10 * s, -0.07 * s, rng.uniform(8.0, 14.0), rng.uniform(5.0, 8.5)),
+            (0.06 * s, 0.04 * s, rng.uniform(6.0, 11.0), rng.uniform(5.0, 8.0)),
+        ]:
+            elems.append(
+                f'<ellipse cx="{cx + hx_off:.1f}" cy="{cy + hy_off:.1f}" rx="{arx:.1f}" ry="{ary:.1f}" '
+                f'transform="rotate({ang - 15:.1f} {cx + hx_off:.1f} {cy + hy_off:.1f})" fill="{acc_hx}"/>'
+            )
+
+    elif cat == "thin_eye_rings_and_pupils":
+        # Dark face + pale cream bandage stripe + concentric thin yellow/cream eye ring (5-8px HR) + dark pupil + specular dot
+        ink_hx = rng.choice(["#180d0e", "#130407", _rand_dark_ink(rng)])
+        face_hx = rng.choice(["#45344b", "#523e50", "#3a2b3f"])
+        band_hx = rng.choice(["#f9ecc5", "#fdf5d1", "#fbebc3"])
+        ring_hx = rng.choice(["#f8dc5e", "#fac069", "#fbebc3"])
+        sw = rng.uniform(9.0, 12.5)
+        elems.append(f'<rect x="{0.08*s:.1f}" y="{0.08*s:.1f}" width="{0.84*s:.1f}" height="{0.84*s:.1f}" rx="{0.14*s:.1f}" fill="{face_hx}" stroke="{ink_hx}" stroke-width="{sw:.1f}"/>')
+        # Diagonal bandage / bone band
+        band_y = 0.24 * s
+        elems.append(
+            f'<polygon points="{0.08*s:.1f},{band_y:.1f} {0.92*s:.1f},{band_y + 0.06*s:.1f} '
+            f'{0.92*s:.1f},{band_y + 0.22*s:.1f} {0.08*s:.1f},{band_y + 0.16*s:.1f}" '
+            f'fill="{band_hx}" stroke="{ink_hx}" stroke-width="{sw*0.85:.1f}"/>'
+        )
+        # Concentric eye with thin 5-8px iris ring
+        for ex in (0.35 * s, 0.66 * s):
+            ey = 0.64 * s + rng.uniform(-0.03, 0.03) * s
+            r_out = rng.uniform(0.11, 0.14) * s
+            ring_w = rng.uniform(5.2, 8.2)
+            r_pup = max(6.0, r_out - ring_w)
+            elems.append(f'<circle cx="{ex:.1f}" cy="{ey:.1f}" r="{r_out:.1f}" fill="{ring_hx}" stroke="{ink_hx}" stroke-width="{sw*0.85:.1f}"/>')
+            elems.append(f'<circle cx="{ex:.1f}" cy="{ey:.1f}" r="{r_pup:.1f}" fill="{ink_hx}"/>')
+            dot_r = rng.uniform(3.2, 5.5)
+            elems.append(f'<circle cx="{ex - r_pup*0.30:.1f}" cy="{ey - r_pup*0.30:.1f}" r="{dot_r:.1f}" fill="#ffffff"/>')
+
+    elif cat == "heavy_jpeg_purple_shading":
+        # 2/3-tone cel-shaded purple/olive/brown panels with diagonal ink cuts & 6-8px HR narrow gaps next to outline
+        ink_hx = "#180404" if rng.random() < 0.6 else _rand_dark_ink(rng)
+        pal_sets = [
+            ("#602e7a", "#894cb0", "#3d1b52"),
+            ("#5e8a38", "#84b84c", "#426325"),
+            ("#743823", "#9b4d31", "#522419"),
+        ]
+        mid_hx, light_hx, dark_hx = rng.choice(pal_sets)
+        sw = rng.uniform(10.0, 14.0)
+        bx, by = 0.12 * s, 0.12 * s
+        bw, bh = 0.76 * s, 0.76 * s
+        elems.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="{mid_hx}"/>')
+        # Inner dark bevel box placed 6-8px inside outer dark border (tests narrow ridge gap!)
+        gap_px = rng.uniform(6.0, 8.2)
+        inset = sw * 0.5 + gap_px
+        elems.append(
+            f'<rect x="{bx + inset:.1f}" y="{by + inset:.1f}" width="{bw - 2*inset:.1f}" height="{bh - 2*inset:.1f}" '
+            f'rx="4" fill="none" stroke="{dark_hx}" stroke-width="{rng.uniform(7.0, 10.0):.1f}"/>'
+        )
+        # Diagonal light shade & ink cut
+        elems.append(
+            f'<polygon points="{bx:.1f},{0.58*s:.1f} {bx+bw:.1f},{0.42*s:.1f} {bx+bw:.1f},{by+bh:.1f} {bx:.1f},{by+bh:.1f}" fill="{light_hx}"/>'
+        )
+        elems.append(
+            f'<line x1="{bx:.1f}" y1="{0.58*s:.1f}" x2="{bx+bw:.1f}" y2="{0.42*s:.1f}" stroke="{ink_hx}" stroke-width="{sw*0.9:.1f}"/>'
+        )
+        elems.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="none" stroke="{ink_hx}" stroke-width="{sw:.1f}"/>')
+
     else:  # sharp_typography
         bg_badge = _rand_pastel(rng) if rng.random() < 0.5 else _rand_vivid(rng)
         ink = _rand_dark_ink(rng) if bg_badge.startswith("#e") or bg_badge.startswith("#f") or bg_badge.startswith("#d") else "#ffffff"
@@ -514,21 +639,21 @@ def degrade_hr_to_lr(
     interp = rng.choice((cv2.INTER_AREA, cv2.INTER_CUBIC, cv2.INTER_LINEAR))
     lr = cv2.resize(work, (lr_w, lr_h), interpolation=interp)
 
-    # 20% chance of subtle low-frequency JPEG panel/block shading bias on foreground pixels
-    if rng.random() < 0.20:
+    # 28% chance of subtle low-frequency JPEG panel/block shading bias on foreground pixels
+    if rng.random() < 0.28:
         bias_g = np.random.default_rng(rng.randint(0, 2**31 - 1)).normal(0.0, 2.2, size=(4, 4, 3)).astype(np.float32)
         bias_up = cv2.resize(bias_g, (lr_w, lr_h), interpolation=cv2.INTER_CUBIC)
         fg_lr = np.max(255 - lr, axis=2, keepdims=True) > 12
         lr = np.clip(lr.astype(np.float32) + np.where(fg_lr, bias_up, 0.0), 0.0, 255.0).astype(np.uint8)
 
-    q1 = rng.randint(48, 96)
+    q1 = rng.randint(38, 65) if rng.random() < 0.35 else rng.randint(60, 95)
     sub = rng.choices((2, 1, 0), weights=(0.70, 0.15, 0.15), k=1)[0]
     buf = io.BytesIO()
     Image.fromarray(lr).save(buf, format="JPEG", quality=q1, subsampling=sub)
     buf.seek(0)
     lr = np.asarray(Image.open(buf).convert("RGB"), dtype=np.uint8)
 
-    if rng.random() < 0.20:
+    if rng.random() < 0.25:
         q2 = rng.randint(65, 95)
         buf2 = io.BytesIO()
         Image.fromarray(lr).save(buf2, format="JPEG", quality=q2, subsampling=2)
