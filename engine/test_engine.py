@@ -2564,6 +2564,61 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
         self.assertEqual(cmap["#e97a73"], "#e97a73", f"Pastel pink #e97a73 collapsed into neon red #f95360: {cmap}")
 
+    def test_phase16b_absorb_halos_fixes_misassigned_aa_rib_and_multi_neighbor_bridge(self) -> None:
+        from . import region_cleanup as RC
+
+        H, W = 120, 260
+        L = np.full((H, W), -1, dtype=np.int32)
+        den = np.full((H, W, 3), 255, dtype=np.uint8)
+
+        # Case 1 (Chars #06 rid=88): thin region 2 with wrong orange col (250,192,105) but muddy AA den pixels
+        L[10:110, 10:80] = 0     # cream (249, 236, 197)
+        L[10:110, 42:62] = 1     # dark outline (18, 11, 12)
+        L[30:66, 39:42] = 2      # 3x36 = 108 4x-px (area1=6.75, thick1<1.0) between 0 (left) and 1 (right)
+
+        # Case 2 (Chars #19 rid=34): thin muddy brown 3 between black 4 (top/ends) and TWO similar yellows 5 & 6 (bottom)
+        L[10:110, 95:175] = 4    # dark outline (31, 11, 6)
+        L[44:105, 100:135] = 5   # yellow 1 (253, 188, 88)
+        L[44:105, 135:170] = 6   # yellow 2 (255, 205, 87)
+        L[40:44, 105:145] = 3    # 4x40 = 160 4x-px (area1=10.0, thick1<1.0) bridging 4, 5, 6 (no single pair >=74%!)
+
+        # Control Case: genuine orange jewel 7 between cream 0 and dark 1 whose den MATCHES cols[7]
+        L[10:110, 190:250] = 0
+        L[10:110, 222:245] = 1
+        L[30:66, 219:222] = 7    # 3x36 = 108 4x-px, same geometry as Case 1, but den == orange!
+
+        cols = {
+            0: (249.0, 236.0, 197.0),
+            1: (18.0, 11.0, 12.0),
+            2: (250.0, 192.0, 105.0),
+            3: (117.0, 65.0, 37.0),
+            4: (31.0, 11.0, 6.0),
+            5: (253.0, 188.0, 88.0),
+            6: (255.0, 205.0, 87.0),
+            7: (250.0, 192.0, 105.0),
+        }
+        for rid, rgb in cols.items():
+            den[L == rid] = (int(rgb[2]), int(rgb[1]), int(rgb[0]))
+
+        # Override den inside Case 1 (2) with muddy brown AA + faded dark rib, and Case 2 (3) with dark-yellow AA
+        den[30:50, 39:42] = (77, 130, 163)   # BGR for muddy brown RGB(163, 130, 77)
+        den[50:66, 39:42] = (26, 35, 50)     # BGR for faded dark rib RGB(50, 35, 26)
+        den[40:44, 105:145] = (35, 80, 116)  # BGR for dark-yellow AA RGB(116, 80, 35)
+
+        L_out, cols_out = RC.absorb_halos(L, cols, den, S=4)
+        c_lbl, k_lbl = int(L_out[20, 20]), int(L_out[20, 50])
+        c1_vals = set(np.unique(L_out[30:66, 39:42]).tolist())
+        self.assertTrue(c1_vals <= {c_lbl, k_lbl}, f"Misassigned orange AA rib (Case 1) not dissolved into cream/black: {c1_vals}, {cols_out}")
+        self.assertIn(k_lbl, c1_vals, "Faded dark rib pixels in Case 1 did not reconnect into dark outline!")
+
+        k2_lbl, y1_lbl, y2_lbl = int(L_out[20, 120]), int(L_out[60, 120]), int(L_out[60, 145])
+        c2_vals = set(np.unique(L_out[40:44, 105:145]).tolist())
+        self.assertTrue(c2_vals <= {k2_lbl, y1_lbl, y2_lbl}, f"Multi-neighbor yellow/black AA bridge (Case 2) not dissolved: {c2_vals}, {cols_out}")
+
+        ctrl_lbl = int(L_out[40, 220])
+        self.assertNotIn(ctrl_lbl, (int(L_out[20, 200]), int(L_out[20, 230])), "Genuine orange jewel accent (Control) was falsely absorbed!")
+        self.assertGreater(int((L_out[30:66, 219:222] == ctrl_lbl).sum()), 80, "Genuine orange jewel shrunk unexpectedly!")
+
 
 if __name__ == "__main__":
     unittest.main()

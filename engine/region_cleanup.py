@@ -208,11 +208,24 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                 for i1 in range(len(top_n)):
                     for i2 in range(i1 + 1, len(top_n)):
                         a, c = top_n[i1], top_n[i2]
-                        if adj[b][a] < 0.22 * fg_border or adj[b][c] < 0.22 * fg_border:
-                            continue
-                        if adj[b][a] + adj[b][c] < 0.74 * fg_border:
-                            continue
                         if float(np.linalg.norm(col[a] - col[c])) < 45.0:
+                            continue
+                        cov_a = sum(
+                            cnt for n, cnt in nbrs
+                            if n in col and (n == a or float(np.linalg.norm(col[n] - col[a])) < 34.0)
+                        )
+                        cov_c = sum(
+                            cnt for n, cnt in nbrs
+                            if n in col and n != a and (
+                                n == c or (
+                                    float(np.linalg.norm(col[n] - col[c])) < 34.0
+                                    and float(np.linalg.norm(col[n] - col[a])) >= 34.0
+                                )
+                            )
+                        )
+                        if cov_a < 0.22 * fg_border or cov_c < 0.22 * fg_border:
+                            continue
+                        if cov_a + cov_c < 0.74 * fg_border:
                             continue
                         va = col[a] - col[c]; vv = float((va * va).sum()) + 1e-6
                         al = float(np.clip(((col[b] - col[c]) @ va) / vv, 0.0, 1.0))
@@ -255,6 +268,55 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                         da = ((pix_rgb - col[a_blk]) ** 2).sum(1)
                         dc_ = ((pix_rgb - col[c_fill]) ** 2).sum(1)
                         L[m] = np.where(da <= dc_, a_blk, c_fill)
+                        area4[b] = 0; changed = True
+                        continue
+
+            # (1c) Misassigned-color AA / faded dark-rib fragment rescue:
+            # Small thin region whose region colour `col[b]` strongly disagrees (>42 RGB) with its actual `den` pixels,
+            # while actual `den` sits cleanly between two flanking neighbours (a, c) -> dissolve and reconnect dark ribs.
+            if thick1[b] < 1.35 and area1[b] < 16.0 and len(nbrs) >= 2 and fg_border > 0:
+                m_b = (L == b)
+                pix_rgb = den[m_b][:, ::-1].astype(float)
+                den_mean = pix_rgb.mean(axis=0)
+                if float(np.linalg.norm(col[b] - den_mean)) > 42.0:
+                    best_1c = None
+                    top_n = [n for n, _ in nbrs[:4] if n in col and area4[n] > area4[b] * 0.7]
+                    for i1 in range(len(top_n)):
+                        for i2 in range(i1 + 1, len(top_n)):
+                            a, c = top_n[i1], top_n[i2]
+                            if float(np.linalg.norm(col[a] - col[c])) < 50.0:
+                                continue
+                            cov_a = sum(
+                                cnt for n, cnt in nbrs
+                                if n in col and (n == a or float(np.linalg.norm(col[n] - col[a])) < 34.0)
+                            )
+                            cov_c = sum(
+                                cnt for n, cnt in nbrs
+                                if n in col and n != a and (
+                                    n == c or (
+                                        float(np.linalg.norm(col[n] - col[c])) < 34.0
+                                        and float(np.linalg.norm(col[n] - col[a])) >= 34.0
+                                    )
+                                )
+                            )
+                            if cov_a < 0.18 * fg_border or cov_c < 0.18 * fg_border:
+                                continue
+                            if cov_a + cov_c < 0.65 * fg_border:
+                                continue
+                            va = col[a] - col[c]; vv = float((va * va).sum()) + 1e-6
+                            al = float(np.clip(((den_mean - col[c]) @ va) / vv, 0.0, 1.0))
+                            dist_den = float(np.linalg.norm(den_mean - (col[c] + al * va)))
+                            if 0.08 < al < 0.92 and dist_den < 40.0 and (best_1c is None or dist_den < best_1c[0]):
+                                best_1c = (dist_den, a, c)
+                    if best_1c is not None:
+                        _, a, c = best_1c
+                        va = col[a] - col[c]; vv = float((va * va).sum()) + 1e-6
+                        al_px = np.clip(((pix_rgb - col[c]) @ va) / vv, 0.0, 1.0)
+                        if min(lum_map[a], lum_map[c]) < 28.0 and max(lum_map[a], lum_map[c]) > 175.0:
+                            thr = 0.42 if lum_map[a] < 28.0 else 0.58
+                        else:
+                            thr = 0.50
+                        L[m_b] = np.where(al_px >= thr, a, c)
                         area4[b] = 0; changed = True
                         continue
 
