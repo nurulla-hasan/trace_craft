@@ -12,6 +12,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -429,6 +430,10 @@ def main() -> None:
 
         with open(os.path.join(args.out_dir, "history.json"), "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
+
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     ckpt_to_export = best_ckpt_path if os.path.isfile(best_ckpt_path) else (
         last_ckpt_path if os.path.isfile(last_ckpt_path) else None
