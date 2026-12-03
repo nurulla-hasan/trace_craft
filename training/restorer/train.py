@@ -263,8 +263,8 @@ def main() -> None:
     disc_opt: torch.optim.Optimizer | None = None
     scaler_d: torch.amp.GradScaler | None = None
     if use_gan:
-        base_disc: torch.nn.Module = VectorPatchDiscriminator().to(device)
-        disc = torch.nn.DataParallel(base_disc) if use_dp else base_disc
+        # Keep spectral_norm PatchGAN on primary CUDA device; avoid DataParallel replica hook leaks.
+        disc = VectorPatchDiscriminator().to(device)
         disc_opt = torch.optim.AdamW(disc.parameters(), lr=args.gan_lr, betas=(0.5, 0.999), weight_decay=1e-4)
         scaler_d = torch.amp.GradScaler("cuda", enabled=use_amp)
         print(f"Stage-2 PatchGAN sharpening scheduled from epoch {args.gan_start_epoch} (w_gan={args.w_gan})")
