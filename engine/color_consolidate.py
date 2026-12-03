@@ -257,7 +257,7 @@ def _match_consolidated_rep(
                     de94_lim = 5.6 if area_i >= 2500 else 6.6
                     if d_de94 < de94_lim and (tail_best is None or d_de94 < tail_best[0]):
                         tail_best = (d_de94, rh)
-                elif area_i < 4000 and dL <= 8.5 and d_rgb < 48.0 and (min(chi, rch) < 10.0 or dh <= 18.0):
+                elif area_i < 4000 and dL <= 8.5 and d_rgb < 48.0 and (min(chi, rch) < 10.0 or dh <= 18.0) and (max(chi, rch) < 25.0 or ch_ratio >= 0.76):
                     d_de94 = float(PAL.delta_e94(li, rl))
                     if d_de94 < 8.2 and (tail_best is None or d_de94 < tail_best[0]):
                         tail_best = (d_de94, rh)
@@ -366,14 +366,16 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                     dh = abs((h_r - rhue + 180.0) % 360.0 - 180.0)
                     d94 = float(PAL.delta_e94(li, rl))
                     hue_ok_tiny = (min(ch_r, rch) < 14.0) or (dh <= 24.0) or (d_rgb < 28.0 and dh <= 32.0)
+                    ch_ratio = min(ch_r, rch) / max(ch_r, rch, 1e-6)
+                    ch_ok = (max(ch_r, rch) < 25.0) or (ch_ratio >= 0.76)
                     matched = False
                     if a_r < 1200 and ic_r <= 3:
-                        matched = (d94 < 11.2 and d_rgb < 68.0 and dL <= 8.2 and hue_ok_tiny)
+                        matched = (d94 < 11.2 and d_rgb < 68.0 and dL <= 8.2 and hue_ok_tiny and ch_ok)
                     if (not matched) and (not co) and a_r < 4160 and ic_r <= 3:
-                        matched = (d94 < 11.2 and d_rgb < 50.0 and dL <= 8.2 and hue_ok_tiny)
+                        matched = (d94 < 11.2 and d_rgb < 50.0 and dL <= 8.2 and hue_ok_tiny and ch_ok)
                     if (not matched) and (not co) and a_r < 12800 and ic_r <= 3:
                         hue_ok_med = (min(ch_r, rch) < 12.0) or (dh <= 18.0) or (d_rgb < 22.0 and dh <= 26.0)
-                        matched = (d94 < 8.5 and d_rgb < 38.0 and dL <= 6.8 and hue_ok_med)
+                        matched = (d94 < 8.5 and d_rgb < 38.0 and dL <= 6.8 and hue_ok_med and ch_ok)
                     if (not matched) and (not co) and a_r < 28000 and ic_r <= 3:
                         hue_ok_strict = (min(ch_r, rch) < 12.0) or (dh <= 6.0)
                         matched = (d94 < 5.8 and d_rgb < 28.0 and dL <= 4.5 and hue_ok_strict)

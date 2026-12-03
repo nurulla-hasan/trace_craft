@@ -256,6 +256,59 @@ def unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.65, max_pair_dist=2
                     br_lbl = np.where(al_kb >= 0.50, kb, kd)
                     L[cy, cx] = np.where(m_corr, kb, np.where(m_br, br_lbl, lm))
 
+            # Phase 15: Palette-aware narrow ridge-gap rescue for attenuated midtone gaps
+            # sandwiched between a darker midtone bevel (lm) and a dark outline (kd).
+            _ridge_axes = ((1, 0), (0, 1), (1, 1), (1, -1))
+            _fringe_el = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            for kb, lm, kd, _ in triples:
+                if PY[kd] >= 60.0:
+                    continue
+                r_cand = mask & (L == lm) & (D_seed[kd] <= 13.0) & (D_seed[kb] <= 36.0)
+                if not r_cand.any():
+                    continue
+                ry0, rx0 = np.where(r_cand)
+                ip_r = den_f[ry0, rx0]
+                v_mb = pal_f[kb] - pal_f[lm]
+                vv_mb = float((v_mb * v_mb).sum()) + 1e-6
+                al_mb = np.clip(((ip_r - pal_f[lm]) * v_mb[None, :]).sum(axis=1) / vv_mb, 0.0, 1.0)
+                res_mb = ((ip_r - (pal_f[lm] + al_mb[:, None] * v_mb[None, :])) ** 2).sum(axis=1)
+                bright_ok = (Y_den[ry0, rx0] > PY[lm] + 6.0) & (al_mb >= 0.30) & (res_mb < np.float32(10.0 ** 2))
+                if not bright_ok.any():
+                    continue
+                ry, rx = ry0[bright_ok], rx0[bright_ok]
+                y_p = Y_den[ry, rx]
+                is_ridge = np.zeros(len(ry), dtype=bool)
+                for dy, dx in _ridge_axes:
+                    for sgn in (1, -1):
+                        has_kd = np.zeros(len(ry), dtype=bool)
+                        for r_step in (4, 7, 10, 13):
+                            ny = np.clip(ry + sgn * dy * r_step, 0, H - 1)
+                            nx = np.clip(rx + sgn * dx * r_step, 0, W - 1)
+                            has_kd |= (L[ny, nx] == kd)
+                        has_dark_lm = np.zeros(len(ry), dtype=bool)
+                        for r_step in (6, 9, 12, 15):
+                            ny = np.clip(ry - sgn * dy * r_step, 0, H - 1)
+                            nx = np.clip(rx - sgn * dx * r_step, 0, W - 1)
+                            has_dark_lm |= ((L[ny, nx] == lm) & (Y_den[ny, nx] <= y_p - 6.5))
+                        is_ridge |= (has_kd & has_dark_lm)
+                if not is_ridge.any():
+                    continue
+                hit_m = np.zeros((H, W), dtype=np.uint8)
+                hit_m[ry[is_ridge], rx[is_ridge]] = 1
+                _, cc_h, st_h, _ = cv2.connectedComponentsWithStats(hit_m, connectivity=8)
+                lut_h = st_h[:, 4] >= 16
+                lut_h[0] = False
+                hit_keep = lut_h[cc_h]
+                if hit_keep.any():
+                    L[hit_keep] = kb
+                    fringe = (cv2.dilate(hit_keep.astype(np.uint8), _fringe_el) > 0) & mask & (clean_seed < 0) & (L == lm)
+                    if fringe.any():
+                        fy, fx = np.where(fringe)
+                        v_fk = pal_f[kb] - pal_f[kd]
+                        vv_fk = float((v_fk * v_fk).sum()) + 1e-6
+                        al_fk = np.clip(((den_f[fy, fx] - pal_f[kd]) * v_fk[None, :]).sum(axis=1) / vv_fk, 0.0, 1.0)
+                        L[fy, fx] = np.where(al_fk >= 0.50, kb, kd)
+
         # Complementary-hue neutral AA ghost suppressor:
         # Removes low-chroma grey intermediate blobs (<= 80 4x-px) or unseeded AA strips caught strictly
         # between two high-chroma opposing-hue regions (e.g. red & teal party-hat stripes).

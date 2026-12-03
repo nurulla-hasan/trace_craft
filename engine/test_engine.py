@@ -2435,6 +2435,135 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         aa_foot_right = int((L[70:74, 60:85] == 1).sum())
         self.assertEqual(aa_foot_left + aa_foot_right, 0, f"Linear 0/2 AA hijacked onto collinear midtone bar (foot flare): left={aa_foot_left}, right={aa_foot_right}")
 
+    def test_phase15_narrow_bright_ridge_gap_between_midtone_and_dark_outline(self) -> None:
+        from . import unmix as UX
+
+        H, W = 80, 100
+        den = np.full((H, W, 3), 255, dtype=np.uint8)
+        mask = np.ones((H, W), dtype=bool)
+
+        # Collinear 3-tone Candy #13 palette (BGR): 0=medium brown, 1=dark brown, 2=dark outline
+        pal_bgr = np.array([[35, 56, 116], [22, 36, 83], [10, 6, 36]], dtype=np.uint8)
+
+        seed_lbl = np.full((H, W), -1, dtype=np.int32)
+        seed_lbl[:, 0:30] = 0
+        seed_lbl[:, 30:64] = 1
+        seed_lbl[:, 67:100] = 2
+
+        den[:, 0:30] = pal_bgr[0]
+        den[:, 30:64] = pal_bgr[1]
+        den[:, 67:100] = pal_bgr[2]
+        den[:, 64:67] = (16, 22, 60)
+
+        # Top half (y=5..45): bevel (23,33,78) + attenuated bright ridge gap (27,46,94) at x=54..64
+        den[5:45, 30:54] = (23, 33, 78)
+        den[5:45, 54:64] = (27, 46, 94)
+
+        # Bottom half (y=50..78): solid dark-brown bevel directly touching outline (NO bright ridge)
+        den[50:78, 30:64] = pal_bgr[1]
+
+        L = UX.unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.50)
+
+        ridge_rescued = float((L[15:35, 56:62] == 0).mean())
+        self.assertGreaterEqual(ridge_rescued, 0.80, f"Narrow bright ridge gap not rescued to midtone: rescued={ridge_rescued:.3f}")
+
+        ctrl_kept = float((L[60:75, 40:62] == 1).mean())
+        self.assertGreaterEqual(ctrl_kept, 0.95, f"Control dark bevel was falsely altered: kept={ctrl_kept:.3f}")
+
+    def test_phase16a_snap_hv_caps_endpoint_shift_on_long_tilted_line(self) -> None:
+        from . import curve_solver as CS
+
+        S = 4.0
+        # Seg 1 is 78px tall tilted 1.50 deg (dx = 2.04px -> endpoint shift would be 1.02px > max_shift 0.30px)
+        dx_tilt = 2.04 * S
+        L_y = 78.0 * S
+        p0 = np.array([20.0 * S, 10.0 * S])
+        p1 = np.array([100.0 * S, 10.0 * S])
+        p2 = np.array([100.0 * S + dx_tilt, 10.0 * S + L_y])
+        p3 = np.array([20.0 * S, 10.0 * S + L_y])
+
+        def _line(a, b):
+            d = b - a
+            return np.array([a, a + d / 3.0, a + 2.0 * d / 3.0, b], dtype=np.float64)
+
+        closed_segs = [_line(p0, p1), _line(p1, p2), _line(p2, p3), _line(p3, p0)]
+        snapped_c = CS.snap_hv_closed_segs(closed_segs, S=S, angle_deg=1.8, min_len=3.5, line_tol=0.16)
+        self.assertGreater(abs(float(snapped_c[1][3, 0] - snapped_c[1][0, 0])), 1.5 * S,
+                           f"Long 1.5deg tilted wall was over-snapped (>1px shift): {snapped_c[1]}")
+
+        open_segs = [_line(p0, p1), _line(p1, p2), _line(p2, p3)]
+        snapped_o = CS.snap_hv_open_segs(open_segs, S=S, angle_deg=1.8, min_len=3.5, line_tol=0.16)
+        self.assertGreater(abs(float(snapped_o[1][3, 0] - snapped_o[1][0, 0])), 1.5 * S,
+                           f"Open 1.5deg tilted wall was over-snapped: {snapped_o[1]}")
+
+        # Genuinely near-vertical wall (dx = 0.35px -> 0.175px shift <= 0.30) must still snap cleanly
+        p2_nv = np.array([100.0 * S + 0.35 * S, 10.0 * S + L_y])
+        closed_nv = [_line(p0, p1), _line(p1, p2_nv), _line(p2_nv, p3), _line(p3, p0)]
+        snapped_nv = CS.snap_hv_closed_segs(closed_nv, S=S, angle_deg=1.8, min_len=3.5, line_tol=0.16)
+        self.assertLess(abs(float(snapped_nv[1][3, 0] - snapped_nv[1][0, 0])), 1e-4,
+                        f"Near-vertical wall (0.175px shift) failed to snap: {snapped_nv[1]}")
+
+        # _snap_run_axis_and_endpoints: cantilevered 78px run tilted 1.15deg (dx=1.57px > max_shift 0.30) must NOT snap
+        Q_tilt = np.vstack([
+            np.column_stack([np.linspace(100.0 * S, 100.0 * S + 1.57 * S, 40), np.linspace(10.0 * S, 88.0 * S, 40)]),
+            np.array([[105.0 * S, 89.0 * S], [110.0 * S, 89.0 * S]]),
+        ])
+        u_t = (Q_tilt[39] - Q_tilt[0]) / np.hypot(*(Q_tilt[39] - Q_tilt[0]))
+        sn_tilt = CS._snap_run_axis_and_endpoints([(0, 39, Q_tilt[0], u_t)], Q_tilt, closed_loop=False, S=S)
+        self.assertGreater(abs(float(sn_tilt[0][3][0] - sn_tilt[0][2][0])), 1.2 * S,
+                           f"_snap_run_axis_and_endpoints over-snapped 1.57px tilted run: {sn_tilt[0]}")
+        Q_nv = np.vstack([
+            np.column_stack([np.linspace(100.0 * S, 100.0 * S + 0.15 * S, 40), np.linspace(10.0 * S, 88.0 * S, 40)]),
+            np.array([[105.0 * S, 89.0 * S], [110.0 * S, 89.0 * S]]),
+        ])
+        u_nv = (Q_nv[39] - Q_nv[0]) / np.hypot(*(Q_nv[39] - Q_nv[0]))
+        sn_nv = CS._snap_run_axis_and_endpoints([(0, 39, Q_nv[0], u_nv)], Q_nv, closed_loop=False, S=S)
+        self.assertLess(abs(float(sn_nv[0][3][0] - sn_nv[0][2][0])), 1e-4,
+                        f"_snap_run_axis_and_endpoints failed to snap 0.15px run: {sn_nv[0]}")
+
+    def test_phase16a_rescue_ai_erased_chromatic_cream_fill(self) -> None:
+        from . import segment as SEG
+
+        crop = np.full((48, 60, 3), 255, dtype=np.uint8)
+        crop[10:38, 10:50] = (12, 11, 18)          # dark outline ring (med >= 65)
+        crop[16:32, 16:25] = (210, 247, 254)      # enclosed cream tooth (area=2304 < 3500)
+        crop[16:32, 35:44] = (255, 255, 255)      # genuine enclosed pure-white hole (area=2304 < 3500, d_ext=24<=28)
+
+        raw_cub = cv2.resize(crop, (240, 192), interpolation=cv2.INTER_NEAREST).astype(np.float32)
+        den = cv2.resize(crop, (240, 192), interpolation=cv2.INTER_NEAREST)
+        den[16 * 4:32 * 4, 16 * 4:25 * 4] = (254, 255, 255)  # simulate AI bleaching cream tooth to pure white
+        diff = (255 - den.min(axis=2)).astype(np.int32)
+        med = int(np.median(diff[diff > 14]))
+        self.assertGreaterEqual(med, 65)
+
+        bg = SEG._build_background_mask(den, diff, med, 14, raw_cub=raw_cub)
+        tooth_bg = bg[18 * 4:30 * 4, 18 * 4:23 * 4]
+        self.assertFalse(bool(tooth_bg.any()), "AI-bleached cream tooth was falsely punched as white background hole!")
+        tooth_den = den[18 * 4:30 * 4, 18 * 4:23 * 4]
+        self.assertLess(int(tooth_den[:, :, 0].mean()), 220, f"Cream tooth color not restored in den: {tooth_den.mean(axis=(0,1))}")
+        white_hole_bg = bg[18 * 4:30 * 4, 37 * 4:42 * 4]
+        self.assertTrue(bool(white_hole_bg.all()), "Genuine enclosed white hole failed to be marked as background!")
+
+    def test_phase16a_color_consolidate_guards_pastel_pink_from_neon_red(self) -> None:
+        from . import build_planar as BP
+
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'
+            '<g id="icon-01"><path fill="#f95360" d="M0 0h10v10z"/></g>'
+            '<g id="icon-02"><path fill="#e97a73" d="M20 0h10v10z"/></g>'
+            '<g id="icon-03"><path fill="#a6e773" d="M40 0h10v10z"/></g>'
+            '<g id="icon-04"><path fill="#413545" d="M60 0h10v10z"/></g>'
+            '</svg>'
+        )
+        regions = [
+            ("#f95360", 25000),
+            ("#a6e773", 18000),
+            ("#413545", 15000),
+            ("#e97a73", 1500),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#e97a73"], "#e97a73", f"Pastel pink #e97a73 collapsed into neon red #f95360: {cmap}")
+
 
 if __name__ == "__main__":
     unittest.main()

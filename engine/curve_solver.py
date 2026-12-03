@@ -1046,19 +1046,22 @@ def _scan_locked_straight_runs(Q_scan, S=4.0, closed_loop=False):
     return runs
 
 
-def _snap_run_axis_and_endpoints(runs, Q_raw, closed_loop=False):
-    """Snap near-H/V runs within 2 deg and compute exact endpoints keeping open ends FIXED."""
+def _snap_run_axis_and_endpoints(runs, Q_raw, closed_loop=False, S=4.0, max_shift=0.30):
+    """Snap near-H/V runs within 2 deg (capped by max_shift) and compute exact endpoints keeping open ends FIXED."""
     sin_2deg = float(np.sin(np.radians(2.0)))
     m = len(Q_raw)
+    max_s = max_shift * S
     snapped = []
     for i0, i1, c_tls, u_tls in runs:
         fixed_start = (not closed_loop) and (i0 == 0)
         fixed_end = (not closed_loop) and (i1 == m - 1)
         u_eff = u_tls.copy()
         c_eff = c_tls.copy()
-        if abs(float(u_eff[1])) < sin_2deg:
+        L_run = float(np.hypot(*(Q_raw[i1] - Q_raw[i0])))
+        disp_mult = 1.0 if (fixed_start ^ fixed_end) else 0.5
+        if abs(float(u_eff[1])) < sin_2deg and disp_mult * L_run * abs(float(u_eff[1])) <= max_s:
             u_eff = np.array([1.0 if u_eff[0] >= 0.0 else -1.0, 0.0], dtype=np.float64)
-        elif abs(float(u_eff[0])) < sin_2deg:
+        elif abs(float(u_eff[0])) < sin_2deg and disp_mult * L_run * abs(float(u_eff[0])) <= max_s:
             u_eff = np.array([0.0, 1.0 if u_eff[1] >= 0.0 else -1.0], dtype=np.float64)
         if fixed_start and not fixed_end:
             c_eff = Q_raw[0].copy()
@@ -1194,7 +1197,7 @@ def fit_span_locking_straight_runs(
         if not runs:
             return _fallback_smooth_fit(Qw, sm_c, md_c, err_c, S, lt_eff, at_eff, fair_weight, max_node_shift, True)
 
-    locked = _snap_run_axis_and_endpoints(runs, Qw, closed_loop=closed_loop)
+    locked = _snap_run_axis_and_endpoints(runs, Qw, closed_loop=closed_loop, S=S)
     out = []
     if closed_loop:
         n_l = len(locked)
@@ -1260,7 +1263,7 @@ def snap_bilateral_symmetry(pts, S=4.0, p95_tol=0.35, max_tol=0.70, blend=0.35):
     return pts
 
 
-def snap_hv_open_segs(segs, S=4.0, angle_deg=1.3, min_len=4.0, line_tol=0.14):
+def snap_hv_open_segs(segs, S=4.0, angle_deg=1.3, min_len=4.0, line_tol=0.14, max_shift=0.30):
     """Snap interior near-horizontal / near-vertical straight segments on an open chain to
     exact H/V while keeping chain start/end vertices (`segs[0][0]`, `segs[-1][3]`) 100% FIXED."""
     n = len(segs)
@@ -1270,6 +1273,7 @@ def snap_hv_open_segs(segs, S=4.0, angle_deg=1.3, min_len=4.0, line_tol=0.14):
     sin_thr = np.sin(np.radians(angle_deg))
     lt = line_tol * S
     ml = min_len * S
+    max_disp = 2.0 * max_shift * S
 
     for k in range(1, n - 1):
         c = out[k]
@@ -1280,7 +1284,7 @@ def snap_hv_open_segs(segs, S=4.0, angle_deg=1.3, min_len=4.0, line_tol=0.14):
         nn = np.array([-ch[1], ch[0]], dtype=np.float64) / L
         if max(abs(float((c[1] - c[0]) @ nn)), abs(float((c[2] - c[0]) @ nn))) > lt:
             continue
-        if abs(ch[1]) / L < sin_thr:
+        if abs(ch[1]) <= max_disp and abs(ch[1]) / L < sin_thr:
             ym = 0.5 * (c[0, 1] + c[3, 1])
             d0 = ym - c[0, 1]; d3 = ym - c[3, 1]
             c[0, 1] = ym; c[3, 1] = ym
@@ -1290,7 +1294,7 @@ def snap_hv_open_segs(segs, S=4.0, angle_deg=1.3, min_len=4.0, line_tol=0.14):
             nxt = out[k + 1]
             prev[3, 1] = ym; prev[2, 1] += d0
             nxt[0, 1] = ym; nxt[1, 1] += d3
-        elif abs(ch[0]) / L < sin_thr:
+        elif abs(ch[0]) <= max_disp and abs(ch[0]) / L < sin_thr:
             xm = 0.5 * (c[0, 0] + c[3, 0])
             d0 = xm - c[0, 0]; d3 = xm - c[3, 0]
             c[0, 0] = xm; c[3, 0] = xm
@@ -1303,7 +1307,7 @@ def snap_hv_open_segs(segs, S=4.0, angle_deg=1.3, min_len=4.0, line_tol=0.14):
     return out
 
 
-def snap_hv_closed_segs(segs, S=1.0, angle_deg=1.5, min_len=2.2, line_tol=0.14):
+def snap_hv_closed_segs(segs, S=1.0, angle_deg=1.5, min_len=2.2, line_tol=0.14, max_shift=0.30):
     """Snap near-horizontal / near-vertical straight segments inside a closed loop to exact H/V
     while updating the adjacent segment endpoint identically so the loop remains 100% closed."""
     n = len(segs)
@@ -1313,6 +1317,7 @@ def snap_hv_closed_segs(segs, S=1.0, angle_deg=1.5, min_len=2.2, line_tol=0.14):
     sin_thr = np.sin(np.radians(angle_deg))
     lt = line_tol * S
     ml = min_len * S
+    max_disp = 2.0 * max_shift * S
 
     for k in range(n):
         c = out[k]
@@ -1324,7 +1329,7 @@ def snap_hv_closed_segs(segs, S=1.0, angle_deg=1.5, min_len=2.2, line_tol=0.14):
         if max(abs(float((c[1] - c[0]) @ nn)), abs(float((c[2] - c[0]) @ nn))) > lt:
             continue
         # Straight segment! Check horizontal or vertical
-        if abs(ch[1]) / L < sin_thr:
+        if abs(ch[1]) <= max_disp and abs(ch[1]) / L < sin_thr:
             ym = 0.5 * (c[0, 1] + c[3, 1])
             d0 = ym - c[0, 1]; d3 = ym - c[3, 1]
             c[0, 1] = ym; c[3, 1] = ym
@@ -1335,7 +1340,7 @@ def snap_hv_closed_segs(segs, S=1.0, angle_deg=1.5, min_len=2.2, line_tol=0.14):
             nxt = out[(k + 1) % n]
             prev[3, 1] = ym; prev[2, 1] += d0
             nxt[0, 1] = ym; nxt[1, 1] += d3
-        elif abs(ch[0]) / L < sin_thr:
+        elif abs(ch[0]) <= max_disp and abs(ch[0]) / L < sin_thr:
             xm = 0.5 * (c[0, 0] + c[3, 0])
             d0 = xm - c[0, 0]; d3 = xm - c[3, 0]
             c[0, 0] = xm; c[3, 0] = xm

@@ -177,7 +177,7 @@ def _rescue_ai_erased_features(crop, up, den, diff, med):
     return raw_lin, raw_cub, raw_diff_c, diff, med
 
 
-def _build_background_mask(den, diff, med, glow_px):
+def _build_background_mask(den, diff, med, glow_px, raw_cub=None):
     """Build exterior background mask including border flood-fill, JPEG glow bay, and enclosed white holes."""
     bg_thr = 10 if med < 60 else 14
     n_bg1, lab_cc = cv2.connectedComponents((diff < bg_thr).astype(np.uint8))
@@ -218,6 +218,16 @@ def _build_background_mask(den, diff, med, glow_px):
                 core_diff = float(np.percentile(diff[sl][deep_m], 25))
                 core_ch = float(np.median(chroma_tmp[sl][deep_m]))
                 min_d_ext = float(d_ext[sl][mm].min())
+                if raw_cub is not None:
+                    raw_d = raw_cub[sl][deep_m]
+                    raw_core_diff = float(np.median(255.0 - raw_d.min(axis=1)))
+                    raw_core_span = float(np.median(raw_d.max(axis=1) - raw_d.min(axis=1)))
+                    if raw_core_diff >= 24.0 or raw_core_span >= 18.0:
+                        fix_m = mm & (diff[sl] < 20)
+                        if fix_m.any():
+                            den[sl][fix_m] = np.clip(np.round(raw_cub[sl][fix_m]), 0, 255).astype(np.uint8)
+                            diff[sl][fix_m] = (255 - den[sl][fix_m].min(axis=1)).astype(np.int32)
+                        continue
                 if core_diff < 15.0 and core_ch < 6.0 and min_d_ext <= 28.0 and area < 3500:
                     pad_sl = (slice(max(0, sl[0].start - 3), min(den.shape[0], sl[0].stop + 3)),
                               slice(max(0, sl[1].start - 3), min(den.shape[1], sl[1].stop + 3)))
@@ -459,7 +469,7 @@ def upscale_and_mask(crop_bgr, S=SCALE, pad=8, bil=(7, 18, 7), glow_px=14, pale_
     if up_4x is not None:
         raw_lin, raw_cub, raw_diff_c, diff, med = _rescue_ai_erased_features(crop, up, den, diff, med)
 
-    bg = _build_background_mask(den, diff, med, glow_px)
+    bg = _build_background_mask(den, diff, med, glow_px, raw_cub=raw_cub)
     if up_4x is not None:
         bg, diff = _suppress_ai_hallucinations(crop, up, den, bg, diff, med, raw_lin, raw_cub)
 
