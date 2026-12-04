@@ -137,17 +137,30 @@ def refine_chains_1x_coverage(chains, pal_rgb, raw_crop_bgr, pad=8, S=4, max_shi
         perp_ratio = np.linalg.norm(I0 - proj, axis=1) / norm_v
 
         a_mid = 0.5 * (ap + am)
-        valid = (
-            (perp_ratio < 0.25)
-            & ((ap - am) >= 0.35)
-            & (ap > a0)
-            & (a0 > am)
-        )
+        yL = 0.299 * cL[0] + 0.587 * cL[1] + 0.114 * cL[2]
+        yR = 0.299 * cR[0] + 0.587 * cR[1] + 0.114 * cR[2]
+        is_int_ink_edge = (c['left'] >= 0 and c['right'] >= 0 and norm_v >= 90.0 and min(yL, yR) < 35.0)
+        eff_max = max(max_shift_1x, 0.34) if is_int_ink_edge else max_shift_1x
+        eff_damp = max(damping, 0.72) if is_int_ink_edge else damping
+        if is_int_ink_edge:
+            valid = (
+                (perp_ratio < 0.28)
+                & ((ap - am) >= 0.35)
+                & (ap >= a0 - 1e-4)
+                & (a0 >= am - 1e-4)
+            )
+        else:
+            valid = (
+                (perp_ratio < 0.25)
+                & ((ap - am) >= 0.35)
+                & (ap > a0)
+                & (a0 > am)
+            )
         if not valid.any():
             continue
 
         slope = np.maximum((ap - am) / 1.50, 0.75)
-        ds = np.where(valid, np.clip((a_mid - a0) / slope, -max_shift_1x, max_shift_1x) * damping, 0.0)
+        ds = np.where(valid, np.clip((a_mid - a0) / slope, -eff_max, eff_max) * eff_damp, 0.0)
         if not closed:
             ds[0] = 0.0
             ds[-1] = 0.0
@@ -159,7 +172,7 @@ def refine_chains_1x_coverage(chains, pal_rgb, raw_crop_bgr, pad=8, S=4, max_shi
                 ds[1:-1] = 0.5 * ds[1:-1] + 0.25 * (ds[:-2] + ds[2:])
                 ds[0] = 0.0
                 ds[-1] = 0.0
-        ds = np.clip(ds, -max_shift_1x, max_shift_1x)
+        ds = np.clip(ds, -eff_max, eff_max)
 
         Q_new = Q + (ds * S)[:, None] * n_left
         if closed:
@@ -170,6 +183,45 @@ def refine_chains_1x_coverage(chains, pal_rgb, raw_crop_bgr, pad=8, S=4, max_shi
             c['pts'] = Q_new
 
     return chains
+
+def inset_ink_chains(chains, pal_rgb, S=4.0, amount_1x=0.12, ink_luma=45.0, taper=4):
+    """Shrink dark-ink regions by `amount_1x` output pixels by moving the shared ink/fill boundary
+    into the ink side. The same chain is walked by both adjacent fills, so the boundary moves for
+    both and no seam is opened. Open-chain endpoints are tapered to keep junction vertices fixed.
+    """
+    if not chains or pal_rgb is None or amount_1x <= 0.0:
+        return chains
+    shift_px = float(amount_1x) * float(S)
+
+    def luma(idx):
+        if idx is None or idx < 0 or idx >= len(pal_rgb):
+            return 255.0
+        c = np.asarray(pal_rgb[idx], dtype=np.float64)
+        return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+
+    for c in chains:
+        ink_l = luma(int(c['left'])) < ink_luma
+        ink_r = luma(int(c['right'])) < ink_luma
+        if ink_l == ink_r:
+            continue
+        Q = c['pts']
+        closed = bool(c['closed'])
+        base = Q[:-1] if closed else Q
+        if len(base) < 3:
+            continue
+        _, n_left = _chain_tangents_normals(base, closed)
+        sign = 1.0 if ink_l else -1.0          # +n_left points at the left region
+        w = np.full(len(base), sign * shift_px)
+        if (not closed) and taper > 0:
+            k = min(int(taper), (len(base) - 1) // 2)
+            if k > 0:
+                ramp = np.linspace(0.0, 1.0, k + 1)[1:]
+                w[:k] *= ramp
+                w[-k:] *= ramp[::-1]
+        new = base + w[:, None] * n_left
+        c['pts'] = np.vstack([new, new[:1]]) if closed else new
+    return chains
+
 
 def smooth_parallel_ribbon_chains(chains, L, S=4.0, max_shift=0.24):
     """Phase 3 Parallel-Stroke / Ribbon Uniformity Prior:

@@ -7,6 +7,7 @@ Label map (HxW ints, -1 = transparent) -> watertight regions via modular stages:
   - svg_emit: compact relative SVG path/primitive serialization
 """
 import math
+import os
 import numpy as np
 from collections import defaultdict
 from . import bezier_fit as BF
@@ -21,6 +22,7 @@ from .topology import (
     extract_chains, _bilerp_rgb, _chain_tangents_normals,
     refine_chains_1x_coverage, smooth_parallel_ribbon_chains,
     straighten_collinear_tjunctions, subpixel_refine_chains,
+    inset_ink_chains,
 )
 from .primitives import (
     _signed_area, fit_primitive, prim_loop_d, prim_element,
@@ -35,6 +37,11 @@ try:
     import tracecraft_core as _TC
 except ImportError:
     _TC = None
+
+# Sub-pixel ink calibration: dark outlines are re-inked ~0.2 px too wide by the 4x restorer.
+# Move every ink/fill boundary 0.12 px (output scale) into the ink so stroke width matches the
+# source artwork. Override with TRACECRAFT_INK_INSET=0 to disable (e.g. for monochrome sheets).
+INK_INSET_1X = float(os.environ.get("TRACECRAFT_INK_INSET", "0.12"))
 
 
 def _resample_open(P, step):
@@ -207,11 +214,11 @@ def _cleanup_open_end_notches(segs, S=4):
         out[-2:] = [merged]
     return out
 
-def _select_corners(n, ang, ang_m, lk_set, corner_deg, win=3, closed=False):
+def _select_corners(n, ang, ang_m, lk_set, corner_deg, win=3, closed=False, min_sep=None, ang_m_thr=26.0):
     """Pick crisp corner indices while excluding double-cuts near sharpened corners or wide bevels."""
     raw = {
         int(i)
-        for i in np.where(((ang > corner_deg) & (ang_m > 26.0)) | ((ang > 38.0) & (ang_m > 56.0)))[0]
+        for i in np.where(((ang > corner_deg) & (ang_m > ang_m_thr)) | ((ang > 38.0) & (ang_m > 56.0)))[0]
     }
     if lk_set:
         if closed:
@@ -220,7 +227,7 @@ def _select_corners(n, ang, ang_m, lk_set, corner_deg, win=3, closed=False):
             raw = {i for i in raw if all(abs(i - l) > 7 for l in lk_set)}
     cand = raw | set(lk_set)
     score = ang_m + 0.35 * ang
-    min_sep = max(6, win * 2)
+    min_sep = max(6, win * 2) if min_sep is None else min_sep
     ordered = sorted(cand, key=lambda i: (0 if i in lk_set else 1, -float(score[i]), i))
     kept = []
     for i in ordered:
@@ -343,17 +350,30 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
 def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, line_tol=None, arc_tol=None):
     lt_eff = LINE_TOL if line_tol is None else line_tol
     at_eff = ARC_TOL if arc_tol is None else arc_tol
-    per = float(np.hypot(*np.diff(np.asarray(pts, float), axis=0).T).sum())
+    pts_arr = np.asarray(pts, float)
+    per = float(np.hypot(*np.diff(pts_arr, axis=0).T).sum())
+    loop_area = abs(_signed_area(pts_arr[:-1])) if len(pts_arr) >= 4 else 0.0
+    thin_stroke = (not fair) and (per >= 24.0) and (
+        (loop_area / max(per, 1.0) < 0.85 * S)
+        or (per < 75.0 * S and (per * per) / max(loop_area, 1.0) >= 38.0)
+    )
     # Small closed loops (eye highlights, blushes, teardrops): finer resampling (step=1.0) & high corner_deg=65
     # so ovals NEVER get chopped into pointy lemons and tiny dots NEVER become pentagons!
-    small = per < 90.0
-    step = 1.0 if small else 2.0
-    cdeg = 65.0 if small else 54.0
-    sm_eff = int(max(8, min(smooth, (per / step / 5.0) ** 2))) if small else int(min(smooth, (per / 2.0 / 6.0) ** 2))
+    small = per < 90.0 and (not thin_stroke)
+    step = 1.0 if (small or thin_stroke) else 2.0
+    cdeg = 42.0 if thin_stroke else (65.0 if small else 54.0)
+    if thin_stroke:
+        sm_eff = min(smooth, 4)
+        err_fit = min(err, 0.45)
+        md_fit = min(max_dev, 0.55) if max_dev is not None else 0.55
+    else:
+        sm_eff = int(max(8, min(smooth, (per / step / 5.0) ** 2))) if small else int(min(smooth, (per / 2.0 / 6.0) ** 2))
+        err_fit = err
+        md_fit = max_dev
     if mdl_solver:
         P = BF.resample_closed(np.asarray(pts[:-1], float), step)
         if P is not None and len(P) >= 10:
-            use_fair = not small
+            use_fair = (not small) and (not thin_stroke)
             if use_fair and sm_eff > 0:
                 P = BF.de_notch(P, closed=True, iters=2 if fair else 1)
             lk_loop = set()
@@ -365,25 +385,34 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                     P = P_sh
                     lk_loop = lk_raw
             n = len(P)
-            Ps = BF.taubin(P, 3, True, max_dev=max_dev)
-            ang = BF.turning_angles(Ps, 3)
-            win_m = min(6, max(3, n // 5))
-            ang_m = BF.turning_angles(Ps, win_m) if win_m > 3 else ang
-            corners = _select_corners(n, ang, ang_m, lk_loop, cdeg, win=3, closed=True)
+            Ps = BF.taubin(P, 2 if thin_stroke else 3, True, max_dev=md_fit)
+            win_c = 2 if thin_stroke else 3
+            ang = BF.turning_angles(Ps, win_c)
+            win_m = min(4 if thin_stroke else 6, max(win_c, n // (6 if thin_stroke else 5)))
+            ang_m = BF.turning_angles(Ps, win_m) if win_m > win_c else ang
+            corners = _select_corners(
+                n, ang, ang_m, lk_loop, cdeg, win=win_c, closed=True,
+                min_sep=(4 if thin_stroke else None),
+                ang_m_thr=(18.0 if thin_stroke else 26.0),
+            )
             out = []
             if len(corners) == 0:
                 s = int(np.argmax(ang))
                 if use_fair and fair:
                     sm_c = min(36, max(sm_eff, int(n * 1.2))) if (n >= 12 and sm_eff > 0) else sm_eff
-                    md_c = min(max_dev, 1.35) if (n >= 16 and max_dev is not None) else 1.35
-                    err_c = max(err, 1.18) if n >= 14 else err
+                    md_c = min(md_fit, 1.35) if (n >= 16 and md_fit is not None) else 1.35
+                    err_c = max(err_fit, 1.18) if n >= 14 else err_fit
+                elif thin_stroke:
+                    sm_c = min(sm_eff, 4)
+                    md_c = md_fit
+                    err_c = err_fit
                 else:
                     sm_c = min(sm_eff, 14) if (use_fair and n >= 12 and sm_eff > 0) else sm_eff
-                    md_c = min(max_dev, 0.90) if max_dev is not None else 0.90
-                    err_c = err
+                    md_c = min(md_fit, 0.90) if md_fit is not None else 0.90
+                    err_c = err_fit
                 Pr_raw = np.roll(P, -s, axis=0)
-                fw = 0.16 if (use_fair and fair) else 0.08
-                mns = 0.36 if (use_fair and fair) else 0.24
+                fw = 0.16 if (use_fair and fair) else (0.04 if thin_stroke else 0.08)
+                mns = 0.36 if (use_fair and fair) else (0.14 if thin_stroke else 0.24)
                 if use_fair and n >= 14:
                     out = CS.fit_span_locking_straight_runs(
                         Pr_raw, sm_c, md_c, err_c, S=S, lt_eff=lt_eff, at_eff=at_eff,
@@ -410,12 +439,16 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                             continue
                     if use_fair and fair:
                         sm_c = min(36, max(sm_eff, int(m * 1.2))) if (m >= 12 and sm_eff > 0) else sm_eff
-                        md_c = min(max_dev, 1.35) if (m >= 16 and max_dev is not None) else 1.35
-                        err_c = max(err, 1.18) if m >= 14 else err
+                        md_c = min(md_fit, 1.35) if (m >= 16 and md_fit is not None) else 1.35
+                        err_c = max(err_fit, 1.18) if m >= 14 else err_fit
+                    elif thin_stroke:
+                        sm_c = min(sm_eff, 4)
+                        md_c = md_fit
+                        err_c = err_fit
                     else:
                         sm_c = min(sm_eff, 14) if (use_fair and m >= 12 and sm_eff > 0) else sm_eff
-                        md_c = min(max_dev, 0.90) if max_dev is not None else 0.90
-                        err_c = err
+                        md_c = min(md_fit, 0.90) if md_fit is not None else 0.90
+                        err_c = err_fit
                     if use_fair and m >= 14:
                         fw = 0.16 if fair else 0.08
                         mns = 0.36 if fair else 0.24
@@ -430,8 +463,8 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                         k_t = min(3, len(Q) - 1)
                         ta = BF._unit(Q[k_t] - Q[0]); tb = BF._unit(Q[-1 - k_t] - Q[-1])
                         if len(Q) >= 8:
-                            fw = 0.16 if (use_fair and fair) else 0.08
-                            mns = 0.36 if (use_fair and fair) else 0.24
+                            fw = 0.16 if (use_fair and fair) else (0.04 if thin_stroke else 0.08)
+                            mns = 0.36 if (use_fair and fair) else (0.14 if thin_stroke else 0.24)
                             out += CS.solve_smooth_span(Q, ta, tb, err=err_c, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
                         else:
                             out += BF.fit_cubic(Q, ta, tb, err_c)
@@ -484,6 +517,7 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
         subpixel_refine_chains(chains, pal_rgb, den)
         if raw_crop is not None:
             refine_chains_1x_coverage(chains, pal_rgb, raw_crop, pad=pad, S=S)
+        inset_ink_chains(chains, pal_rgb, S=S, amount_1x=INK_INSET_1X)
     # Build region-to-chain map first (including -1 exterior silhouette for exact seam clipPath!)
     starts = {l: defaultdict(list) for l in np.unique(L) if l >= 0}
     bg_starts = defaultdict(list)

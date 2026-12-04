@@ -172,7 +172,7 @@ def _match_consolidated_rep(
                 t_de, t_rgb = dark_de, dark_rgb
             else:
                 t_de, t_rgb = 23.0, 80.0
-        elif ink_i or ink_r or min(float(li[0]), float(rl[0])) < 24.0:
+        elif ink_i or ink_r or min(float(li[0]), float(rl[0])) < 18.0:
             if (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
                 continue
             pair_key = (h, rh) if h <= rh else (rh, h)
@@ -196,7 +196,8 @@ def _match_consolidated_rep(
                         tail_best = (d_de94, rh)
             t_de, t_rgb = dark_de, dark_rgb
         else:
-            if (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
+            is_cream_pair = (min(float(li[0]), float(rl[0])) >= 90.0) and (max(chi, rch) < 16.0)
+            if (not is_cream_pair) and (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
                 continue
             pair_key = (h, rh) if h <= rh else (rh, h)
             shares_seam = (pair_key in seam_pairs) or any(
@@ -237,12 +238,14 @@ def _match_consolidated_rep(
                 and chi >= 16.0
                 and rch >= 16.0
                 and dh <= 12.0
-                and ch_ratio >= 0.88
-                and dL <= 6.0
-                and d_rgb < 24.5
+                and (
+                    (ch_ratio >= 0.88 and dL <= 6.0 and d_rgb < 24.5)
+                    or (dh <= 5.5 and dL <= 4.3 and ch_ratio >= 0.70 and d_rgb < 24.5)
+                    or (area_i < 4850 and dh <= 5.5 and dL <= 4.3 and ch_ratio >= 0.70 and d_rgb < 55.0)
+                )
             ):
                 d_de94 = float(PAL.delta_e94(li, rl))
-                if d_de94 < 5.6:
+                if d_de94 < 5.68:
                     cand_score = min(d_de, d_de94)
                     if best is None or cand_score < best[0]:
                         best = (cand_score, rh)
@@ -338,25 +341,29 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
         is_dark_r = L_r < 18.0
         best = None
         if float(rgb_i.min()) < 250.0 and ic_r <= 3:
-            if is_dark_r and L_r >= 10.0 and a_r < 2400 and ic_r <= 2:
+            if is_dark_r and L_r >= 10.0 and a_r < 16000 and ic_r <= 3:
                 for rl, r_rgb, rch, rhue, rh, a_m, _ic_m in final_reps:
-                    if not (10.0 <= float(rl[0]) < 18.0) or a_m < max(a_r * 1.35, 2000):
+                    if float(rl[0]) >= 18.0 or float(rl[0]) < 6.0 or rch < 13.5 or a_m < max(a_r * 1.25, 2000):
                         continue
                     if any(rep_map.get(nb, nb) == rh for nb in rep_seam_adj.get(r, ())):
                         continue
-                    if any(rep_map.get(nb, nb) == rh for nb in rep_same_icon_adj.get(r, ())):
+                    co_dk = any(rep_map.get(nb, nb) == rh for nb in rep_same_icon_adj.get(r, ()))
+                    if co_dk and (a_r >= 2400 or ic_r > 2):
                         continue
                     d_rgb = float(np.linalg.norm(rgb_i - r_rgb))
                     dL = abs(L_r - float(rl[0]))
                     d94 = float(PAL.delta_e94(li, rl))
-                    if d94 < 6.2 and d_rgb < 22.0 and dL <= 4.5 and (best is None or d94 < best[0]):
+                    max_94 = 6.2 if co_dk else 7.6
+                    max_dL = 4.5 if co_dk else 6.8
+                    if d94 < max_94 and d_rgb < 23.0 and dL <= max_dL and (best is None or d94 < best[0]):
                         best = (d94, rh)
             elif (not is_dark_r) and a_r < 28000:
                 min_master_a = max(a_r * 1.35, 600 if a_r < 1200 else 2000)
                 for rl, r_rgb, rch, rhue, rh, a_m, _ic_m in final_reps:
                     if float(rl[0]) < 18.0 or a_m < min_master_a:
                         continue
-                    if (ch_r < 9.0) != (rch < 9.0) and max(ch_r, rch) > 13.0:
+                    is_cream_s2 = (min(L_r, float(rl[0])) >= 90.0) and (max(ch_r, rch) < 16.0)
+                    if (not is_cream_s2) and (ch_r < 9.0) != (rch < 9.0) and max(ch_r, rch) > 13.0:
                         continue
                     if any(rep_map.get(nb, nb) == rh for nb in rep_seam_adj.get(r, ())):
                         continue
@@ -375,7 +382,10 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                         matched = (d94 < 11.2 and d_rgb < 50.0 and dL <= 8.2 and hue_ok_tiny and ch_ok)
                     if (not matched) and (not co) and a_r < 12800 and ic_r <= 3:
                         hue_ok_med = (min(ch_r, rch) < 12.0) or (dh <= 18.0) or (d_rgb < 22.0 and dh <= 26.0)
-                        matched = (d94 < 8.5 and d_rgb < 38.0 and dL <= 6.8 and hue_ok_med and ch_ok)
+                        matched = (
+                            (d94 < 8.5 and d_rgb < 38.0 and dL <= 6.8 and hue_ok_med and ch_ok)
+                            or (d94 < 6.5 and d_rgb < 42.0 and dL <= 5.0 and dh <= 8.0 and ch_ok)
+                        )
                     if (not matched) and (not co) and a_r < 28000 and ic_r <= 3:
                         hue_ok_strict = (min(ch_r, rch) < 12.0) or (dh <= 6.0)
                         matched = (d94 < 5.8 and d_rgb < 28.0 and dL <= 4.5 and hue_ok_strict)

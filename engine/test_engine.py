@@ -2619,6 +2619,170 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         self.assertNotIn(ctrl_lbl, (int(L_out[20, 200]), int(L_out[20, 230])), "Genuine orange jewel accent (Control) was falsely absorbed!")
         self.assertGreater(int((L_out[30:66, 219:222] == ctrl_lbl).sum()), 80, "Genuine orange jewel shrunk unexpectedly!")
 
+    def test_phase17_merge_similar_and_absorb_halos_preserve_skeleton_dark_body_fill(self) -> None:
+        from . import region_cleanup as RC
+
+        # Synthetic 4x label map modeling Skeleton Cat (#36):
+        # 0: black outline ink RGB(14, 7, 17)
+        # 1: narrow dark transition RGB(25, 19, 37)
+        # 2: large dark purple-grey body fill RGB(45, 43, 57), area1=600
+        # 3: small rib-gap strip RGB(45, 43, 57), area1=18 bordering black ink
+        # 4: cream rib bone RGB(249, 235, 208)
+        L = np.full((160, 200), -1, dtype=np.int32)
+        L[10:150, 10:190] = 0
+        L[20:140, 20:140] = 2
+        L[20:140, 20:26] = 1
+        L[30:130, 146:152] = 3  # 6x100 = 600 4x-px -> area1=37.5, thick1=2.8? Make 4x72=288 -> area1=18, thick1=1.8
+        L[30:130, 146:152] = 0
+        L[30:102, 148:152] = 3  # 4x72 = 288 4x-px (area1=18) strip inside black outline
+        L[40:120, 60:72] = 4
+
+        cols = {
+            0: (14.0, 7.0, 17.0),
+            1: (25.0, 19.0, 37.0),
+            2: (45.0, 43.0, 57.0),
+            3: (45.0, 43.0, 57.0),
+            4: (249.0, 235.0, 208.0),
+        }
+        den = np.full((160, 200, 3), 255, dtype=np.uint8)
+        for rid, rgb in cols.items():
+            den[L == rid] = (int(rgb[2]), int(rgb[1]), int(rgb[0]))
+
+        L_h, cols_h = RC.absorb_halos(L, cols, den, S=4)
+        L_m, cols_m = RC.merge_similar(L_h, cols_h, 13.0)
+
+        body_id = int(L_m[80, 100])
+        ink_id = int(L_m[12, 12])
+        self.assertNotEqual(body_id, ink_id, f"Dark purple-grey body fill collapsed into black outline! cols={cols_m}")
+        self.assertGreater(float(cols_m[body_id][2]), 40.0, f"Dark purple-grey body fill darkened to {cols_m[body_id]}")
+        strip_id = int(L_m[65, 150])
+        self.assertNotEqual(strip_id, ink_id, f"Rib-gap dark purple-grey strip swallowed by black outline! cols={cols_m}")
+
+    def test_phase17_refine_chains_1x_coverage_trims_onnx_thickened_thin_line(self) -> None:
+        from . import topology as TOP
+
+        # 1x raw image: 2px crisp dark line at x=19..21 on cream background (right=dark, left=cream when walking +y)
+        raw_crop = np.full((40, 40, 3), (215, 240, 250), dtype=np.uint8)  # BGR cream RGB(250,240,215)
+        raw_crop[:, 19:21] = (12, 10, 15)  # crisp 2px dark line
+        # 4x chain placed 0.45 1x-px too wide on the right (at x_1x = 21.45 instead of 21.0; pad=0)
+        x4 = 21.45 * 4.0
+        pts = np.column_stack([np.full(20, x4), np.linspace(20.0, 140.0, 20)])
+        chains = [dict(v=list(range(20)), pts=pts, left=1, right=0, closed=False)]
+        pal_rgb = [(15.0, 10.0, 12.0), (250.0, 240.0, 215.0)]
+        TOP.refine_chains_1x_coverage(chains, pal_rgb, raw_crop, pad=0, S=4)
+        mid_x_1x = float(chains[0]['pts'][5:15, 0].mean()) / 4.0
+        self.assertLess(mid_x_1x, 21.25, f"Thickened thin-line edge failed to pull back toward 21.0: got {mid_x_1x:.4f}")
+
+    def test_phase17_fit_loop_preserves_frank_stitch_ticks_and_spider_spikes(self) -> None:
+        from . import planar as PL
+        from . import bezier_fit as BF
+
+        # Synthetic 4x closed contour modeling post-subpixel_refine_chains thin stitch bar
+        # (half-width=0.5 1x-px, 3 beveled cross-ticks protruding +-0.9 1x-px -> +-3.6 4x-px).
+        pts_1x = [
+            (0.0, -0.5), (3.3, -0.5), (4.0, -1.4), (5.0, -1.4), (5.7, -0.5),
+            (8.3, -0.5), (9.0, -1.4), (10.0, -1.4), (10.7, -0.5),
+            (13.3, -0.5), (14.0, -1.4), (15.0, -1.4), (15.7, -0.5), (18.0, -0.5),
+            (18.0, 0.5), (15.7, 0.5), (15.0, 1.4), (14.0, 1.4), (13.3, 0.5),
+            (10.7, 0.5), (10.0, 1.4), (9.0, 1.4), (8.3, 0.5),
+            (5.7, 0.5), (5.0, 1.4), (4.0, 1.4), (3.3, 0.5), (0.0, 0.5), (0.0, -0.5),
+        ]
+        # Resample densely at 1.0 4x-px step and apply subpixel_refine_chains 0.25/0.5/0.25 smoothing
+        P_4x = np.array(pts_1x, dtype=np.float64) * 4.0
+        dense = []
+        for a, b in zip(P_4x[:-1], P_4x[1:]):
+            n_s = max(2, int(round(np.hypot(*(b - a)))))
+            ts = np.linspace(0.0, 1.0, n_s, endpoint=False)[:, None]
+            dense.append(a[None, :] + ts * (b - a)[None, :])
+        Q_d = np.vstack(dense)
+        for _ in range(2):
+            Q_d = 0.5 * Q_d + 0.25 * (np.roll(Q_d, 1, axis=0) + np.roll(Q_d, -1, axis=0))
+        pts_dense = np.vstack([Q_d, Q_d[:1]])
+
+        segs = PL.fit_loop(pts_dense, err=0.95, smooth=24, max_dev=1.4, fair=False, S=4, mdl_solver=True)
+        ts_eval = np.linspace(0.0, 1.0, 11)
+        all_y = np.concatenate([BF._bez(s, ts_eval)[:, 1] for s in segs])
+        self.assertGreater(float(all_y.max()) / 4.0, 1.15, f"Cross-tick tip melted below 1.15 1x-px: max_y={all_y.max()/4.0:.3f}")
+        self.assertLess(float(all_y.min()) / 4.0, -1.15, f"Cross-tick tip melted above -1.15 1x-px: min_y={all_y.min()/4.0:.3f}")
+        self.assertGreaterEqual(len(segs), 14, f"Stitch ticks lost sharp corners (got only {len(segs)} segs)")
+
+    def test_phase17_absorb_halos_removes_misassigned_single_neighbor_aa_dots(self) -> None:
+        from . import region_cleanup as RC
+
+        H, W = 120, 240
+        L = np.zeros((H, W), dtype=np.int32)
+        den = np.full((H, W, 3), (37, 122, 250), dtype=np.uint8)  # orange RGB(250,122,37)
+
+        # Region 1: Cupcake fake brown dot (area1=3.0, col=brown, den=orange-brown AA) inside orange
+        L[30:36, 30:38] = 1
+        den[30:36, 30:38] = (15, 69, 173)  # RGB(173, 69, 15)
+
+        # Region 2: Genuine dark pupil dot (area1=3.0, col=near-black, den=near-black) -> MUST SURVIVE
+        L[30:36, 80:88] = 2
+        den[30:36, 80:88] = (24, 22, 28)
+
+        # Region 3: Genuine yellow sprinkle dot (area1=3.0, col=yellow, den=yellow) -> MUST SURVIVE
+        L[30:36, 130:138] = 3
+        den[30:36, 130:138] = (60, 210, 250)
+
+        # Region 4/5: Genuine white eye highlight (area1=2.0, col=white, den=195 grey AA) inside black eye -> MUST SURVIVE
+        L[20:60, 170:220] = 4
+        den[20:60, 170:220] = (12, 10, 12)
+        L[30:36, 190:196] = 5
+        den[30:36, 190:196] = (195, 195, 200)
+
+        cols = {
+            0: (250.0, 122.0, 37.0),
+            1: (102.0, 51.0, 34.0),
+            2: (15.0, 10.0, 12.0),
+            3: (250.0, 210.0, 60.0),
+            4: (12.0, 10.0, 12.0),
+            5: (255.0, 255.0, 255.0),
+        }
+        L_out, cols_out = RC.absorb_halos(L, cols, den, S=4)
+        orange_id = int(L_out[10, 10])
+        eye_id = int(L_out[22, 172])
+        self.assertEqual(int(L_out[33, 34]), orange_id, f"Misassigned single-neighbor brown AA dot survived: cols={cols_out}")
+        self.assertNotEqual(int(L_out[33, 84]), orange_id, "Genuine dark pupil dot was falsely absorbed!")
+        self.assertNotEqual(int(L_out[33, 134]), orange_id, "Genuine yellow sprinkle dot was falsely absorbed!")
+        self.assertNotEqual(int(L_out[33, 193]), eye_id, "Genuine white eye highlight was falsely absorbed into black eye!")
+
+    def test_phase17_consolidate_colors_lab_catches_high_chroma_and_cream_duplicates(self) -> None:
+        from . import build_planar as BP
+
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'
+            '<g id="icon-01"><path fill="#753a23" d="M0 0"/><path fill="#863613" d="M1 0"/>'
+            '<path fill="#f9f1d7" d="M2 0"/><path fill="#fcf6e9" d="M3 0"/></g>'
+            '<g id="icon-02"><path fill="#fdb307" d="M0 0"/><path fill="#fdb83b" d="M1 0"/>'
+            '<path fill="#592d23" d="M2 0"/><path fill="#320e0e" d="M3 0"/></g>'
+            '<g id="icon-03"><path fill="#5f2b1a" d="M0 0"/><path fill="#3f1e17" d="M1 0"/>'
+            '<path fill="#f07543" d="M2 0"/></g>'
+            '<g id="icon-04"><path fill="#e76720" d="M0 0"/><path fill="#753a23" d="M1 0"/></g>'
+            '</svg>'
+        )
+        regions = [
+            ("#f9f1d7", 900000),
+            ("#753a23", 270000),
+            ("#592d23", 180000),
+            ("#f07543", 95000),
+            ("#5f2b1a", 72000),
+            ("#320e0e", 38000),
+            ("#fdb307", 25000),
+            ("#3f1e17", 13700),
+            ("#e76720", 8500),
+            ("#863613", 8200),
+            ("#fcf6e9", 4600),
+            ("#fdb83b", 3400),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#863613"], "#753a23", f"High-chroma brown duplicate failed to merge: {cmap}")
+        self.assertEqual(cmap["#fcf6e9"], "#f9f1d7", f"Off-white cream duplicate blocked by neutral_ch: {cmap}")
+        self.assertEqual(cmap["#fdb83b"], "#fdb307", f"High-chroma amber duplicate failed to merge: {cmap}")
+        self.assertEqual(cmap["#5f2b1a"], "#592d23", f"Medium brown blocked by min(L)<24 guard: {cmap}")
+        self.assertEqual(cmap["#e76720"], "#f07543", f"Cross-icon orange stray failed to merge: {cmap}")
+        self.assertEqual(cmap["#3f1e17"], "#320e0e", f"Dark-brown stray 10<=L<18 failed to merge: {cmap}")
+
 
 if __name__ == "__main__":
     unittest.main()

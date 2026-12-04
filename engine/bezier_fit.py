@@ -153,7 +153,7 @@ def de_notch(P, closed=True, iters=2):
             ang_m = turning_angles(Q, 6)
             mid = 0.5 * (np.roll(Q, 2, 0) + np.roll(Q, -2, 0))
             dev = np.hypot(*(Q - mid).T)
-            mask = (ang_m < 24.0) & (dev > 0.50)
+            mask = (ang_m < 24.0) & (dev > 0.50) & (dev <= 2.2)
             if mask.any():
                 Q[mask] = 0.35 * Q[mask] + 0.65 * mid[mask]
         else:
@@ -164,7 +164,7 @@ def de_notch(P, closed=True, iters=2):
             ang_m = np.abs(np.degrees(np.arctan2(v1[:, 0] * v2[:, 1] - v1[:, 1] * v2[:, 0], (v1 * v2).sum(1))))
             mid = 0.5 * (Q[idx - 2] + Q[idx + 2])
             dev = np.hypot(*(Q[idx] - mid).T)
-            m = (ang_m < 24.0) & (dev > 0.50)
+            m = (ang_m < 24.0) & (dev > 0.50) & (dev <= 2.2)
             if m.any():
                 ii = idx[m]
                 Q[ii] = 0.35 * Q[ii] + 0.65 * mid[m]

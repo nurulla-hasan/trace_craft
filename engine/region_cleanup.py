@@ -320,6 +320,21 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                         area4[b] = 0; changed = True
                         continue
 
+            # (1d) Misassigned tiny isolated AA dot inside a single/dominant neighbor (e.g. brown AA dot inside orange):
+            if area1[b] < 6.5 and thick1[b] < 1.35 and bg_border4[b] == 0 and len(nbrs) >= 1 and fg_border > 0:
+                a_dom, cnt_dom = nbrs[0]
+                if a_dom in col and cnt_dom >= 0.80 * fg_border and area4[a_dom] > area4[b] * 2.0:
+                    m_b = (L == b)
+                    den_mean = den[m_b][:, ::-1].astype(float).mean(axis=0)
+                    lum_den = 0.299 * den_mean[0] + 0.587 * den_mean[1] + 0.114 * den_mean[2]
+                    is_dark_pupil = (lum_map[b] < 32.0) and (lum_den < 95.0)
+                    is_bright_hl = (lum_map[b] >= 165.0) and (lum_den > lum_map[a_dom] + 45.0)
+                    if (not is_dark_pupil) and (not is_bright_hl) and float(np.linalg.norm(col[b] - den_mean)) > 46.0:
+                        if float(np.linalg.norm(den_mean - col[a_dom])) < float(np.linalg.norm(col[b] - col[a_dom])):
+                            L[m_b] = a_dom
+                            area4[a_dom] += area4[b]; area4[b] = 0; changed = True
+                            continue
+
             # (2) Exterior-rim crust: ultra-thin small sliver touching transparent background (-1) whose foreground
             # border is dominated (>=72%) by a single neighbour `a` of similar hue or linear white AA. Never absorbs jet-black outlines.
             if (thick1[b] < 1.15 and area1[b] < 24.0 and lum_map[b] >= 25.0
@@ -402,11 +417,12 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
             # inside a black basket rim or V-notch -> absorb cleanly into the dark outline.
             if (thick1[b] < 1.0 and area1[b] < 22.0 and lum_map[b] < 72.0
                     and bg_border4[b] < 0.10 * perim4[b] and fg_border > 0):
+                ch_b_3b = float(np.hypot(lab_map[b][1], lab_map[b][2]))
                 dk_nbrs = [(n, cnt) for n, cnt in nbrs if n in col and lum_map[n] < 32.0 and area4[n] > area4[b] * 2.5]
                 dk_cnt = sum(cnt for _, cnt in dk_nbrs)
                 if dk_nbrs and dk_cnt >= 0.55 * fg_border:
                     a_dk = dk_nbrs[0][0]
-                    if float(np.linalg.norm(col[a_dk] - col[b])) < 85.0:
+                    if (not (ch_b_3b >= 8.5 and area1[b] >= 10.0 and lum_map[b] >= lum_map[a_dk] + 24.0)) and float(np.linalg.norm(col[a_dk] - col[b])) < 85.0:
                         L[L == b] = a_dk
                         area4[a_dk] += area4[b]; area4[b] = 0; changed = True
                         continue
@@ -422,12 +438,15 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                         # Never let a lighter dark body fill swallow a significantly darker thin outline!
                         if lum_map[a_dk] > lum_map[b] + 6.0:
                             continue
-                        # Never let dark outline ink swallow a compact, thick chromatic dark body fill!
-                        if ch_b >= 9.0 and area1[b] >= 35.0 and thick1[b] >= 1.35 and lum_map[b] >= lum_map[a_dk] + 10.0:
+                        # Never let dark outline ink swallow a compact, thick chromatic dark body fill
+                        # or distinct dark-purple/brown rib-gap fill!
+                        if (ch_b >= 9.0 and area1[b] >= 35.0 and thick1[b] >= 1.35 and lum_map[b] >= lum_map[a_dk] + 10.0) or (
+                            ch_b >= 8.5 and area1[b] >= 12.0 and lum_map[b] >= lum_map[a_dk] + 22.0
+                        ):
                             continue
                         d_rgb = float(np.linalg.norm(col[a_dk] - col[b]))
                         d_de = float(np.linalg.norm(lab_map[a_dk] - lab_map[b]))
-                        if d_rgb < 58.0 or d_de < 18.0:
+                        if d_rgb < 58.0 and d_de < 18.0:
                             L[L == b] = a_dk
                             area4[a_dk] += area4[b]; area4[b] = 0; changed = True
                             absorbed_dk = True
@@ -633,7 +652,7 @@ def merge_similar(L, cols, tol):
     rgb_arr_m = np.array([np.clip(np.round(col[i]), 0, 255) for i in ids], dtype=np.uint8)
     lab_arr_m = cv2.cvtColor((rgb_arr_m.astype(np.float32) / 255.0).reshape(-1, 1, 3), cv2.COLOR_RGB2Lab).reshape(-1, 3)
     ink_ok = {
-        ids[idx]: (float(lab_arr_m[idx, 0]) < 19.0 and float(np.hypot(lab_arr_m[idx, 1], lab_arr_m[idx, 2])) < 16.0)
+        ids[idx]: (float(lab_arr_m[idx, 0]) < 14.0 and float(np.hypot(lab_arr_m[idx, 1], lab_arr_m[idx, 2])) < 13.0)
         for idx in range(len(ids))
     }
     lum_m = {i: 0.299 * col[i][0] + 0.587 * col[i][1] + 0.114 * col[i][2] for i in ids}
@@ -648,11 +667,20 @@ def merge_similar(L, cols, tol):
         if a == b: continue
         d_ab = float(np.linalg.norm(col[a] - col[b]))
         both_dk = ink_ok.get(a, False) and ink_ok.get(b, False)
-        if d_ab < tol or (both_dk and d_ab < 48.0):
+        if d_ab < tol or (both_dk and d_ab < 42.0 and abs(lum_m[a] - lum_m[b]) < 22.0):
             wa, wb = area[a], area[b]
             if both_dk:
-                col[a] = col[a] if lum_m[a] <= lum_m[b] else col[b]
-                lum_m[a] = min(lum_m[a], lum_m[b])
+                if max(wa, wb) >= 3.0 * min(wa, wb):
+                    dom = a if wa >= wb else b
+                    if lum_m[dom] > min(lum_m[a], lum_m[b]) + 6.0:
+                        col[a] = col[dom]
+                        lum_m[a] = lum_m[dom]
+                    else:
+                        col[a] = col[a] if lum_m[a] <= lum_m[b] else col[b]
+                        lum_m[a] = min(lum_m[a], lum_m[b])
+                else:
+                    col[a] = col[a] if lum_m[a] <= lum_m[b] else col[b]
+                    lum_m[a] = min(lum_m[a], lum_m[b])
             else:
                 col[a] = (col[a] * wa + col[b] * wb) / max(wa + wb, 1)
                 ink_ok[a] = False
