@@ -448,6 +448,13 @@ def _complete_residual_clusters(den, lab, flat_core, pure_seeds, C_arr, ys, xs, 
                                 is_aa_blob = True
                                 break
                 if (not is_aa_blob) and has_dark_ink and c_ink_bgr is not None and float(med_p[0]) < 56.0:
+                    is_compact_enclosed = (
+                        area >= 48
+                        and flat_ratio >= 0.18
+                        and float(iqr.max()) <= 11.5
+                        and (ext_bg_near is None or not (m_blob & ext_bg_near).any())
+                    )
+                    perp_thr = 16.0 if is_compact_enclosed else 36.0
                     for ia in adj_c:
                         if float(C_arr[ia][0]) <= float(med_p[0]) + 8.0:
                             continue
@@ -459,8 +466,8 @@ def _complete_residual_clusters(den, lab, flat_core, pure_seeds, C_arr, ys, xs, 
                         if 0.08 < al < 0.92:
                             proj = c_bgr[ia] + al * ab
                             perp_s = float(np.linalg.norm(med_bgr - proj))
-                            lin_d = _lin_aa_perp_dist(med_bgr, c_bgr[ia], c_ink_bgr) if (perp_s >= 36.0 and flat_ratio < 0.28 and area < 200) else None
-                            if perp_s < 36.0 or (lin_d is not None and lin_d < 28.0):
+                            lin_d = _lin_aa_perp_dist(med_bgr, c_bgr[ia], c_ink_bgr) if ((not is_compact_enclosed) and perp_s >= perp_thr and flat_ratio < 0.28 and area < 200) else None
+                            if perp_s < perp_thr or (lin_d is not None and lin_d < 28.0):
                                 is_aa_blob = True
                                 break
                 if is_aa_blob:

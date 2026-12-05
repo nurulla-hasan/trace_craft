@@ -184,25 +184,40 @@ def refine_chains_1x_coverage(chains, pal_rgb, raw_crop_bgr, pad=8, S=4, max_shi
 
     return chains
 
-def inset_ink_chains(chains, pal_rgb, S=4.0, amount_1x=0.12, ink_luma=45.0, taper=4):
-    """Shrink dark-ink regions by `amount_1x` output pixels by moving the shared ink/fill boundary
-    into the ink side. The same chain is walked by both adjacent fills, so the boundary moves for
-    both and no seam is opened. Open-chain endpoints are tapered to keep junction vertices fixed.
+def inset_ink_chains(chains, pal_rgb, S=4.0, amount_1x=0.06, ink_luma=32.0, taper=4, exterior_amount_1x=0.0):
+    """Shrink true dark-ink regions by `amount_1x` output pixels on interior ink/fill
+    boundaries while keeping exterior silhouettes (`left < 0` or `right < 0`) untouched unless
+    `exterior_amount_1x > 0`. Open-chain endpoints are tapered to keep junction vertices fixed.
     """
-    if not chains or pal_rgb is None or amount_1x <= 0.0:
+    if not chains or pal_rgb is None or (amount_1x <= 0.0 and exterior_amount_1x <= 0.0):
         return chains
-    shift_px = float(amount_1x) * float(S)
+    pal_u = np.clip(np.asarray(pal_rgb, dtype=np.float32), 0.0, 255.0)
+    pal_lab = cv2.cvtColor((pal_u / 255.0).reshape(-1, 1, 3), cv2.COLOR_RGB2Lab).reshape(-1, 3)
 
     def luma(idx):
-        if idx is None or idx < 0 or idx >= len(pal_rgb):
+        if idx is None or idx < 0 or idx >= len(pal_u):
             return 255.0
-        c = np.asarray(pal_rgb[idx], dtype=np.float64)
-        return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+        c = pal_u[idx]
+        return float(0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2])
+
+    def is_true_ink(idx):
+        if idx is None or idx < 0 or idx >= len(pal_u):
+            return False
+        L_v = float(pal_lab[idx, 0])
+        ch = float(np.hypot(pal_lab[idx, 1], pal_lab[idx, 2]))
+        return (L_v < 18.5 and ch < 16.5) or (luma(idx) < min(26.0, float(ink_luma)))
 
     for c in chains:
-        ink_l = luma(int(c['left'])) < ink_luma
-        ink_r = luma(int(c['right'])) < ink_luma
+        li, ri = int(c['left']), int(c['right'])
+        is_ext = (li < 0 or ri < 0)
+        eff_amt = float(exterior_amount_1x if is_ext else amount_1x)
+        if eff_amt <= 0.0:
+            continue
+        ink_l = is_true_ink(li)
+        ink_r = is_true_ink(ri)
         if ink_l == ink_r:
+            continue
+        if abs(luma(li) - luma(ri)) < 24.0:
             continue
         Q = c['pts']
         closed = bool(c['closed'])
@@ -211,7 +226,7 @@ def inset_ink_chains(chains, pal_rgb, S=4.0, amount_1x=0.12, ink_luma=45.0, tape
             continue
         _, n_left = _chain_tangents_normals(base, closed)
         sign = 1.0 if ink_l else -1.0          # +n_left points at the left region
-        w = np.full(len(base), sign * shift_px)
+        w = np.full(len(base), sign * eff_amt * float(S))
         if (not closed) and taper > 0:
             k = min(int(taper), (len(base) - 1) // 2)
             if k > 0:

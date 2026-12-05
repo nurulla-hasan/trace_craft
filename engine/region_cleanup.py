@@ -320,20 +320,40 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                         area4[b] = 0; changed = True
                         continue
 
-            # (1d) Misassigned tiny isolated AA dot inside a single/dominant neighbor (e.g. brown AA dot inside orange):
-            if area1[b] < 6.5 and thick1[b] < 1.35 and bg_border4[b] == 0 and len(nbrs) >= 1 and fg_border > 0:
+            # (1d) Misassigned tiny isolated AA dot or anomalous high-chroma leak inside interior fills:
+            if area1[b] < 9.0 and bg_border4[b] == 0 and len(nbrs) >= 1 and fg_border > 0:
                 a_dom, cnt_dom = nbrs[0]
-                if a_dom in col and cnt_dom >= 0.80 * fg_border and area4[a_dom] > area4[b] * 2.0:
-                    m_b = (L == b)
-                    den_mean = den[m_b][:, ::-1].astype(float).mean(axis=0)
-                    lum_den = 0.299 * den_mean[0] + 0.587 * den_mean[1] + 0.114 * den_mean[2]
-                    is_dark_pupil = (lum_map[b] < 32.0) and (lum_den < 95.0)
+                m_b = (L == b)
+                den_mean = den[m_b][:, ::-1].astype(float).mean(axis=0)
+                lum_den = 0.299 * den_mean[0] + 0.587 * den_mean[1] + 0.114 * den_mean[2]
+                is_dark_pupil = (lum_map[b] < 32.0) and (lum_den < 95.0)
+                absorbed_1d = False
+                if (area1[b] < 6.5 and thick1[b] < 1.35 and a_dom in col
+                        and cnt_dom >= 0.80 * fg_border and area4[a_dom] > area4[b] * 2.0):
                     is_bright_hl = (lum_map[b] >= 165.0) and (lum_den > lum_map[a_dom] + 45.0)
                     if (not is_dark_pupil) and (not is_bright_hl) and float(np.linalg.norm(col[b] - den_mean)) > 46.0:
                         if float(np.linalg.norm(den_mean - col[a_dom])) < float(np.linalg.norm(col[b] - col[a_dom])):
                             L[m_b] = a_dom
                             area4[a_dom] += area4[b]; area4[b] = 0; changed = True
-                            continue
+                            absorbed_1d = True
+                if (not absorbed_1d) and (not is_dark_pupil):
+                    pal_ch_b = float(np.hypot(lab_map[b][1], lab_map[b][2]))
+                    if pal_ch_b >= 35.0 and float(np.linalg.norm(col[b] - den_mean)) > 38.0:
+                        den_lab = cv2.cvtColor(
+                            (np.clip(den_mean, 0.0, 255.0).reshape(1, 1, 3) / 255.0).astype(np.float32),
+                            cv2.COLOR_RGB2Lab,
+                        )[0, 0]
+                        den_ch = float(np.hypot(float(den_lab[1]), float(den_lab[2])))
+                        if den_ch < 16.0:
+                            cands_1d = [n for n, _ in nbrs if n in col and area4[n] > area4[b] * 2.0]
+                            if cands_1d:
+                                a_best = min(cands_1d, key=lambda n: float(np.linalg.norm(den_mean - col[n])))
+                                if float(np.linalg.norm(den_mean - col[a_best])) < float(np.linalg.norm(col[b] - den_mean)):
+                                    L[m_b] = a_best
+                                    area4[a_best] += area4[b]; area4[b] = 0; changed = True
+                                    absorbed_1d = True
+                if absorbed_1d:
+                    continue
 
             # (2) Exterior-rim crust: ultra-thin small sliver touching transparent background (-1) whose foreground
             # border is dominated (>=72%) by a single neighbour `a` of similar hue or linear white AA. Never absorbs jet-black outlines.
@@ -439,11 +459,18 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                         if lum_map[a_dk] > lum_map[b] + 6.0:
                             continue
                         # Never let dark outline ink swallow a compact, thick chromatic dark body fill
-                        # or distinct dark-purple/brown rib-gap fill!
+                        # or distinct dark-purple/brown/charcoal rib-gap fill!
                         if (ch_b >= 9.0 and area1[b] >= 35.0 and thick1[b] >= 1.35 and lum_map[b] >= lum_map[a_dk] + 10.0) or (
                             ch_b >= 8.5 and area1[b] >= 12.0 and lum_map[b] >= lum_map[a_dk] + 22.0
                         ):
                             continue
+                        if (bg_border4[b] == 0 and area1[b] >= 18.0 and thick1[b] >= 1.20
+                                and lum_map[b] >= lum_map[a_dk] + 10.0):
+                            den_px_b = den[L == b][:, ::-1].astype(np.float32)
+                            if den_px_b.size and float(np.median(
+                                    0.299 * den_px_b[:, 0] + 0.587 * den_px_b[:, 1] + 0.114 * den_px_b[:, 2]
+                            )) >= lum_map[a_dk] + 12.0:
+                                continue
                         d_rgb = float(np.linalg.norm(col[a_dk] - col[b]))
                         d_de = float(np.linalg.norm(lab_map[a_dk] - lab_map[b]))
                         if d_rgb < 58.0 and d_de < 18.0:
@@ -564,10 +591,12 @@ def unify_thin_appendages(L, cols, S=4):
         if not cnt_map:
             continue
 
-        # Preserve two-tone outlined appendages (dark outline + bright fill)
-        dark_px = sum(c for r, c in cnt_map.items() if info[r][0] < 26.0)
-        bright_px = sum(c for r, c in cnt_map.items() if info[r][0] > 80.0)
-        if dark_px >= 0.20 * area_full and bright_px >= 0.20 * area_full:
+        # Preserve two-tone outlined appendages (dark outline + dark/mid/bright fill)
+        dark_ids = [r for r in cnt_map if info[r][0] < 26.0]
+        dark_px = sum(cnt_map[r] for r in dark_ids)
+        y_dk = min((info[r][0] for r in dark_ids), default=26.0)
+        fill_px = sum(c for r, c in cnt_map.items() if info[r][0] >= max(36.0, y_dk + 22.0))
+        if dark_px >= 0.16 * area_full and fill_px >= 0.18 * area_full:
             continue
 
         Y_comp = sum(info[r][0] * c for r, c in cnt_map.items()) / max(sum(cnt_map.values()), 1)
@@ -1017,5 +1046,44 @@ def self_critic_repair(L, cols, raw_crop_bgr, pad=8, S=4):
             if iqr < 22.0 and float(np.linalg.norm(c_cur - raw_med)) >= 34.0:
                 cols_out[cid] = raw_med.astype(float)
                 stats['color_fixes'] += 1
+
+    # Check 3: Localized ink-swallowed interior core rescue (e.g. candies inside bucket, pelvis holes)
+    for cid in list(cols_out):
+        c_cur = np.asarray(cols_out[cid], np.float32)
+        lum_cur = float(0.299 * c_cur[0] + 0.587 * c_cur[1] + 0.114 * c_cur[2])
+        if lum_cur >= 26.0:
+            continue
+        reg_m = (L_crop == cid)
+        if not reg_m.any():
+            continue
+        m_1x = reg_m.reshape(h, S, w, S).mean(axis=(1, 3)) >= 0.90
+        eroded_1x = cv2.erode(m_1x.astype(np.uint8), k3) > 0
+        cand_1x = eroded_1x & (Y_raw_1x >= lum_cur + 34.0)
+        if not cand_1x.any():
+            continue
+        n_c, cc_c, st_c, _ = cv2.connectedComponentsWithStats(cand_1x.astype(np.uint8), connectivity=8)
+        for j in range(1, n_c):
+            area_1x = int(st_c[j, 4])
+            if area_1x < 4:
+                continue
+            comp_1x = (cc_c == j)
+            pix_rgb = raw_crop_bgr[comp_1x][:, ::-1].astype(np.float32)
+            iqr = float((np.percentile(pix_rgb, 75, axis=0) - np.percentile(pix_rgb, 25, axis=0)).max())
+            if iqr >= 24.0:
+                continue
+            raw_med = np.median(pix_rgb, axis=0)
+            if float(0.299 * raw_med[0] + 0.587 * raw_med[1] + 0.114 * raw_med[2]) < lum_cur + 34.0:
+                continue
+            if L_out is L:
+                L_out = L.copy()
+                L_crop = L_out[y_off:y_off + h * S, x_off:x_off + w * S]
+            comp_4x = (cv2.resize(comp_1x.astype(np.uint8), (w * S, h * S), interpolation=cv2.INTER_NEAREST) > 0) & (L_crop == cid)
+            if not comp_4x.any():
+                continue
+            new_cid = (max(cols_out) + 1) if cols_out else 0
+            cols_out[new_cid] = raw_med.astype(float)
+            L_crop[comp_4x] = new_cid
+            stats['dropout_px_4x'] += int(comp_4x.sum())
+            stats['color_fixes'] += 1
 
     return L_out, cols_out, stats

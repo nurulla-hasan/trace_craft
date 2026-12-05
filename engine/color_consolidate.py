@@ -340,7 +340,8 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
         L_r = float(li[0])
         is_dark_r = L_r < 18.0
         best = None
-        if float(rgb_i.min()) < 250.0 and ic_r <= 3:
+        multi_small_ok = (ic_r <= 3) or (a_r < 9200 and (a_r / max(ic_r, 1)) < 2600)
+        if float(rgb_i.min()) < 250.0 and multi_small_ok:
             if is_dark_r and L_r >= 10.0 and a_r < 16000 and ic_r <= 3:
                 for rl, r_rgb, rch, rhue, rh, a_m, _ic_m in final_reps:
                     if float(rl[0]) >= 18.0 or float(rl[0]) < 6.0 or rch < 13.5 or a_m < max(a_r * 1.25, 2000):
@@ -359,36 +360,48 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                         best = (d94, rh)
             elif (not is_dark_r) and a_r < 28000:
                 min_master_a = max(a_r * 1.35, 600 if a_r < 1200 else 2000)
+                seam_mapped = {rep_map.get(nb, nb) for nb in rep_seam_adj.get(r, ())}
                 for rl, r_rgb, rch, rhue, rh, a_m, _ic_m in final_reps:
                     if float(rl[0]) < 18.0 or a_m < min_master_a:
                         continue
-                    is_cream_s2 = (min(L_r, float(rl[0])) >= 90.0) and (max(ch_r, rch) < 16.0)
-                    if (not is_cream_s2) and (ch_r < 9.0) != (rch < 9.0) and max(ch_r, rch) > 13.0:
+                    is_cream_s2 = (min(L_r, float(rl[0])) >= 86.0) and (max(ch_r, rch) < 19.0)
+                    is_grey_s2 = (max(ch_r, rch) < 12.0)
+                    if (not is_cream_s2) and (not is_grey_s2) and (ch_r < 9.0) != (rch < 9.0) and max(ch_r, rch) > 13.0:
                         continue
-                    if any(rep_map.get(nb, nb) == rh for nb in rep_seam_adj.get(r, ())):
-                        continue
+                    shares_s = (rh in seam_mapped)
                     co = any(rep_map.get(nb, nb) == rh for nb in rep_same_icon_adj.get(r, ()))
                     d_rgb = float(np.linalg.norm(rgb_i - r_rgb))
                     dL = abs(L_r - float(rl[0]))
                     dh = abs((h_r - rhue + 180.0) % 360.0 - 180.0)
                     d94 = float(PAL.delta_e94(li, rl))
-                    hue_ok_tiny = (min(ch_r, rch) < 14.0) or (dh <= 24.0) or (d_rgb < 28.0 and dh <= 32.0)
                     ch_ratio = min(ch_r, rch) / max(ch_r, rch, 1e-6)
-                    ch_ok = (max(ch_r, rch) < 38.0) or (ch_ratio >= 0.76)
+                    if a_r >= 8000 and not is_cream_s2:
+                        if not ((not shares_s) and (not co) and a_m >= 6.0 * a_r and d94 < 5.65 and dh <= 5.5 and dL <= 4.5):
+                            continue
+                    if shares_s:
+                        not_hl = not (L_r >= 88.0 and float(rl[0]) < 72.0)
+                        if a_r < 1000 and L_r >= 22.0 and not_hl and a_m >= 4.0 * a_r and d94 < 14.5 and d_rgb < 48.0:
+                            if best is None or d94 < best[0]:
+                                best = (d94, rh)
+                        elif (ic_r >= 4 and a_r < 7600 and (a_r / ic_r) < 1600) and L_r >= 22.0 and not_hl:
+                            if d94 < 10.2 and d_rgb < 44.0 and (max(ch_r, rch) < 15.0 or dh <= 22.0) and ch_ratio >= 0.56:
+                                if best is None or d94 < best[0]:
+                                    best = (d94, rh)
+                        continue
+                    hue_ok_tiny = (min(ch_r, rch) < 14.0) or (dh <= 26.0) or (d_rgb < 28.0 and dh <= 32.0)
+                    ch_ok = (max(ch_r, rch) < 38.0) or (ch_ratio >= 0.74)
                     matched = False
-                    if a_r < 1200 and ic_r <= 3:
-                        matched = (d94 < 11.2 and d_rgb < 68.0 and dL <= 8.2 and hue_ok_tiny and ch_ok)
-                    if (not matched) and (not co) and a_r < 4160 and ic_r <= 3:
-                        matched = (d94 < 11.2 and d_rgb < 50.0 and dL <= 8.2 and hue_ok_tiny and ch_ok)
-                    if (not matched) and (not co) and a_r < 12800 and ic_r <= 3:
-                        hue_ok_med = (min(ch_r, rch) < 12.0) or (dh <= 18.0) or (d_rgb < 22.0 and dh <= 26.0)
-                        matched = (
-                            (d94 < 8.5 and d_rgb < 38.0 and dL <= 6.8 and hue_ok_med and ch_ok)
-                            or (d94 < 6.5 and d_rgb < 42.0 and dL <= 5.0 and dh <= 8.0 and ch_ok)
-                        )
-                    if (not matched) and (not co) and a_r < 28000 and ic_r <= 3:
-                        hue_ok_strict = (min(ch_r, rch) < 12.0) or (dh <= 6.0)
-                        matched = (d94 < 5.8 and d_rgb < 28.0 and dL <= 4.5 and hue_ok_strict)
+                    if a_r < 3600:
+                        max_d94_t = 10.5 if co else 13.2
+                        max_drgb_t = 44.0 if co else 58.0
+                        matched = (d94 < max_d94_t and d_rgb < max_drgb_t and dL <= 11.5 and hue_ok_tiny and ch_ok)
+                    if (not matched) and a_r < 8000:
+                        hue_ok_med = (min(ch_r, rch) < 12.0) or (dh <= 20.0) or (d_rgb < 26.0 and dh <= 26.0)
+                        max_d94_m = 8.4 if co else 10.5
+                        max_drgb_m = 39.0 if co else 46.0
+                        matched = (d94 < max_d94_m and d_rgb < max_drgb_m and dL <= 9.5 and hue_ok_med and ch_ok)
+                    if (not matched) and (not co) and a_r >= 8000 and ic_r <= 3:
+                        matched = (a_m >= 6.0 * a_r and d94 < 5.65 and d_rgb < 42.0 and dL <= 4.5 and dh <= 5.5 and ch_ok)
                     if matched and (best is None or d94 < best[0]):
                         best = (d94, rh)
         if best is None:
@@ -418,21 +431,52 @@ def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, 
     lab = PAL.bgr_to_lab_f32(bgr_u8.reshape(-1, 1, 3)).reshape(-1, 3)
     ch = np.hypot(lab[:, 1], lab[:, 2])
     hues = np.degrees(np.arctan2(lab[:, 2], lab[:, 1]))
-    reps = []  # (lab_vec, rgb_vec, chroma, hue_deg, hex, area)
+    reps = []  # [lab_vec, rgb_vec, chroma, hue_deg, hex, area]
     cmap = {}
 
     for i, h in enumerate(hexes):
         li, ci_rgb, chi, hi = lab[i], rgbf[i], float(ch[i]), float(hues[i])
         area_i = agg[h]
+        ink_i = _is_sheet_ink_lab(li, chi)
+        cand_reps = []
+        for r_item in reps:
+            rl, r_rgb, rch, rhue, _rh, area_r = r_item
+            ink_r = _is_sheet_ink_lab(rl, rch)
+            if de_tol >= 6.0 and (not ink_i) and (not ink_r) and min(float(li[0]), float(rl[0])) >= 18.0:
+                is_cream = (min(float(li[0]), float(rl[0])) >= 89.5) and (max(chi, rch) < 16.5)
+                if not is_cream:
+                    d_rgb = float(np.linalg.norm(ci_rgb - r_rgb))
+                    dL = abs(float(li[0] - rl[0]))
+                    dh = abs((hi - rhue + 180.0) % 360.0 - 180.0)
+                    d94 = float(PAL.delta_e94(li, rl))
+                    dup_ok = (
+                        d94 < 3.69
+                        and (d_rgb < 25.0 or (min(chi, rch) >= 50.0 and d_rgb < 35.0))
+                        and dL <= 3.5
+                        and (min(chi, rch) < 10.0 or dh <= 6.8)
+                    )
+                    warm_dup_ok = (max(float(li[0]), float(rl[0])) < 34.0 and dh <= 2.6 and d94 < 4.25 and d_rgb < 17.5 and min(chi, rch) >= 18.0)
+                    if area_i >= 12000 and area_r >= 12000:
+                        if not (dup_ok or warm_dup_ok):
+                            continue
+                    elif area_i >= 8000 and area_r >= 8000:
+                        huge_master_ok = (area_r >= 6.0 * area_i and d94 < 5.65 and dh <= 5.5 and dL <= 4.5)
+                        if not (dup_ok or warm_dup_ok or huge_master_ok):
+                            continue
+            cand_reps.append(r_item)
         matched_rh = _match_consolidated_rep(
-            h, li, ci_rgb, chi, hi, area_i, reps, seam_pairs, seam_adj, cmap,
+            h, li, ci_rgb, chi, hi, area_i, cand_reps, seam_pairs, seam_adj, cmap,
             de_tol, dark_de, max_rgb, dark_rgb, neutral_ch,
         )
         if matched_rh is None:
-            reps.append((li, ci_rgb, chi, hi, h, area_i))
+            reps.append([li, ci_rgb, chi, hi, h, area_i])
             cmap[h] = h
         else:
             cmap[h] = matched_rh
+            for r_item in reps:
+                if r_item[4] == matched_rh:
+                    r_item[5] += area_i
+                    break
     if de_tol >= 6.0:
         icon_sets, same_icon_adj, n_icons = _parse_icon_graph(svg)
         if n_icons >= 4:

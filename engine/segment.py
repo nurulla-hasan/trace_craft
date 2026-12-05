@@ -450,6 +450,11 @@ def _refine_soft_alpha_mask(crop, den, bg, diff, med, pale_ratio, mask_sigma, up
                 pastel_rim = (fg0 > 0) & (alpha_raw >= 0.54)
                 if pastel_rim.any():
                     alpha = np.where(pastel_rim, np.maximum(alpha, alpha_raw), alpha)
+    if up_4x is not None and raw_cub is not None and raw_diff_c is not None:
+        Y_raw_c = 0.114 * raw_cub[:, :, 0] + 0.587 * raw_cub[:, :, 1] + 0.299 * raw_cub[:, :, 2]
+        white_cleft = (~core_fg) & (Y_raw_c >= 234.0) & (raw_diff_c < 24.0)
+        if white_cleft.any():
+            alpha = np.where(white_cleft, 0.0, alpha)
     mask = cv2.GaussianBlur(alpha, (0, 0), mask_sigma) > 0.50
     mask &= cv2.dilate(fg0, _el(2)) > 0
     if up_4x is not None:

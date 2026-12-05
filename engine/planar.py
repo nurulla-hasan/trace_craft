@@ -38,10 +38,9 @@ try:
 except ImportError:
     _TC = None
 
-# Sub-pixel ink calibration: dark outlines are re-inked ~0.2 px too wide by the 4x restorer.
-# Move every ink/fill boundary 0.12 px (output scale) into the ink so stroke width matches the
-# source artwork. Override with TRACECRAFT_INK_INSET=0 to disable (e.g. for monochrome sheets).
-INK_INSET_1X = float(os.environ.get("TRACECRAFT_INK_INSET", "0.12"))
+# Sub-pixel ink calibration: apply gentle interior ink/fill calibration while keeping
+# exterior silhouettes pinned to 1x raw alpha coverage. Override with TRACECRAFT_INK_INSET=0.
+INK_INSET_1X = float(os.environ.get("TRACECRAFT_INK_INSET", "0.06"))
 
 
 def _resample_open(P, step):
@@ -304,7 +303,14 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
             # Snap straight walls, diagonal stripes, and geometric edges cleanly to exact straight lines
             lt = (0.22 if chL >= 5.0 * S else max(lt_eff, 0.16)) * S
             if mdev < lt:
-                segs.append(np.array([Q[0], Q[0] + ch / 3, Q[0] + 2 * ch / 3, Q[-1]])); continue
+                if chL >= 5.0 * S:
+                    segs.append(np.array([Q[0], Q[0] + ch / 3, Q[0] + 2 * ch / 3, Q[-1]])); continue
+                q_mid = len(Q) // 2
+                lo_m = max(1, q_mid - max(1, len(Q) // 6))
+                hi_m = min(len(Q) - 1, q_mid + max(1, len(Q) // 6) + 1)
+                mid_sag = abs(float(np.median(proj[lo_m:hi_m])))
+                if mid_sag <= 0.065 * S or (chL < 2.2 * S and mdev < 0.11 * S):
+                    segs.append(np.array([Q[0], Q[0] + ch / 3, Q[0] + 2 * ch / 3, Q[-1]])); continue
             if (not fair) and chL >= 12.0 * S and mdev < 0.30 * S:
                 rms = float(np.sqrt(np.mean(proj * proj)))
                 q_mid = len(Q) // 2
@@ -433,10 +439,20 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                     ch = Q_raw[-1] - Q_raw[0]; chL = np.hypot(*ch)
                     if chL > 1e-6:
                         nn = np.array([-ch[1], ch[0]]) / chL
+                        proj_l = (Q_raw - Q_raw[0]) @ nn
+                        mdev_l = float(np.abs(proj_l).max())
                         lt = (0.22 if chL >= 5.0 * S else max(lt_eff, 0.16)) * S
-                        if np.abs((Q_raw - Q_raw[0]) @ nn).max() < lt:
-                            out.append(np.array([Q_raw[0], Q_raw[0] + ch / 3, Q_raw[0] + 2 * ch / 3, Q_raw[-1]]))
-                            continue
+                        if mdev_l < lt:
+                            snap_l = (chL >= 5.0 * S)
+                            if not snap_l:
+                                q_mid = len(Q_raw) // 2
+                                lo_m = max(1, q_mid - max(1, len(Q_raw) // 6))
+                                hi_m = min(len(Q_raw) - 1, q_mid + max(1, len(Q_raw) // 6) + 1)
+                                mid_sag = abs(float(np.median(proj_l[lo_m:hi_m])))
+                                snap_l = (mid_sag <= 0.065 * S) or (chL < 2.2 * S and mdev_l < 0.11 * S)
+                            if snap_l:
+                                out.append(np.array([Q_raw[0], Q_raw[0] + ch / 3, Q_raw[0] + 2 * ch / 3, Q_raw[-1]]))
+                                continue
                     if use_fair and fair:
                         sm_c = min(36, max(sm_eff, int(m * 1.2))) if (m >= 12 and sm_eff > 0) else sm_eff
                         md_c = min(md_fit, 1.35) if (m >= 16 and md_fit is not None) else 1.35

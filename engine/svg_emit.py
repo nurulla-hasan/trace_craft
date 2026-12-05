@@ -99,25 +99,61 @@ def seg_rel(c, S, ox, oy, cur, line_tol=None, arc_tol=None, quad_tol=None):
                         large = 1 if span > math.pi else 0
                         rr = int(round(r * inv_s * 100.0))
                         return 'a' + _join([fnum(rr), fnum(rr), '0', str(large), str(sweep), fnum(d0), fnum(d1)]), e
-    # Quadratic Bezier check (symmetric under reversal p0<->p3, p1<->p2 -> bit-identical shared boundaries).
-    # STRICT G1 guard: only emit 'q' if BOTH endpoint tangents stay within ~3 deg (dot > 0.9985),
-    # preventing 10-18 deg faceted polygon kinks on smooth curved silhouettes (like Gummy Bear's ears)!
+    # Quadratic Bezier check (canonicalized order p0<->p3, p1<->p2 -> bit-identical shared boundaries).
+    # For native 1x monochrome curves (S <= 1.5), keep strict dot > 0.9985 to preserve exact mono fidelity.
+    # For 4x colour curves (S > 1.5), allow dot > 0.9965 (~4.8 deg) with 7-pt geometric deviation < min(quad_tol, 0.08)*S.
     if quad_tol > 0:
         d3 = math.hypot(p3x - 3.0 * p2x + 3.0 * p1x - p0x, p3y - 3.0 * p2y + 3.0 * p1y - p0y)
         if d3 / 20.7846097 < quad_tol * S:
-            q1x = 0.75 * (p1x + p2x) - 0.25 * (p0x + p3x)
-            q1y = 0.75 * (p1y + p2y) - 0.25 * (p0y + p3y)
-            t0x = p1x - p0x; t0y = p1y - p0y
-            t1x = p3x - p2x; t1y = p3y - p2y
-            tq0x = q1x - p0x; tq0y = q1y - p0y
-            tq1x = p3x - q1x; tq1y = p3y - q1y
+            if (p0x, p0y, p1x, p1y) <= (p3x, p3y, p2x, p2y):
+                a0x, a0y, a1x, a1y, a2x, a2y, a3x, a3y = p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y
+            else:
+                a0x, a0y, a1x, a1y, a2x, a2y, a3x, a3y = p3x, p3y, p2x, p2y, p1x, p1y, p0x, p0y
+            q1x = 0.75 * (a1x + a2x) - 0.25 * (a0x + a3x)
+            q1y = 0.75 * (a1y + a2y) - 0.25 * (a0y + a3y)
+            t0x = a1x - a0x; t0y = a1y - a0y
+            t1x = a3x - a2x; t1y = a3y - a2y
+            tq0x = q1x - a0x; tq0y = q1y - a0y
+            tq1x = a3x - q1x; tq1y = a3y - q1y
             n0c = math.hypot(t0x, t0y); n1c = math.hypot(t1x, t1y)
             n0q = math.hypot(tq0x, tq0y); n1q = math.hypot(tq1x, tq1y)
             if n0c > 1e-6 and n1c > 1e-6 and n0q > 1e-6 and n1q > 1e-6:
-                if ((t0x * tq0x + t0y * tq0y) / (n0c * n0q)) > 0.9985 and ((t1x * tq1x + t1y * tq1y) / (n1c * n1q)) > 0.9985:
-                    qix = int(round((q1x * inv_s + ox) * 100.0))
-                    qiy = int(round((q1y * inv_s + oy) * 100.0))
-                    return 'q' + _join([fnum(qix - cur[0]), fnum(qiy - cur[1]), fnum(d0), fnum(d1)]), e
+                dot0 = (t0x * tq0x + t0y * tq0y) / (n0c * n0q)
+                dot1 = (t1x * tq1x + t1y * tq1y) / (n1c * n1q)
+                if S <= 1.5:
+                    if dot0 > 0.9985 and dot1 > 0.9985:
+                        qix = int(round((q1x * inv_s + ox) * 100.0))
+                        qiy = int(round((q1y * inv_s + oy) * 100.0))
+                        return 'q' + _join([fnum(qix - cur[0]), fnum(qiy - cur[1]), fnum(d0), fnum(d1)]), e
+                elif dot0 > 0.9965 and dot1 > 0.9965:
+                    q_lim = min(quad_tol, 0.08) * S
+                    max_q_err = 0.0
+                    for idx_t, (b0, b1, b2, b3) in enumerate(_ARC_BASIS):
+                        t = 0.125 * (idx_t + 1)
+                        om = 1.0 - t
+                        cx_t = b0 * a0x + b1 * a1x + b2 * a2x + b3 * a3x
+                        cy_t = b0 * a0y + b1 * a1y + b2 * a2y + b3 * a3y
+                        qx = om * om * a0x + 2.0 * om * t * q1x + t * t * a3x
+                        qy = om * om * a0y + 2.0 * om * t * q1y + t * t * a3y
+                        dqx = 2.0 * (om * (q1x - a0x) + t * (a3x - q1x))
+                        dqy = 2.0 * (om * (q1y - a0y) + t * (a3y - q1y))
+                        s = t + ((cx_t - qx) * dqx + (cy_t - qy) * dqy) / (dqx * dqx + dqy * dqy + 1e-12)
+                        if s < 0.0:
+                            s = 0.0
+                        elif s > 1.0:
+                            s = 1.0
+                        oms = 1.0 - s
+                        qpx = oms * oms * a0x + 2.0 * oms * s * q1x + s * s * a3x
+                        qpy = oms * oms * a0y + 2.0 * oms * s * q1y + s * s * a3y
+                        er = math.hypot(cx_t - qpx, cy_t - qpy)
+                        if er > max_q_err:
+                            max_q_err = er
+                            if max_q_err >= q_lim:
+                                break
+                    if max_q_err < q_lim:
+                        qix = int(round((q1x * inv_s + ox) * 100.0))
+                        qiy = int(round((q1y * inv_s + oy) * 100.0))
+                        return 'q' + _join([fnum(qix - cur[0]), fnum(qiy - cur[1]), fnum(d0), fnum(d1)]), e
     q10 = int(round((p1x * inv_s + ox) * 100.0))
     q11 = int(round((p1y * inv_s + oy) * 100.0))
     q20 = int(round((p2x * inv_s + ox) * 100.0))

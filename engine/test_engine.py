@@ -2783,6 +2783,247 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         self.assertEqual(cmap["#e76720"], "#f07543", f"Cross-icon orange stray failed to merge: {cmap}")
         self.assertEqual(cmap["#3f1e17"], "#320e0e", f"Dark-brown stray 10<=L<18 failed to merge: {cmap}")
 
+    def test_phase18_inset_ink_chains_preserves_exterior_silhouette(self) -> None:
+        from . import topology as TOPO
+
+        # Region 0 = true dark ink (#140a0c, L~5, ch~5)
+        # Region 1 = bright orange fill (#ff8c28, Y~155)
+        # Region 2 = dark purple fill (#403647, Y~59)
+        pal_rgb = np.array([
+            [20, 10, 12],
+            [255, 140, 40],
+            [64, 54, 71],
+        ], dtype=np.float64)
+        ring = np.array([
+            [0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 0.0],
+        ], dtype=np.float64)
+        chains = [
+            {"left": 0, "right": -1, "closed": True, "pts": ring.copy()},  # exterior ink vs bg
+            {"left": 0, "right": 1, "closed": True, "pts": ring.copy()},   # interior ink vs bright fill
+            {"left": 0, "right": 2, "closed": True, "pts": ring.copy()},   # interior ink vs dark purple fill
+        ]
+        TOPO.inset_ink_chains(chains, pal_rgb, S=4.0, amount_1x=0.06, exterior_amount_1x=0.0)
+        np.testing.assert_allclose(chains[0]["pts"], ring, atol=1e-9, err_msg="Exterior silhouette was shifted!")
+        shift_bright = np.linalg.norm(chains[1]["pts"][:-1] - ring[:-1], axis=1)
+        self.assertGreater(float(shift_bright.min()), 0.20, f"Interior ink/fill chain did not shift ~0.24px: {shift_bright}")
+        self.assertLess(float(shift_bright.max()), 0.40, f"Interior ink/fill chain shifted too much: {shift_bright}")
+        # Wait: ink (#140a0c, Y=13) vs dark purple (#403647, Y=59) has luma diff = 46 >= 24;
+        # vs very dark charcoal (#22181c, Y=26) has luma diff = 13 < 24 -> should NOT shift.
+        pal_rgb2 = np.array([[20, 10, 12], [255, 140, 40], [34, 24, 28]], dtype=np.float64)
+        c_char = {"left": 0, "right": 2, "closed": True, "pts": ring.copy()}
+        TOPO.inset_ink_chains([c_char], pal_rgb2, S=4.0, amount_1x=0.06, exterior_amount_1x=0.0)
+        np.testing.assert_allclose(c_char["pts"], ring, atol=1e-9, err_msg="Ink vs dark charcoal border was shifted!")
+
+    def test_phase18_unify_thin_appendages_preserves_dark_purple_outlined_ears_and_legs(self) -> None:
+        from . import region_cleanup as RC
+
+        L = np.full((60, 80), -1, dtype=np.int32)
+        # Solid circular body core (>= 15px diameter so morph_open keeps it)
+        yy, xx = np.ogrid[:60, :80]
+        L[(yy - 40) ** 2 + (xx - 40) ** 2 <= 14 ** 2] = 0
+        # Thin dog ear / spider leg extending upward: 9px wide, 30px tall -> a4/max_dt^2 > 6.5
+        # Outer 1px border is black ink (0), interior 7px core is dark purple #403647 (1)
+        L[2:32, 35:44] = 0
+        L[3:32, 36:43] = 1
+        cols = {
+            0: (20.0, 10.0, 12.0),   # dark ink Y=13.2
+            1: (64.0, 54.0, 71.0),   # dark purple fill #403647, Y=58.9
+        }
+        L_out, _ = RC.unify_thin_appendages(L, cols, S=4)
+        # Black outline on both left and right edges of the thin ear must survive
+        self.assertEqual(int(L_out[10, 35]), 0, "Left black outline of dark-purple ear was erased!")
+        self.assertEqual(int(L_out[10, 43]), 0, "Right black outline of dark-purple ear was erased!")
+        self.assertEqual(int(L_out[10, 39]), 1, "Dark-purple ear core was erased!")
+
+    def test_phase18_self_critic_rescues_ink_crushed_enclosed_detail_and_removes_chroma_leak(self) -> None:
+        from . import palette as PAL
+        from . import region_cleanup as RC
+        from . import segment as SEG
+
+        # (a) absorb_halos (1d): false high-chroma orange leak (#fa852d, 8 1x-px) on grey/white AA -> absorb
+        # (b) absorb_halos (3c): enclosed neutral charcoal fill (>= 18 1x-px, thick >= 1.2) -> keep
+        L = np.full((120, 140), -1, dtype=np.int32)
+        L[10:110, 10:130] = 0          # dark ink outline
+        L[20:95, 20:115] = 1            # cream/white bone interior
+        L[50:58, 50:66] = 2             # 128 4x-px = 8.0 1x-px enclosed high-chroma orange leak inside bone
+        L[62:82, 70:90] = 3             # 400 4x-px = 25 1x-px, thick ~ 2.5 enclosed charcoal fill touching ink
+        L[62:82, 58:70] = 0             # ensure charcoal touches dark ink (id=0) strongly
+        cols = {
+            0: (19.0, 7.0, 9.0),        # dark ink (#130709), lum=11
+            1: (238.0, 232.0, 224.0),   # bone cream
+            2: (250.0, 133.0, 45.0),    # fake #fa852d chroma leak (ch ~ 66)
+            3: (39.0, 19.0, 23.0),      # enclosed #271317 charcoal fill, lum ~ 25.4 (>= lum_ink+10)
+        }
+        den = np.full((120, 140, 3), 230, dtype=np.uint8)  # BGR
+        den[L == 0] = (9, 7, 19)
+        den[L == 1] = (224, 232, 238)
+        den[L == 2] = (210, 212, 214)   # actual denoise is neutral grey/white (ch < 16), NOT orange
+        den[L == 3] = (23, 19, 39)      # den median luma ~ 25.4 >= 11+12=23
+        L_ab, cols_ab = RC.absorb_halos(L, cols, den, S=4)
+        self.assertGreater(float(cols_ab[int(L_ab[54, 54])][2]), 180.0, f"Fake chroma leak was not absorbed into bone fill: cols={cols_ab}")
+        self.assertGreater(float(cols_ab[int(L_ab[72, 80])][0]), 30.0, f"Enclosed charcoal interior fill was falsely swallowed into ink: cols={cols_ab}")
+
+        # (c) self_critic_repair Check 3: compact orange candy (3x3 1x-px) swallowed by dark outline ink
+        S, pad = 4, 2
+        h, w = 24, 24
+        raw_bgr = np.full((h, w, 3), 255, dtype=np.uint8)
+        raw_bgr[4:20, 4:20] = (9, 7, 19)        # solid black ink box
+        raw_bgr[10:13, 10:13] = (40, 140, 245)  # compact orange candy inside ink (9 1x-px >= 4)
+        L_sc = np.full(((h + 2 * pad) * S, (w + 2 * pad) * S), -1, dtype=np.int32)
+        y0, x0 = pad * S, pad * S
+        L_sc[y0 + 4 * S:y0 + 20 * S, x0 + 4 * S:x0 + 20 * S] = 0  # entire interior swallowed by ink 0!
+        cols_sc = {0: (19.0, 7.0, 9.0)}
+        L_fix, cols_fix, stats_fix = RC.self_critic_repair(L_sc, cols_sc, raw_bgr, pad=pad, S=S)
+        new_id = int(L_fix[y0 + 11 * S + 1, x0 + 11 * S + 1])
+        self.assertNotEqual(new_id, 0, f"Swallowed candy core was not rescued from ink: stats={stats_fix}")
+        self.assertLess(float(cols_fix[0][0]), 30.0, "Outline color itself should not be recolored!")
+        self.assertGreater(float(cols_fix[new_id][0]), 180.0, f"Rescued candy color wrong: {cols_fix[new_id]}")
+
+        # (d) palette._complete_residual_clusters: enclosed compact blob near ink-fill chord (perp_s ~ 22) kept
+        den_p = np.full((64, 64, 3), 255, dtype=np.uint8)
+        den_p[8:56, 8:56] = (9, 7, 19)          # black ink
+        den_p[14:50, 14:32] = (40, 140, 245)    # bright orange
+        # Enclosed compact midtone blob (10x10 = 100 >= 48) lying near the ink<->orange chord (perp ~ 22):
+        # 0.5*(9,7,19) + 0.5*(40,140,245) = (24.5, 73.5, 132), shift G by +22 -> (25, 95, 132)
+        den_p[24:34, 34:44] = (25, 95, 132)
+        lab_p = PAL.bgr_to_lab_f32(den_p)
+        mask_p = np.zeros((64, 64), dtype=bool)
+        mask_p[8:56, 8:56] = True
+        flat_core = np.zeros((64, 64), dtype=bool)
+        flat_core[25:33, 35:43] = True          # flat_ratio ~ 0.64 >= 0.18
+        pure_seeds = np.zeros((64, 64), dtype=bool)
+        pure_seeds[10:54, 10:54] = True
+        C_arr = np.vstack([
+            lab_p[10, 10],   # ink
+            lab_p[20, 20],   # orange
+        ]).astype(np.float32)
+        ys_p, xs_p = np.where(pure_seeds)
+        C_out = PAL._complete_residual_clusters(
+            den_p, lab_p, flat_core, pure_seeds, C_arr, ys_p, xs_p, mask_p,
+            merge_de=6.0, comp_de=6.0, comp_min=48, is_ai=True,
+        )
+        self.assertGreaterEqual(len(C_out), 3, "Compact enclosed blob with perp_s~22 was falsely discarded as AA!")
+
+        # (e) segment._refine_soft_alpha_mask: white cleft between ink walls preserved (not bridged black)
+        crop = np.full((12, 16, 3), 255, dtype=np.uint8)
+        crop[2:10, 2:7] = (10, 10, 15)          # left dark limb
+        crop[2:10, 9:14] = (10, 10, 15)         # right dark limb; cols 7:9 = white cleft (Y=255)
+        raw_cub = cv2.resize(crop, (64, 48), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+        raw_diff_c = (255.0 - raw_cub.min(axis=2))
+        den_s = np.full((48, 64, 3), 255, dtype=np.uint8)
+        den_s[8:40, 8:56] = (10, 10, 15)        # ONNX bridged the 2px cleft into dark ink!
+        bg_s = np.ones((48, 64), dtype=bool)
+        bg_s[8:40, 8:56] = False
+        diff_s = (255 - den_s.min(axis=2)).astype(np.int32)
+        mask_s = SEG._refine_soft_alpha_mask(
+            crop, den_s, bg_s, diff_s, med=120, pale_ratio=0.55, mask_sigma=0.75,
+            up_4x=den_s, raw_cub=raw_cub, raw_diff_c=raw_diff_c,
+        )
+        self.assertFalse(bool(mask_s[24, 32]), "Verified white cleft was bridged solid by AI mask!")
+
+    def test_phase18_color_consolidate_protects_large_shades_and_merges_multi_icon_small_strays(self) -> None:
+        from . import build_planar as BP
+
+        # 6 icons: distinct large shades >= 12000 4x-px must stay separate,
+        # while a multi-icon small AA stray (ic_r=5, total 4800 4x-px, avg=960) & tiny seam stray merge.
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="200">'
+            '<g id="icon-01"><path fill="#403545" d="M0 0"/><path fill="#e8a86a" d="M1 0"/>'
+            '<path fill="#f5b654" d="M2 0"/><path stroke="SEAM:#fc872b:#ffa845" fill="none" d="M0 0L1 0"/>'
+            '<path fill="#fc872b" d="M3 0"/><path fill="#ffa845" d="M4 0"/></g>'
+            '<g id="icon-02"><path fill="#463751" d="M0 0"/><path fill="#f07543" d="M1 0"/>'
+            '<path fill="#f5b654" d="M2 0"/><path fill="#ffa845" d="M3 0"/></g>'
+            '<g id="icon-03"><path fill="#ed8440" d="M0 0"/><path fill="#ff7d12" d="M1 0"/>'
+            '<path fill="#f5b654" d="M2 0"/><path fill="#ffa845" d="M3 0"/></g>'
+            '<g id="icon-04"><path fill="#ec7c20" d="M0 0"/><path fill="#e361a8" d="M1 0"/>'
+            '<path fill="#f5b654" d="M2 0"/><path fill="#ffa845" d="M3 0"/></g>'
+            '<g id="icon-05"><path fill="#f466a3" d="M0 0"/><path fill="#f5b654" d="M1 0"/>'
+            '<path fill="#ffa845" d="M2 0"/></g>'
+            '<g id="icon-06"><path fill="#fc872b" d="M0 0"/><path fill="#e8a86a" d="M1 0"/></g>'
+            '</svg>'
+        )
+        regions = [
+            ("#ed8440", 110000),
+            ("#fc872b", 91600),
+            ("#403545", 81500),
+            ("#ff7d12", 77000),
+            ("#e8a86a", 75700),
+            ("#f07543", 64300),
+            ("#463751", 61100),
+            ("#ec7c20", 36900),
+            ("#e361a8", 16300),
+            ("#f466a3", 13100),
+            ("#f5b654", 4800),   # 5 icons, avg=960 -> previously skipped by ic_r<=3
+            ("#ffa845", 2200),   # 5 icons sharing seam with #fc872b, avg=440
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#463751"], "#463751", f"Reaper robe #463751 collapsed into #403545: {cmap}")
+        self.assertEqual(cmap["#f07543"], "#f07543", f"Dragon orange #f07543 collapsed into #ed8440: {cmap}")
+        self.assertEqual(cmap["#ec7c20"], "#ec7c20", f"Apricot #ec7c20 collapsed into #ff7d12: {cmap}")
+        self.assertEqual(cmap["#f466a3"], "#f466a3", f"Heart pink #f466a3 collapsed into #e361a8: {cmap}")
+        self.assertEqual(cmap["#f5b654"], "#e8a86a", f"Multi-icon small stray #f5b654 survived: {cmap}")
+        self.assertIn(cmap["#ffa845"], ("#fc872b", "#e8a86a"), f"Multi-icon seam AA stray #ffa845 survived: {cmap}")
+
+    def test_phase18_short_curved_span_not_flattened_to_polygon_line(self) -> None:
+        from . import planar as PL
+        from . import svg_emit as SE
+
+        # 1. Short curved span of chord ~16 4x-px (4.0*S < 5.0*S) with mid_sag = 0.12*S = 0.48px
+        S = 4.0
+        n_pts = 17
+        xs = np.linspace(0.0, 16.0, n_pts)
+        sag = 0.48  # 0.12 * S (0.065*S < 0.12*S < 0.16*S)
+        ys = sag * 4.0 * (xs / 16.0) * (1.0 - xs / 16.0)
+        chain_pts = np.stack([xs, ys], axis=1)
+        segs = PL.fit_chain(chain_pts, err=0.9, smooth=0, max_dev=0.8, S=S, fair=False, mdl_solver=False)
+        self.assertFalse(
+            len(segs) == 1 and PL._is_line_seg(segs[0], S=S),
+            f"Short curved span (mid_sag=0.12*S) was flattened to a polygon line: {segs}",
+        )
+
+        # Also check closed loop short span between two sharp corners (right-angle corners + 1 curved edge)
+        top_x = np.linspace(0.0, 16.0, 17)
+        top_y = -sag * 4.0 * (top_x / 16.0) * (1.0 - top_x / 16.0)
+        right_y = np.linspace(0.0, 20.0, 21)[1:]
+        right_x = np.full_like(right_y, 16.0)
+        bot_x = np.linspace(16.0, 0.0, 17)[1:]
+        bot_y = np.full_like(bot_x, 20.0)
+        left_y = np.linspace(20.0, 0.0, 21)[1:]
+        left_x = np.zeros_like(left_y)
+        loop_pts = np.column_stack([
+            np.concatenate([top_x, right_x, bot_x, left_x]),
+            np.concatenate([top_y, right_y, bot_y, left_y]),
+        ])
+        loop_segs = PL.fit_loop(loop_pts, err=0.9, smooth=0, max_dev=0.8, fair=False, S=S, mdl_solver=False)
+        self.assertFalse(
+            all(PL._is_line_seg(sg, S=S) for sg in loop_segs),
+            "Closed loop flattened its short curved edge into an all-line polygon!",
+        )
+
+        # 2. Smooth non-circular cubic -> emits compact 'q' with bit-identical control point under reversal
+        # Skewed parabola P0=(0,0), Q1=(25,24), P3=(80,0) is non-circular (skips 'a'),
+        # plus slight offset (+0.20 on control y) -> tangent dot ~0.997 (fails old 0.9985, passes 0.9965).
+        p0 = np.array([0.0, 0.0])
+        q1 = np.array([25.0, 24.0])
+        p3 = np.array([80.0, 0.0])
+        cub_fwd = np.array([p0, p0 + (2.0 / 3.0) * (q1 - p0), p3 + (2.0 / 3.0) * (q1 - p3), p3])
+        cub_fwd[1, 1] += 0.20
+        cub_fwd[2, 1] += 0.20
+        d_fwd, _ = SE.chain_d([cub_fwd], S=S, ox=0.0, oy=0.0, move=True, quad_tol=0.22)
+        cub_rev = PL._rev([cub_fwd])[0]
+        d_rev, _ = SE.chain_d([cub_rev], S=S, ox=0.0, oy=0.0, move=True, quad_tol=0.22)
+        self.assertIn("q", d_fwd, f"Smooth quadratic-like cubic was not emitted as 'q': {d_fwd}")
+        self.assertIn("q", d_rev, f"Reversed smooth quadratic-like cubic was not emitted as 'q': {d_rev}")
+        import re as _re
+        num = r"(-?(?:\d+\.\d*|\.\d+|\d+))"
+        m_f = _re.match(rf"M{num}\s*{num}q{num}\s*{num}", d_fwd)
+        m_r = _re.match(rf"M{num}\s*{num}q{num}\s*{num}", d_rev)
+        self.assertIsNotNone(m_f)
+        self.assertIsNotNone(m_r)
+        abs_qf = (round(float(m_f.group(1)) + float(m_f.group(3)), 2), round(float(m_f.group(2)) + float(m_f.group(4)), 2))
+        abs_qr = (round(float(m_r.group(1)) + float(m_r.group(3)), 2), round(float(m_r.group(2)) + float(m_r.group(4)), 2))
+        self.assertEqual(abs_qf, abs_qr, f"Reversal symmetry broken on quadratic 'q': {abs_qf} vs {abs_qr}")
+
 
 if __name__ == "__main__":
     unittest.main()
