@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -11,8 +12,9 @@ import tempfile
 import time
 from typing import Literal
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
 from .segment import get_ai_upscaler_backend
@@ -24,6 +26,7 @@ _ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 _ENGINE_PARENT_DIR = os.path.dirname(_ENGINE_DIR)
 _ALLOWED_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 _MAX_UPLOAD_BYTES = int(os.environ.get("TRACECRAFT_MAX_UPLOAD_MB", "25")) * 1024 * 1024
+_MAX_EXPORT_BYTES = int(os.environ.get("TRACECRAFT_MAX_EXPORT_MB", "64")) * 1024 * 1024
 _WORKER_TIMEOUT_SEC = int(os.environ.get("TRACECRAFT_WORKER_TIMEOUT", "180"))
 
 _cors_env = os.environ.get("TRACECRAFT_CORS_ORIGINS", "*").strip()
@@ -168,3 +171,46 @@ async def vectorize_endpoint(
                     os.remove(p)
                 except OSError:
                     pass
+
+
+def _svg_to_eps(svg: str) -> bytes:
+    """Convert an SVG document into a true vector EPS (PostScript) document."""
+    from reportlab.graphics import renderPS
+    from svglib.svglib import svg2rlg
+
+    drawing = svg2rlg(io.BytesIO(svg.encode("utf-8")))
+    if drawing is None:
+        raise ValueError("The SVG document could not be parsed")
+    return renderPS.drawToString(drawing)
+
+
+@app.post("/export/eps")
+async def export_eps_endpoint(request: Request) -> Response:
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty SVG payload")
+    if len(raw) > _MAX_EXPORT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"SVG payload exceeds maximum allowed size ({_MAX_EXPORT_BYTES // (1024 * 1024)} MB)",
+        )
+
+    try:
+        svg = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=400, detail="SVG payload must be UTF-8") from exc
+
+    if "<svg" not in svg:
+        raise HTTPException(status_code=400, detail="Payload is not an SVG document")
+
+    try:
+        eps = await run_in_threadpool(_svg_to_eps, svg)
+    except Exception as exc:
+        logger.exception("EPS export failed")
+        raise HTTPException(status_code=500, detail="EPS export failed") from exc
+
+    return Response(
+        content=eps,
+        media_type="application/postscript",
+        headers={"Content-Disposition": 'attachment; filename="artwork.eps"'},
+    )

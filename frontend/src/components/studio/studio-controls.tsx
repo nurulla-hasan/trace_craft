@@ -9,10 +9,12 @@ import {
   Copy,
   Download,
   Eraser,
+  FileImage,
   ImageDown,
   PaintBucket,
   Palette,
   Sparkles,
+  Spline,
   Trash,
   Upload,
   WandSparkles,
@@ -81,6 +83,7 @@ interface StudioControlsProps {
   copied: boolean;
   stats: VectorizeStats | null;
   hasSvg: boolean;
+  exportingEps: boolean;
   onChooseImage: () => void;
   onClearImage: () => void;
   onModeChange: (mode: TraceMode) => void;
@@ -92,6 +95,8 @@ interface StudioControlsProps {
   onCopy: () => void;
   onDownloadSvg: () => void;
   onDownloadPng: () => void;
+  onDownloadJpg: () => void;
+  onDownloadEps: () => void;
 }
 
 export function StudioControls({
@@ -106,6 +111,7 @@ export function StudioControls({
   copied,
   stats,
   hasSvg,
+  exportingEps,
   onChooseImage,
   onClearImage,
   onModeChange,
@@ -117,6 +123,8 @@ export function StudioControls({
   onCopy,
   onDownloadSvg,
   onDownloadPng,
+  onDownloadJpg,
+  onDownloadEps,
 }: StudioControlsProps) {
   const [bgOpen, setBgOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -310,6 +318,21 @@ export function StudioControls({
                 disabled={!hasSvg || !stats}
               >
                 <ImageDown />
+              </DockButton>
+              <DockButton
+                label="Download JPG (4×)"
+                onClick={onDownloadJpg}
+                disabled={!hasSvg || !stats}
+              >
+                <FileImage />
+              </DockButton>
+              <DockButton
+                label={exportingEps ? "Preparing EPS" : "Download EPS"}
+                onClick={onDownloadEps}
+                disabled={!hasSvg || !stats || exportingEps}
+                loading={exportingEps}
+              >
+                <Spline />
               </DockButton>
             </div>
           </PopoverContent>

@@ -14,6 +14,11 @@ interface EngineRawResponse {
   body: string;
 }
 
+interface EngineBinaryResponse {
+  status: number;
+  body: Buffer;
+}
+
 async function postFormToEngine(urlStr: string, form: FormData): Promise<EngineRawResponse> {
   const serialized = new Response(form);
   const contentType = serialized.headers.get('content-type') || 'multipart/form-data';
@@ -51,6 +56,54 @@ async function postFormToEngine(urlStr: string, form: FormData): Promise<EngineR
     req.write(payload);
     req.end();
   });
+}
+
+async function postSvgToEngine(urlStr: string, svg: string): Promise<EngineBinaryResponse> {
+  const payload = Buffer.from(svg, 'utf-8');
+  const url = new URL(urlStr);
+  const transport = url.protocol === 'https:' ? https : http;
+
+  return new Promise((resolve, reject) => {
+    const req = transport.request(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Content-Length': String(payload.byteLength),
+        },
+        timeout: ENGINE_TIMEOUT_MS,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 500,
+            body: Buffer.concat(chunks),
+          });
+        });
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('ENGINE_TIMEOUT'));
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
+function engineErrorDetail(body: Buffer): string {
+  const text = body.toString('utf-8').trim();
+  if (!text) return 'Unknown error';
+  try {
+    const parsed = JSON.parse(text) as { detail?: string; message?: string };
+    return parsed.detail || parsed.message || text.slice(0, 500);
+  } catch {
+    return text.slice(0, 500);
+  }
 }
 
 const vectorizeImage = catchAsync(async (req, res) => {
@@ -158,6 +211,59 @@ const vectorizeImage = catchAsync(async (req, res) => {
   });
 });
 
+const exportEps = catchAsync(async (req, res) => {
+  const svg = typeof req.body === 'string' ? req.body : '';
+  if (!svg.trim()) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'No SVG artwork was provided for export.',
+      'SVG_REQUIRED',
+    );
+  }
+  if (!svg.includes('<svg')) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'The provided artwork is not a valid SVG document.',
+      'SVG_INVALID',
+    );
+  }
+
+  let engineRes: EngineBinaryResponse;
+  try {
+    engineRes = await postSvgToEngine(
+      `${config.vectorizer_engine_url.replace(/\/$/, '')}/export/eps`,
+      svg,
+    );
+  } catch (err: unknown) {
+    if (err instanceof Error && err.message === 'ENGINE_TIMEOUT') {
+      throw new AppError(
+        httpStatus.GATEWAY_TIMEOUT,
+        'EPS export timed out. Please try again.',
+        'ENGINE_TIMEOUT',
+      );
+    }
+    throw new AppError(
+      httpStatus.SERVICE_UNAVAILABLE,
+      'Vectorization engine is unreachable. Please ensure the engine service is running on port 8000.',
+      'ENGINE_UNAVAILABLE',
+    );
+  }
+
+  if (engineRes.status < 200 || engineRes.status >= 300) {
+    throw new AppError(
+      httpStatus.BAD_GATEWAY,
+      `EPS export failed (${engineRes.status}): ${engineErrorDetail(engineRes.body)}`,
+      'ENGINE_ERROR',
+    );
+  }
+
+  res.setHeader('Content-Type', 'application/postscript');
+  res.setHeader('Content-Disposition', 'attachment; filename="artwork.eps"');
+  res.setHeader('Content-Length', String(engineRes.body.byteLength));
+  res.send(engineRes.body);
+});
+
 export const vectorizeController = {
   vectorizeImage,
+  exportEps,
 };

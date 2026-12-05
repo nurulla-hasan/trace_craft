@@ -3,7 +3,9 @@ numba>=0.60.0
 scipy
 opencv-python-headless
 Pillow
+reportlab>=4.0
 resvg-py
+svglib>=1.5
 fastapi
 uvicorn
 python-multipart

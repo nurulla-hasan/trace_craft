@@ -17,6 +17,12 @@ import type {
 } from "@/components/studio";
 import apiClient from "@/lib/api-client";
 import { getErrorMessage } from "@/lib/error";
+import {
+  createEpsBlob,
+  createRasterBlob,
+  downloadBlob,
+  downloadSvg,
+} from "@/lib/export-artwork";
 import { WORKSPACE_HEIGHT } from "@/lib/layout";
 import { errorToast, successToast } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -38,12 +44,18 @@ export default function StudioPage() {
   const [stats, setStats] = useState<VectorizeStats | null>(null);
   const [quota, setQuota] = useState<QuotaInfo | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
+  const [exportingEps, setExportingEps] = useState<boolean>(false);
 
   const svgDataUrl = useMemo(() => {
     if (!svgOutput) return null;
     const blob = new Blob([svgOutput], { type: "image/svg+xml;charset=utf-8" });
     return URL.createObjectURL(blob);
   }, [svgOutput]);
+
+  const baseName = useMemo(
+    () => file?.name?.replace(/\.[^.]+$/, "") || "vectorized",
+    [file],
+  );
 
   useEffect(() => {
     if (!originalUrl) return;
@@ -130,60 +142,56 @@ export default function StudioPage() {
 
   const handleDownloadSvg = useCallback(() => {
     if (!svgOutput) return;
-    const blob = new Blob([svgOutput], { type: "image/svg+xml;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    const baseName = file?.name?.replace(/\.[^.]+$/, "") || "vectorized";
-    anchor.href = url;
-    anchor.download = `${baseName}.svg`;
-    anchor.click();
-    URL.revokeObjectURL(url);
-  }, [svgOutput, file]);
+    downloadSvg(svgOutput, `${baseName}.svg`);
+  }, [svgOutput, baseName]);
 
-  const handleDownloadPng4x = useCallback(() => {
+  const handleDownloadPng4x = useCallback(async () => {
     if (!svgOutput || !stats) return;
-    const scale = 4;
-    const image = new Image();
-    const blob = new Blob([svgOutput], { type: "image/svg+xml;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
+    try {
+      const blob = await createRasterBlob(svgOutput, stats, "image/png", {
+        scale: 4,
+      });
+      downloadBlob(blob, `${baseName}-4x.png`);
+    } catch (err: unknown) {
+      errorToast(
+        "PNG export failed",
+        getErrorMessage(err, "The SVG preview could not be rendered."),
+      );
+    }
+  }, [svgOutput, stats, baseName]);
 
-    image.onload = () => {
-      const canvas = document.createElement("canvas");
-      canvas.width = stats.width * scale;
-      canvas.height = stats.height * scale;
-      const context = canvas.getContext("2d");
-      if (!context) {
-        errorToast("PNG export failed", "Canvas rendering is unavailable.");
-        URL.revokeObjectURL(url);
-        return;
-      }
+  const handleDownloadJpg4x = useCallback(async () => {
+    if (!svgOutput || !stats) return;
+    try {
+      const blob = await createRasterBlob(svgOutput, stats, "image/jpeg", {
+        scale: 4,
+        background: "#ffffff",
+        quality: 0.92,
+      });
+      downloadBlob(blob, `${baseName}-4x.jpg`);
+    } catch (err: unknown) {
+      errorToast(
+        "JPG export failed",
+        getErrorMessage(err, "The SVG preview could not be rendered."),
+      );
+    }
+  }, [svgOutput, stats, baseName]);
 
-      context.drawImage(image, 0, 0, canvas.width, canvas.height);
-      canvas.toBlob((pngBlob) => {
-        if (!pngBlob) {
-          errorToast("PNG export failed", "Could not encode the canvas.");
-          URL.revokeObjectURL(url);
-          return;
-        }
-
-        const pngUrl = URL.createObjectURL(pngBlob);
-        const anchor = document.createElement("a");
-        const baseName = file?.name?.replace(/\.[^.]+$/, "") || "vectorized";
-        anchor.href = pngUrl;
-        anchor.download = `${baseName}-4x.png`;
-        anchor.click();
-        URL.revokeObjectURL(pngUrl);
-        URL.revokeObjectURL(url);
-      }, "image/png");
-    };
-
-    image.onerror = () => {
-      errorToast("PNG export failed", "The SVG preview could not be rendered.");
-      URL.revokeObjectURL(url);
-    };
-
-    image.src = url;
-  }, [svgOutput, stats, file]);
+  const handleDownloadEps = useCallback(async () => {
+    if (!svgOutput || exportingEps) return;
+    setExportingEps(true);
+    try {
+      const blob = await createEpsBlob(svgOutput);
+      downloadBlob(blob, `${baseName}.eps`);
+    } catch (err: unknown) {
+      errorToast(
+        "EPS export failed",
+        getErrorMessage(err, "The EPS file could not be generated."),
+      );
+    } finally {
+      setExportingEps(false);
+    }
+  }, [svgOutput, baseName, exportingEps]);
 
   const handleCopy = useCallback(async () => {
     if (!svgOutput) return;
@@ -247,6 +255,7 @@ export default function StudioPage() {
         copied={copied}
         stats={stats}
         hasSvg={Boolean(svgOutput)}
+        exportingEps={exportingEps}
         onChooseImage={handleChooseImage}
         onClearImage={handleClearImage}
         onModeChange={setMode}
@@ -258,6 +267,8 @@ export default function StudioPage() {
         onCopy={handleCopy}
         onDownloadSvg={handleDownloadSvg}
         onDownloadPng={handleDownloadPng4x}
+        onDownloadJpg={handleDownloadJpg4x}
+        onDownloadEps={handleDownloadEps}
       />
     </div>
   );
