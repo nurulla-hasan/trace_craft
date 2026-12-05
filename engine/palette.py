@@ -466,13 +466,13 @@ def _complete_residual_clusters(den, lab, flat_core, pure_seeds, C_arr, ys, xs, 
                         if 0.08 < al < 0.92:
                             proj = c_bgr[ia] + al * ab
                             perp_s = float(np.linalg.norm(med_bgr - proj))
-                            lin_d = _lin_aa_perp_dist(med_bgr, c_bgr[ia], c_ink_bgr) if ((not is_compact_enclosed) and perp_s >= perp_thr and flat_ratio < 0.28 and area < 200) else None
+                            lin_d = _lin_aa_perp_dist(med_bgr, c_bgr[ia], c_ink_bgr) if (is_ai and (not is_compact_enclosed) and perp_s >= perp_thr and flat_ratio < 0.28 and area < 200) else None
                             if perp_s < perp_thr or (lin_d is not None and lin_d < 28.0):
                                 is_aa_blob = True
                                 break
                 if is_aa_blob:
                     continue
-                if area < 480 and flat_ratio < 0.35 and float(med_p[0]) >= 22.0 and ch_p >= 14.0 and ring_sub.any():
+                if is_ai and area < 480 and flat_ratio < 0.35 and float(med_p[0]) >= 22.0 and ch_p >= 14.0 and ring_sub.any():
                     hue_b = float(np.degrees(np.arctan2(med_p[2], med_p[1])))
                     ring_med_bgr = np.median(den[y0_b:y1_b, x0_b:x1_b][ring_sub].astype(np.float32), axis=0)
                     step_bgr = float(np.linalg.norm(med_bgr - ring_med_bgr))
@@ -609,7 +609,7 @@ def _prune_thin_aa_ribbons(lab, pure_seeds, ys, xs, seed_lbl, C_arr_kept, mask, 
                         and max(float(C_arr_kept[ia][0]), float(C_arr_kept[ib][0])) > 62.0
                     )
                     perp_thr = 36.0 if is_dark_valley else 25.0
-                    lin_d = _lin_aa_perp_dist(c_bgr_k[k], c_bgr_k[ia], c_bgr_k[ib]) if (perp >= perp_thr and is_dark_valley and p90_r[k] < 3.0) else None
+                    lin_d = _lin_aa_perp_dist(c_bgr_k[k], c_bgr_k[ia], c_bgr_k[ib]) if (is_ai and perp >= perp_thr and is_dark_valley and p90_r[k] < 3.0) else None
                     if perp < perp_thr or (lin_d is not None and lin_d < 28.0):
                         active.discard(k)
                         pruned = True
@@ -710,6 +710,16 @@ def _dedup_palette_clusters(den, lab, flat_core, seed_lbl, pal_bgr, pal_lab, cnt
                 dedup_thr = dark_de * 0.85
             elif (is_solid_dark[l] and is_du) or (is_solid_dark[u] and is_dl):
                 dedup_thr = 3.5
+                if is_ai and is_dl and is_solid_dark[u] and float(pal_lab[u, 0]) < 12.0 and int(cnt_l[u]) >= 4 * int(cnt_l[l]) and float(np.linalg.norm(pal_bgr[l] - pal_bgr[u])) < 28.0:
+                    ys_r, xs_r = np.where(seed_lbl == l)
+                    if ys_r.size:
+                        y0_r, y1_r = int(ys_r.min()), int(ys_r.max()) + 1
+                        x0_r, x1_r = int(xs_r.min()), int(xs_r.max()) + 1
+                        sub_r = np.pad(seed_lbl[y0_r:y1_r, x0_r:x1_r] == l, 1, mode="constant", constant_values=False)
+                        d_r = _edt(sub_r)
+                        vals_r = d_r[sub_r]
+                        if vals_r.size and float(np.percentile(vals_r, 90)) <= 2.2:
+                            dedup_thr = 10.5
             elif int(cnt_l[l]) >= 900 and int(cnt_l[u]) >= 900:
                 dedup_thr = min(merge_de * 0.75, 4.9)
             else:

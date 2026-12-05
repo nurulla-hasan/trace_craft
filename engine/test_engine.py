@@ -3939,6 +3939,34 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         mae = float(np.abs(png_bg.astype(np.float32) - comp_no).mean())
         self.assertLess(mae, 0.5, f"3-layer cutout diverged from clipPath render: mae={mae:.3f}")
 
+    def test_phase27_ai_ringing_fringe_dedup_and_non_ai_ridge_rib(self) -> None:
+        from . import segment as SEG
+        from . import palette as PAL
+
+        # 1) AI INTER_CUBIC dark ringing fringe (p90_r <= 2.2) merges into solid dark-chocolate outline
+        raw1 = np.full((80, 100, 3), 255, np.uint8)
+        cv2.rectangle(raw1, (14, 14), (86, 66), (35, 130, 235), -1)
+        cv2.rectangle(raw1, (28, 22), (72, 58), (13, 11, 49), 6)
+        cv2.rectangle(raw1, (34, 28), (66, 52), (42, 44, 76), -1)
+        up1 = cv2.resize(raw1, (400, 320), interpolation=cv2.INTER_CUBIC)
+        L1, pal1, _, _ = SEG.segment_sticker(raw1, up_4x=up1)
+        pal_y = 0.114 * pal1[:, 0] + 0.587 * pal1[:, 1] + 0.299 * pal1[:, 2]
+        darkest_lbl = int(np.argmin(pal_y))
+        pad = 32
+        dark_frac = float((L1[pad + 80:pad + 96, pad + 128:pad + 272] == darkest_lbl).mean())
+        self.assertGreaterEqual(dark_frac, 0.90, f"AI dark ringing fringe stole darkest_lbl: {dark_frac:.2f}")
+
+        # 2) Thick #29161d dark plum fill still stays distinct from #130709 outline
+        den_p = np.full((120, 120, 3), 255, np.uint8)
+        den_p[10:110, 10:110] = (9, 7, 19)
+        den_p[25:95, 25:95] = (29, 22, 41)
+        mask_p = np.zeros((120, 120), bool)
+        mask_p[10:110, 10:110] = True
+        lab_p = PAL.bgr_to_lab_f32(den_p)
+        fc_p, rc_p = PAL.detect_flat_and_ridges(den_p, lab_p, mask_p, is_ai=True)
+        _, pal_p = PAL.build_adaptive_palette(den_p, lab_p, fc_p, rc_p, is_ai=True, mask=mask_p)
+        self.assertGreaterEqual(len(pal_p), 2, f"Thick #29161d fill collapsed into outline: {pal_p.tolist()}")
+
 
 if __name__ == "__main__":
     unittest.main()
