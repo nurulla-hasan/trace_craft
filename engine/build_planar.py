@@ -30,19 +30,26 @@ from .color_consolidate import (
 def _solve_component_v2(task):
     """Top-level multiprocessing worker for one isolated colored component."""
     idx, box, crop, up_crop, cfg = task
+    x0, y0, x1, y1 = box
     L, pal, den, (w, h) = SEG.segment_sticker(crop, up_4x=up_crop, sheet_palette=cfg.get('sheet_palette'), **cfg['override'])
     critic_stats = {}
-    g, _, regs = planar.planar_group(
+    use_cutout = bool(cfg.get('include_bg', True))
+    res, _, regs = planar.planar_group(
         L, pal[:, ::-1], 0, 0, S=SEG.SCALE, err=cfg['err'], smooth=cfg['smooth'], den=den,
         return_regions=True, snap_tol=cfg['snap_tol'], merge_tol=cfg['merge_tol'],
         simplify=cfg['simplify'], max_dev=cfg['max_dev'], max_dc=cfg['max_dc'],
         prim_tol=cfg['prim_tol'], halo_clean=cfg['halo_clean'], seam_tokens=True,
-        clip_id=f'cp-{idx:02d}', subpixel=cfg['subpixel'], mdl_solver=cfg['mdl_solver'],
+        clip_id=None if use_cutout else f'cp-{idx:02d}', subpixel=cfg['subpixel'], mdl_solver=cfg['mdl_solver'],
         raw_crop=crop, pad=8, critic_stats_out=critic_stats,
         line_tol=cfg['line_tol'], arc_tol=cfg['arc_tol'], quad_tol=cfg['quad_tol'],
+        sil_ox=float(x0 - 8), sil_oy=float(y0 - 8), return_layers=use_cutout,
     )
-    x0, y0, x1, y1 = box
-    return idx, f'<g id="icon-{idx:02d}" transform="translate({x0-8},{y0-8})">{g}</g>', regs, critic_stats
+    if use_cutout:
+        seams_inner, sil_d, fills_inner = res
+        seam_g = f'<g transform="translate({x0-8},{y0-8})">{seams_inner}</g>' if seams_inner else ''
+        fill_g = f'<g id="icon-{idx:02d}" transform="translate({x0-8},{y0-8})">{fills_inner}</g>'
+        return idx, (seam_g, sil_d, fill_g), regs, critic_stats
+    return idx, f'<g id="icon-{idx:02d}" transform="translate({x0-8},{y0-8})">{res}</g>', regs, critic_stats
 
 
 def vectorize_array(img, segmenter='v2', ai_upscale=True, ai_model='auto', err=0.95, smooth=24, fill_tol=0, ink_tol=0, seeds=(1, 2, 3), rows=5, cols=10, palette_k=0, palette_tol=0.0, palette_de=8.5, regions_out=None, snap_tol=16.0, merge_tol=13.0, simplify=50e3, line_tol=0.08, arc_tol=0.12, quad_tol=0.16, max_dev=1.4, max_dc=70.0, prim_tol=0.32, halo_clean=True, pre_path=None, auto_mono=True, force_mono=False, universal_split=True, subpixel=True, mdl_solver=True, workers=0, up_sheet_cache=None, include_bg=True, **override):
@@ -87,7 +94,7 @@ def vectorize_array(img, segmenter='v2', ai_upscale=True, ai_model='auto', err=0
         err=err, smooth=smooth, snap_tol=snap_tol, merge_tol=merge_tol, simplify=simplify,
         max_dev=max_dev, max_dc=max_dc, prim_tol=prim_tol, halo_clean=halo_clean,
         line_tol=line_tol, arc_tol=arc_tol, quad_tol=quad_tol, subpixel=subpixel,
-        mdl_solver=mdl_solver, sheet_palette=sheet_palette, override=override,
+        mdl_solver=mdl_solver, sheet_palette=sheet_palette, include_bg=include_bg, override=override,
     )
     tasks = []
     for i, ((x0, y0, x1, y1), crop) in enumerate(cells, 1):
@@ -133,15 +140,37 @@ def vectorize_array(img, segmenter='v2', ai_upscale=True, ai_model='auto', err=0
     elif results is None:
         results = [_solve_component_v2(t) for t in tasks]
     critic_totals = {'dropout_px_4x': 0, 'color_fixes': 0}
-    for _, g_part, regs, c_st in sorted(results, key=lambda r: r[0]):
+    seam_parts, sil_parts = [], []
+    for _, payload, regs, c_st in sorted(results, key=lambda r: r[0]):
         all_regions += regs
-        parts.append(g_part)
+        if include_bg:
+            seam_g, sil_d, fill_g = payload
+            if seam_g:
+                seam_parts.append(seam_g)
+            if sil_d:
+                sil_parts.append(sil_d)
+            parts.append(fill_g)
+        else:
+            parts.append(payload)
         critic_totals['dropout_px_4x'] += int(c_st.get('dropout_px_4x', 0))
         critic_totals['color_fixes'] += int(c_st.get('color_fixes', 0))
 
-    bg_rect = f'<rect id="background" width="{W}" height="{H}" fill="#ffffff"/>\n' if include_bg else ''
-    out = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">\n'
-           f'{bg_rect}' + '\n'.join(parts) + '\n</svg>\n')
+    if include_bg:
+        seams_group = (
+            '<g id="seams" stroke-width="2.00" fill="none" stroke-linecap="butt">'
+            + ''.join(seam_parts) + '</g>\n'
+        ) if seam_parts else ''
+        sil_all = ''.join(sil_parts)
+        bg_el = f'<path id="background" fill="#ffffff" fill-rule="evenodd" d="M0 0H{W}V{H}H0z{sil_all}"/>\n'
+        out = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">\n'
+            f'{seams_group}{bg_el}' + '\n'.join(parts) + '\n</svg>\n'
+        )
+    else:
+        out = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">\n'
+            + '\n'.join(parts) + '\n</svg>\n'
+        )
     if regions_out is not None: regions_out.extend(all_regions)
     if pre_path:
         import json

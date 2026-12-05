@@ -498,7 +498,7 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
         return [np.array([P[i], P[i] + (P[i + 1] - P[i]) / 3, P[i] + 2 * (P[i + 1] - P[i]) / 3, P[i + 1]]) for i in range(len(P) - 1)]
     return fit
 
-def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=14, seams=True, den=None, snap_tol=0.0, thin_mean=False, return_regions=False, merge_tol=0.0, simplify=0.0, max_dev=None, max_dc=75.0, prim_tol=0.0, halo_clean=False, seam_tokens=False, clip_id=None, subpixel=True, mdl_solver=False, raw_crop=None, pad=8, critic_stats_out=None, line_tol=None, arc_tol=None, quad_tol=None):
+def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=14, seams=True, den=None, snap_tol=0.0, thin_mean=False, return_regions=False, merge_tol=0.0, simplify=0.0, max_dev=None, max_dc=75.0, prim_tol=0.0, halo_clean=False, seam_tokens=False, clip_id=None, subpixel=True, mdl_solver=False, raw_crop=None, pad=8, critic_stats_out=None, line_tol=None, arc_tol=None, quad_tol=None, sil_ox=None, sil_oy=None, return_layers=False):
     L = clean_labels(L, min_area)
     if den is not None:
         L, parent = relabel_components(L)
@@ -606,17 +606,19 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
             loops.append(loop)
         return loops
 
-    def _loops_to_d(loops):
+    def _loops_to_d(loops, l_ox=None, l_oy=None):
+        ux = ox if l_ox is None else l_ox
+        uy = oy if l_oy is None else l_oy
         d = []
         for loop in loops:
             if len(loop) == 1 and loop[0][0] in prims:
                 ci, rev = loop[0]
-                d.append(prim_loop_d(prims[ci], S, ox, oy, rev=rev))
+                d.append(prim_loop_d(prims[ci], S, ux, uy, rev=rev))
                 continue
             parts = []; cur = None
             for (ci, rev) in loop:
                 segs = _rev(fits[ci]) if rev else fits[ci]
-                txt, cur = chain_d(segs, S, ox, oy, move=(len(parts) == 0), cur=cur, line_tol=line_tol, arc_tol=arc_tol, quad_tol=quad_tol)
+                txt, cur = chain_d(segs, S, ux, uy, move=(len(parts) == 0), cur=cur, line_tol=line_tol, arc_tol=arc_tol, quad_tol=quad_tol)
                 parts.append(txt)
             d.append(''.join(parts) + 'z')
         return ''.join(d)
@@ -645,6 +647,14 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
                 else:
                     m = (np.asarray(pal_rgb[c['left']], float) + np.asarray(pal_rgb[c['right']], float)) / 2
                     strokes.append(f'<path stroke="{_rgb_hex(m)}" vector-effect="non-scaling-stroke" d="{d_s}"/>')
+    seams_inner = ''.join(strokes)
+    fills_inner = ''.join(fills)
+    if return_layers:
+        sil_d = _loops_to_d(_walk_loops(bg_starts), l_ox=sil_ox, l_oy=sil_oy) if any(bg_starts.values()) else ''
+        res = (seams_inner, sil_d, fills_inner)
+        if return_regions:
+            return res, len(chains), [(_rgb_hex(pal_rgb[l]), areas[l]) for l in sorted(starts, key=lambda k: -areas[k])]
+        return res, len(chains)
     g = ''
     if strokes:
         clip_attr = ''
@@ -653,8 +663,8 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
             if sil_d:
                 g += f'<defs><clipPath id="{clip_id}"><path clip-rule="evenodd" d="{sil_d}"/></clipPath></defs>'
                 clip_attr = f' clip-path="url(#{clip_id})"'
-        g += f'<g{clip_attr} stroke-width="2.00" fill="none" stroke-linecap="butt">' + ''.join(strokes) + '</g>'
-    out = g + ''.join(fills)
+        g += f'<g{clip_attr} stroke-width="2.00" fill="none" stroke-linecap="butt">' + seams_inner + '</g>'
+    out = g + fills_inner
     if return_regions:
         return out, len(chains), [(_rgb_hex(pal_rgb[l]), areas[l]) for l in sorted(starts, key=lambda k: -areas[k])]
     return out, len(chains)

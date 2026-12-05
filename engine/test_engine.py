@@ -3903,6 +3903,42 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         py4, px4 = (48 + 8) * 4, (32 + 8) * 4
         self.assertTrue(bool(mask[py4, px4]), "Warm cream exterior rim falsely masked out as pale glow!")
 
+    def test_phase26_cutout_background_eliminates_clippath_with_zero_bleed(self) -> None:
+        from . import build_planar as BP
+        import resvg_py
+        from PIL import Image
+        import io
+
+        img = np.full((160, 260, 3), 255, dtype=np.uint8)
+        for cx in (70, 190):
+            cv2.circle(img, (cx, 80), 42, (34, 34, 34), -1)
+            cv2.circle(img, (cx, 80), 36, (79, 83, 217), -1)
+            img[44:116, cx:cx + 36] = (183, 122, 51)
+            # Re-clip right half to circle interior
+            yy, xx = np.ogrid[:160, :260]
+            outside_inner = ((xx - cx) ** 2 + (yy - 80) ** 2) > 36 ** 2
+            outside_outer = ((xx - cx) ** 2 + (yy - 80) ** 2) > 42 ** 2
+            img[outside_inner & ~outside_outer] = (34, 34, 34)
+            img[outside_outer] = (255, 255, 255)
+
+        svg_bg, _ = BP.vectorize_array(img, workers=1, ai_upscale=False, include_bg=True, auto_mono=False)
+        self.assertNotIn("<clipPath", svg_bg, "include_bg=True must eliminate <clipPath> DOM nodes")
+        self.assertNotIn("<defs>", svg_bg, "include_bg=True must eliminate <defs> DOM nodes")
+        self.assertIn('<g id="seams"', svg_bg)
+        self.assertIn('<path id="background" fill="#ffffff" fill-rule="evenodd"', svg_bg)
+
+        svg_nobg, _ = BP.vectorize_array(img, workers=1, ai_upscale=False, include_bg=False, auto_mono=False)
+        self.assertIn("<clipPath", svg_nobg, "include_bg=False must keep <clipPath> on transparent canvas")
+        self.assertNotIn('id="background"', svg_nobg)
+
+        png_bg = np.array(Image.open(io.BytesIO(resvg_py.svg_to_bytes(svg_bg))).convert("RGB"))
+        self.assertEqual(png_bg[5, 5].tolist(), [255, 255, 255])
+        rgba_no = np.array(Image.open(io.BytesIO(resvg_py.svg_to_bytes(svg_nobg))).convert("RGBA"), dtype=np.float32)
+        a = rgba_no[:, :, 3:4] / 255.0
+        comp_no = (rgba_no[:, :, :3] * a + 255.0 * (1.0 - a)).astype(np.float32)
+        mae = float(np.abs(png_bg.astype(np.float32) - comp_no).mean())
+        self.assertLess(mae, 0.5, f"3-layer cutout diverged from clipPath render: mae={mae:.3f}")
+
 
 if __name__ == "__main__":
     unittest.main()
