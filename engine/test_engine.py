@@ -3758,6 +3758,93 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         d_l, _ = SE.seg_rel(cub_l, S, 0.0, 0.0, (0, 0), line_tol=0.12, arc_tol=0.18, quad_tol=0.22)
         self.assertTrue(d_l.startswith("l"), f"Short 1.5*S micro-bow (0.032*S) did not emit 'l': {d_l}")
 
+    def test_phase24_whole_icon_bilateral_symmetry_and_asymmetric_rejection(self) -> None:
+        from . import topology as TOP
+
+        S = 4.0
+        xc = 120.0
+        # Build symmetric multi-chain icon:
+        # 0: exterior left half (v=0..1), 1: exterior right half (v=1..0),
+        # 2: left interior curve (v=0..1), 3: right interior curve (v=1..0)
+        ys = np.linspace(20.0, 140.0, 25)
+        w_ext = 40.0 * np.sin(np.linspace(0.0, np.pi, 25))
+        w_int = 18.0 * np.sin(np.linspace(0.0, np.pi, 25))
+        # Subtle asymmetry jitter 0.14*S
+        p_ext_l = np.column_stack([xc - w_ext, ys])
+        p_ext_l[0, 0] = xc + 0.08 * S
+        p_ext_l[-1, 0] = xc - 0.06 * S
+        p_ext_l[10, 0] += 0.14 * S
+
+        p_ext_r = np.column_stack([xc + w_ext[::-1], ys[::-1]])
+        p_ext_r[0, 0] = p_ext_l[-1, 0]
+        p_ext_r[-1, 0] = p_ext_l[0, 0]
+        p_ext_r[12, 0] -= 0.12 * S
+
+        p_int_l = np.column_stack([xc - w_int, ys])
+        p_int_l[0] = p_ext_l[0].copy()
+        p_int_l[-1] = p_ext_l[-1].copy()
+        p_int_l[8, 0] -= 0.10 * S
+
+        p_int_r = np.column_stack([xc + w_int[::-1], ys[::-1]])
+        p_int_r[0] = p_ext_l[-1].copy()
+        p_int_r[-1] = p_ext_l[0].copy()
+        p_int_r[14, 0] += 0.11 * S
+
+        pal_rgb = [np.array([250.0, 120.0, 20.0]), np.array([20.0, 10.0, 12.0])]
+        # Note orientation: walking down ext_l (top->bot), bg=-1 is right, interior=0 is left -> wait: walking v0->v1 down: left=+x, right=-x!
+        # Let left=+x: for ext_l (x<xc), left is region 0, right is -1 (bg). For ext_r (bot->top, walking up), left is -x = region 0, right is +x = -1!
+        chains = [
+            dict(v=[0, 1], left=0, right=-1, closed=False, pts=p_ext_l.copy()),
+            dict(v=[1, 0], left=0, right=-1, closed=False, pts=p_ext_r.copy()),
+            dict(v=[0, 1], left=1, right=0, closed=False, pts=p_int_l.copy()),
+            dict(v=[1, 0], left=1, right=0, closed=False, pts=p_int_r.copy()),
+        ]
+        TOP.snap_icon_bilateral_symmetry(chains, pal_rgb, S=S)
+        # Watertight check & exact mirror check across axis
+        x_sym = float(chains[0]["pts"][0, 0])
+        self.assertAlmostEqual(x_sym, float(chains[0]["pts"][-1, 0]), places=5)
+        self.assertAlmostEqual(x_sym, float(chains[2]["pts"][0, 0]), places=5)
+        np.testing.assert_allclose(chains[0]["pts"][:, 0] + chains[1]["pts"][::-1, 0], 2.0 * x_sym, atol=1e-5)
+        np.testing.assert_allclose(chains[0]["pts"][:, 1], chains[1]["pts"][::-1, 1], atol=1e-5)
+        np.testing.assert_allclose(chains[2]["pts"][:, 0] + chains[3]["pts"][::-1, 0], 2.0 * x_sym, atol=1e-5)
+
+        # Asymmetric icon (2.5*S stem bulge on right) must stay 100% untouched
+        asym = [dict(c, pts=c["pts"].copy()) for c in chains]
+        asym[0]["pts"] = p_ext_l.copy()
+        asym[1]["pts"] = p_ext_r.copy()
+        asym[1]["pts"][12, 0] += 3.0 * S
+        orig_pts = [c["pts"].copy() for c in asym]
+        TOP.snap_icon_bilateral_symmetry(asym, pal_rgb, S=S)
+        for c_out, p0 in zip(asym, orig_pts):
+            np.testing.assert_array_equal(c_out["pts"], p0)
+
+    def test_phase24_small_rounded_rect_recall_without_ellipse_false_positive(self) -> None:
+        from . import primitives as PR
+
+        S = 4.0
+        # 10-point small rounded bar (ratio ~ 3.2, below legacy min_pts=12)
+        hw, hh, r_c = 4.8 * S, 1.5 * S, 0.55 * S
+        pts_10 = np.array([
+            [-(hw - r_c), -hh], [0.0, -hh], [(hw - r_c), -hh],
+            [hw, -(hh - r_c)], [hw, (hh - r_c)],
+            [(hw - r_c), hh], [0.0, hh], [-(hw - r_c), hh],
+            [-hw, (hh - r_c)], [-hw, -(hh - r_c)],
+            [-(hw - r_c), -hh],
+        ], dtype=np.float64) + np.array([30.0 * S, 30.0 * S])
+        pr_rect = PR.fit_primitive(pts_10, S=S, tol=0.38, allow_capsule=True)
+        self.assertIsNotNone(pr_rect)
+        self.assertEqual(pr_rect["kind"], "rect", f"10-pt small rounded bar rejected or misclassified: {pr_rect}")
+
+        # True rotated ellipse (rx=5*S, ry=2.5*S) must remain 'ellipse'
+        th = np.linspace(0.0, 2.0 * np.pi, 49)
+        u = 5.0 * S * np.cos(th)
+        v = 2.5 * S * np.sin(th)
+        ca, sa = np.cos(np.radians(25.0)), np.sin(np.radians(25.0))
+        pts_el = np.column_stack([20.0 * S + u * ca - v * sa, 20.0 * S + u * sa + v * ca])
+        pr_el = PR.fit_primitive(pts_el, S=S, tol=0.38, allow_capsule=True)
+        self.assertIsNotNone(pr_el)
+        self.assertEqual(pr_el["kind"], "ellipse", f"True ellipse misclassified as {pr_el}")
+
 
 if __name__ == "__main__":
     unittest.main()

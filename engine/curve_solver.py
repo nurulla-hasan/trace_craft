@@ -1258,7 +1258,8 @@ def snap_bilateral_symmetry(pts, S=4.0, p95_tol=0.35, max_tol=0.70, blend=0.35):
         nn_idx = d2.argmin(axis=1)
         d_min = np.sqrt(d2[np.arange(N), nn_idx])
         if float(np.percentile(d_min, 95)) <= p95_tol * S and float(d_min.max()) <= max_tol * S:
-            Q_sym = (1.0 - blend) * Q + blend * P_mir[nn_idx]
+            eff_blend = max(blend, 0.85) if (S >= 2.0 and float(np.percentile(d_min, 95)) <= 0.20 * S and float(d_min.max()) <= 0.42 * S) else blend
+            Q_sym = (1.0 - eff_blend) * Q + eff_blend * P_mir[nn_idx]
             return np.vstack([Q_sym, Q_sym[:1]]) if closed else Q_sym
     return pts
 

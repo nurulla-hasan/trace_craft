@@ -8,7 +8,7 @@ def _signed_area(P):
 
 def _try_fit_rect(P, S, tol, allow_capsule, cw):
     """Evaluate rounded rectangle / capsule / pill fit on closed contour `P`."""
-    min_pts = 12 if S >= 2.0 else 16
+    min_pts = 10 if S >= 2.0 else 16
     min_h = 1.25 * S if S >= 2.0 else 1.6 * S
     if len(P) < min_pts:
         return None
@@ -18,7 +18,7 @@ def _try_fit_rect(P, S, tol, allow_capsule, cw):
             w, h = h, w
             angle = (angle + 90.0) % 180.0
         ratio = w / max(h, 1e-6)
-        if not (h >= min_h and ratio <= 14.0):
+        if not (h >= min_h and ratio <= (16.0 if S >= 2.0 else 14.0)):
             return None
         if angle > 90.0:
             angle -= 180.0
@@ -148,7 +148,8 @@ def fit_primitive(pts, S=4, tol=0.32, allow_capsule=True):
                         if rc is not None:
                             pr_r, rms_r, err_r, f_best = rc
                             rms_c = float(np.sqrt(np.mean(d_c * d_c)))
-                            if err_r < min(tol, 0.28) * S and f_best <= 0.72 and rms_r < 0.68 * rms_c:
+                            rect_rms_lim = 0.78 if (f_best <= 0.65 and err_r < min(tol, 0.30) * S) else 0.68
+                            if err_r < min(tol, 0.28) * S and f_best <= 0.72 and rms_r < rect_rms_lim * rms_c:
                                 return pr_r
                     return dict(kind='circle', cx=float(cx), cy=float(cy), rx=r, ry=r, rot=0.0, cw=cw)
     except np.linalg.LinAlgError:
@@ -176,7 +177,8 @@ def fit_primitive(pts, S=4, tol=0.32, allow_capsule=True):
                         if rc is not None:
                             pr_r, rms_r, err_r, f_best = rc
                             rms_e = float(np.sqrt(np.mean(dist * dist)))
-                            if err_r < min(tol, 0.28) * S and f_best <= 0.72 and rms_r < 0.68 * rms_e:
+                            rect_rms_lim = 0.78 if (f_best <= 0.65 and err_r < min(tol, 0.30) * S) else 0.68
+                            if err_r < min(tol, 0.28) * S and f_best <= 0.72 and rms_r < rect_rms_lim * rms_e:
                                 return pr_r
                     if angle > 90.0: angle -= 180.0
                     # Axis & circle prior snapping on clean geometric fits

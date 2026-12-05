@@ -1,4 +1,5 @@
 """Planar crack-graph extraction, 1x subpixel refinement, ribbon smoothing, and T-junction alignment."""
+import math
 import numpy as np
 import cv2
 from collections import defaultdict
@@ -667,4 +668,213 @@ def subpixel_refine_chains(chains, pal_rgb=None, den=None, max_shift=0.50, phi_s
             Q_mid[0] = P[0]
             Q_mid[-1] = P[-1]
             c['pts'] = Q_mid
+    return chains
+
+
+def snap_icon_bilateral_symmetry(chains, pal_rgb, S=4.0, p95_tol=0.30, max_tol=0.62):
+    """Snap multi-chain bilaterally symmetric icons to exact 0.00 px vertical mirror symmetry.
+
+    Runs only for S >= 2.0 when the exterior silhouette AND 100% of interior chains/colors
+    match a partner across `x_sym` within tight geometric & color bounds. Keeps shared vertices
+    100% watertight; leaves asymmetric icons completely untouched.
+    """
+    if S < 2.0 or not chains or len(chains) < 2 or pal_rgb is None:
+        return chains
+
+    ext_list = [
+        (c['pts'][:-1] if c['closed'] else c['pts'])
+        for c in chains
+        if c['left'] < 0 or c['right'] < 0
+    ]
+    if not ext_list:
+        return chains
+    ext_pts = np.vstack(ext_list)
+    if len(ext_pts) < 20:
+        return chains
+
+    sub_e = ext_pts[::2] if len(ext_pts) > 80 else ext_pts
+    ref_e = ext_pts[::2] if len(ext_pts) > 160 else ext_pts
+
+    def _mir_p95(xc: float, q_pts: np.ndarray, r_pts: np.ndarray) -> tuple[float, float]:
+        dx = (2.0 * xc - q_pts[:, 0:1]) - r_pts[:, 0][None, :]
+        dy = q_pts[:, 1:2] - r_pts[:, 1][None, :]
+        d_min = np.sqrt((dx * dx + dy * dy).min(axis=1))
+        return float(np.percentile(d_min, 95)), float(d_min.max())
+
+    x0 = float(ext_pts[:, 0].mean())
+    lo, hi = x0 - 2.0 * S, x0 + 2.0 * S
+    phi = (5.0 ** 0.5 - 1.0) * 0.5
+    c1_g = hi - phi * (hi - lo)
+    c2_g = lo + phi * (hi - lo)
+    f1_g = _mir_p95(c1_g, sub_e, ref_e)[0]
+    f2_g = _mir_p95(c2_g, sub_e, ref_e)[0]
+    for _ in range(14):
+        if f1_g < f2_g:
+            hi, c2_g, f2_g = c2_g, c1_g, f1_g
+            c1_g = hi - phi * (hi - lo)
+            f1_g = _mir_p95(c1_g, sub_e, ref_e)[0]
+        else:
+            lo, c1_g, f1_g = c1_g, c2_g, f2_g
+            c2_g = lo + phi * (hi - lo)
+            f2_g = _mir_p95(c2_g, sub_e, ref_e)[0]
+    x_sym = c1_g if f1_g < f2_g else c2_g
+
+    ext_p95, ext_max = _mir_p95(x_sym, sub_e, ext_pts)
+    if ext_p95 > 0.28 * S or ext_max > 0.58 * S:
+        return chains
+
+    def _side_rgb(idx: int):
+        if idx < 0:
+            return None
+        return np.asarray(pal_rgb[idx], dtype=np.float64)
+
+    def _same_side(ia: int, ib: int) -> bool:
+        if (ia < 0) != (ib < 0):
+            return False
+        if ia < 0:
+            return True
+        if ia == ib:
+            return True
+        ca, cb = _side_rgb(ia), _side_rgb(ib)
+        return float(np.linalg.norm(ca - cb)) <= 18.0
+
+    def _resample_n(P: np.ndarray, n_out: int) -> np.ndarray:
+        if len(P) == n_out:
+            return P.copy()
+        d = np.hypot(np.diff(P[:, 0]), np.diff(P[:, 1]))
+        s = np.concatenate([[0.0], np.cumsum(d)])
+        tot = float(s[-1])
+        if tot < 1e-9:
+            return np.repeat(P[:1], n_out, axis=0)
+        u_src = s / tot
+        u_dst = np.linspace(0.0, 1.0, n_out)
+        return np.column_stack([np.interp(u_dst, u_src, P[:, 0]), np.interp(u_dst, u_src, P[:, 1])])
+
+    def _oriented_dist(P: np.ndarray, Q: np.ndarray) -> tuple[float, float]:
+        n_cmp = min(48, max(len(P), len(Q)))
+        Pa = _resample_n(P, n_cmp)
+        Qa = _resample_n(Q, n_cmp)
+        Pm = np.column_stack([2.0 * x_sym - Pa[:, 0], Pa[:, 1]])
+        d_fwd = np.hypot(Pm[:, 0] - Qa[:, 0], Pm[:, 1] - Qa[:, 1])
+        return float(np.percentile(d_fwd, 95)), float(d_fwd.max())
+
+    n_c = len(chains)
+    used = [False] * n_c
+    pairs = []
+    for i in range(n_c):
+        if used[i]:
+            continue
+        ci = chains[i]
+        Pi = ci['pts'][:-1] if ci['closed'] else ci['pts']
+        best_match = None
+        for j in range(i, n_c):
+            if used[j]:
+                continue
+            cj = chains[j]
+            Pj = cj['pts'][:-1] if cj['closed'] else cj['pts']
+            for rev_m in (True, False):
+                if i == j and not (ci['closed'] or rev_m):
+                    continue
+                if rev_m:
+                    col_ok = _same_side(ci['left'], cj['left']) and _same_side(ci['right'], cj['right'])
+                else:
+                    col_ok = _same_side(ci['left'], cj['right']) and _same_side(ci['right'], cj['left'])
+                if not col_ok:
+                    continue
+                if ci['closed'] != cj['closed']:
+                    continue
+                if not ci['closed']:
+                    q0, q1 = (Pj[-1], Pj[0]) if rev_m else (Pj[0], Pj[-1])
+                    d_ep = max(
+                        math.hypot((2.0 * x_sym - Pi[0, 0]) - q0[0], Pi[0, 1] - q0[1]),
+                        math.hypot((2.0 * x_sym - Pi[-1, 0]) - q1[0], Pi[-1, 1] - q1[1]),
+                    )
+                    if d_ep > max_tol * S:
+                        continue
+                if ci['closed']:
+                    # Align closed loop rotation & reflection
+                    Pm_i = np.column_stack([2.0 * x_sym - Pi[:, 0], Pi[:, 1]])
+                    Pj_dir = Pj[::-1] if rev_m else Pj
+                    k0 = int(np.argmin(np.hypot(Pj_dir[:, 0] - Pm_i[0, 0], Pj_dir[:, 1] - Pm_i[0, 1])))
+                    Q_rot = np.roll(Pj_dir, -k0, axis=0)
+                    p95_d, max_d = _oriented_dist(Pi, Q_rot)
+                else:
+                    Q_al = Pj[::-1] if rev_m else Pj
+                    p95_d, max_d = _oriented_dist(Pi, Q_al)
+                if p95_d <= p95_tol * S and max_d <= max_tol * S:
+                    if best_match is None or max_d < best_match[0]:
+                        best_match = (max_d, j, rev_m, Q_rot if ci['closed'] else Q_al)
+        if best_match is None:
+            return chains
+        _, j, rev_m, Q_al = best_match
+        used[i] = True
+        used[j] = True
+        pairs.append((i, j, rev_m))
+
+    # Map shared junction vertices to exact symmetric coordinates
+    v_accum = {}
+    for c in chains:
+        pts_c = c['pts']
+        sv, ev = c['v'][0], c['v'][-1]
+        v_accum.setdefault(sv, []).append(pts_c[0])
+        v_accum.setdefault(ev, []).append(pts_c[-1])
+    v_pos = {v: np.mean(lst, axis=0) for v, lst in v_accum.items()}
+
+    v_sym = {}
+    for i, j, rev_m in pairs:
+        ci, cj = chains[i], chains[j]
+        if ci['closed']:
+            continue
+        sv_i, ev_i = ci['v'][0], ci['v'][-1]
+        sv_j, ev_j = (cj['v'][-1], cj['v'][0]) if rev_m else (cj['v'][0], cj['v'][-1])
+        for va, vb in ((sv_i, sv_j), (ev_i, ev_j)):
+            if va == vb:
+                p = v_pos[va]
+                v_sym[va] = np.array([x_sym, float(p[1])], dtype=np.float64)
+            elif va not in v_sym and vb not in v_sym:
+                pa, pb = v_pos[va], v_pos[vb]
+                dx_a = x_sym - float(pa[0])
+                dx_b = float(pb[0]) - x_sym
+                if dx_a * dx_b >= 0.0 or max(abs(dx_a), abs(dx_b)) <= 0.5 * S:
+                    dx_m = 0.5 * (dx_a + dx_b)
+                    ym = 0.5 * (float(pa[1]) + float(pb[1]))
+                    v_sym[va] = np.array([x_sym - dx_m, ym], dtype=np.float64)
+                    v_sym[vb] = np.array([x_sym + dx_m, ym], dtype=np.float64)
+
+    # Apply exact mirrored geometry to every matched chain pair
+    for i, j, rev_m in pairs:
+        ci, cj = chains[i], chains[j]
+        Pi = ci['pts'][:-1] if ci['closed'] else ci['pts']
+        Pj = cj['pts'][:-1] if cj['closed'] else cj['pts']
+        if ci['closed']:
+            Pj_dir = Pj[::-1] if rev_m else Pj
+            Pm0 = np.array([2.0 * x_sym - float(Pi[0, 0]), float(Pi[0, 1])])
+            k0 = int(np.argmin(np.hypot(Pj_dir[:, 0] - Pm0[0], Pj_dir[:, 1] - Pm0[1])))
+            Q_rot = np.roll(Pj_dir, -k0, axis=0)
+            Qr = _resample_n(Q_rot, len(Pi))
+            P_sym = 0.5 * (Pi + np.column_stack([2.0 * x_sym - Qr[:, 0], Qr[:, 1]]))
+            ci['pts'] = np.vstack([P_sym, P_sym[:1]])
+            if j != i:
+                Q_mir = np.column_stack([2.0 * x_sym - P_sym[:, 0], P_sym[:, 1]])
+                Q_out = Q_mir[::-1] if rev_m else Q_mir
+                cj['pts'] = np.vstack([Q_out, Q_out[:1]])
+        else:
+            Q_al = Pj[::-1] if rev_m else Pj
+            Qr = _resample_n(Q_al, len(Pi))
+            P_sym = 0.5 * (Pi + np.column_stack([2.0 * x_sym - Qr[:, 0], Qr[:, 1]]))
+            sv_i, ev_i = ci['v'][0], ci['v'][-1]
+            if sv_i in v_sym:
+                P_sym[0] = v_sym[sv_i]
+            if ev_i in v_sym:
+                P_sym[-1] = v_sym[ev_i]
+            ci['pts'] = P_sym
+            if j != i:
+                Q_mir = np.column_stack([2.0 * x_sym - P_sym[:, 0], P_sym[:, 1]])
+                Q_out = Q_mir[::-1].copy() if rev_m else Q_mir.copy()
+                sv_j, ev_j = cj['v'][0], cj['v'][-1]
+                if sv_j in v_sym:
+                    Q_out[0] = v_sym[sv_j]
+                if ev_j in v_sym:
+                    Q_out[-1] = v_sym[ev_j]
+                cj['pts'] = Q_out
     return chains

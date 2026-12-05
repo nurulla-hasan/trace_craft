@@ -22,7 +22,7 @@ from .topology import (
     extract_chains, _bilerp_rgb, _chain_tangents_normals,
     refine_chains_1x_coverage, smooth_parallel_ribbon_chains,
     straighten_collinear_tjunctions, subpixel_refine_chains,
-    inset_ink_chains,
+    inset_ink_chains, snap_icon_bilateral_symmetry,
 )
 from .primitives import (
     _signed_area, fit_primitive, prim_loop_d, prim_element,
@@ -581,6 +581,8 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
             chains[ci]['pts'] = p_orig
     if subpixel:
         straighten_collinear_tjunctions(chains, S=S, skip_chains=set(prims))
+        if S >= 2.0 and pal_rgb is not None:
+            snap_icon_bilateral_symmetry(chains, pal_rgb, S=S)
     fits = []
     for ci, c in enumerate(chains):
         if ci in prims:
