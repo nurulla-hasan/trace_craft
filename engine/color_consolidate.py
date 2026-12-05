@@ -196,7 +196,8 @@ def _match_consolidated_rep(
                         tail_best = (d_de94, rh)
             t_de, t_rgb = dark_de, dark_rgb
         else:
-            is_cream_pair = (min(float(li[0]), float(rl[0])) >= 90.0) and (max(chi, rch) < 16.0)
+            has_pure_white = (float(ci_rgb.min()) >= 250.0 or float(r_rgb.min()) >= 250.0)
+            is_cream_pair = (min(float(li[0]), float(rl[0])) >= 90.0) and (max(chi, rch) < 16.0) and ((not has_pure_white) or max(chi, rch) < 7.0)
             if (not is_cream_pair) and (chi < neutral_ch) != (rch < neutral_ch) and max(chi, rch) > neutral_ch + 4.0:
                 continue
             pair_key = (h, rh) if h <= rh else (rh, h)
@@ -372,6 +373,8 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                 for rl, r_rgb, rch, rhue, rh, a_m, _ic_m in final_reps:
                     if float(rl[0]) < 18.0 or a_m < min_master_a:
                         continue
+                    if float(r_rgb.min()) >= 250.0 and ch_r >= 7.0:
+                        continue
                     is_cream_s2 = (min(L_r, float(rl[0])) >= 86.0) and (max(ch_r, rch) < 19.0)
                     is_grey_s2 = (max(ch_r, rch) < 12.0)
                     tiny_neutral_micro = (
@@ -409,8 +412,10 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                     hue_ok_tiny = (min(ch_r, rch) < 14.0) or (dh <= 26.0) or (d_rgb < 28.0 and dh <= 32.0)
                     ch_ok = (max(ch_r, rch) < 38.0) or (ch_ratio >= 0.74)
                     matched = False
-                    if is_grey_s2 and a_r < 4200 and ic_r <= 2 and a_m >= max(1.4 * a_r, 3800):
-                        matched = (d94 < 11.5 and d_rgb < 36.0 and dL <= 10.5)
+                    if is_grey_s2 and a_r < 4200 and ic_r <= 3 and a_m >= max(1.4 * a_r, 3800):
+                        matched = (d94 < 12.0 and d_rgb < 45.0 and dL <= 11.0)
+                    if (not matched) and is_grey_s2 and (not co) and a_r < 1000 and ic_r == 1 and a_m >= 5000:
+                        matched = (d94 < 13.4 and d_rgb < 58.0 and dL <= 10.5)
                     if (not matched) and a_r < 3600:
                         max_d94_t = 10.5 if co else 13.2
                         max_drgb_t = 44.0 if co else 58.0
@@ -445,6 +450,14 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                             and dL <= 6.5
                             and (min(ch_r, rch) < 14.0 or dh <= 12.0)
                             and ch_ratio >= 0.66
+                        )
+                    if (not matched) and (not co) and a_r < 1600 and ic_r == 1 and a_m >= max(4.0 * a_r, 5000):
+                        matched = (
+                            d94 < 11.2
+                            and d_rgb < 45.0
+                            and dL <= 8.0
+                            and (min(ch_r, rch) < 14.0 or dh <= 14.0)
+                            and ch_ratio >= 0.65
                         )
                     if matched and (best is None or d94 < best[0]):
                         best = (d94, rh)
@@ -487,7 +500,8 @@ def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, 
             rl, r_rgb, rch, rhue, _rh, area_r = r_item
             ink_r = _is_sheet_ink_lab(rl, rch)
             if de_tol >= 6.0 and (not ink_i) and (not ink_r) and min(float(li[0]), float(rl[0])) >= 18.0:
-                is_cream = (min(float(li[0]), float(rl[0])) >= 89.5) and (max(chi, rch) < 16.5)
+                has_pure_white = (float(ci_rgb.min()) >= 250.0 or float(r_rgb.min()) >= 250.0)
+                is_cream = (min(float(li[0]), float(rl[0])) >= 89.5) and (max(chi, rch) < 16.5) and ((not has_pure_white) or max(chi, rch) < 7.0)
                 if not is_cream:
                     d_rgb = float(np.linalg.norm(ci_rgb - r_rgb))
                     dL = abs(float(li[0] - rl[0]))
@@ -500,12 +514,13 @@ def consolidate_colors_lab(svg, regions, de_tol=8.5, dark_de=7.0, max_rgb=23.0, 
                         and (min(chi, rch) < 10.0 or dh <= 6.8)
                     )
                     warm_dup_ok = (max(float(li[0]), float(rl[0])) < 34.0 and dh <= 2.6 and d94 < 4.25 and d_rgb < 17.5 and min(chi, rch) >= 18.0)
+                    dark_slate_dup_ok = (max(float(li[0]), float(rl[0])) < 28.0 and dh <= 2.2 and d94 < 3.95 and d_rgb <= 10.0)
                     if area_i >= 12000 and area_r >= 12000:
-                        if not (dup_ok or warm_dup_ok):
+                        if not (dup_ok or warm_dup_ok or dark_slate_dup_ok):
                             continue
                     elif area_i >= 8000 and area_r >= 8000:
                         huge_master_ok = (area_r >= 6.0 * area_i and d94 < 5.65 and dh <= 5.5 and dL <= 4.5)
-                        if not (dup_ok or warm_dup_ok or huge_master_ok):
+                        if not (dup_ok or warm_dup_ok or dark_slate_dup_ok or huge_master_ok):
                             continue
             cand_reps.append(r_item)
         matched_rh = _match_consolidated_rep(

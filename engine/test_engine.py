@@ -3845,6 +3845,64 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         self.assertIsNotNone(pr_el)
         self.assertEqual(pr_el["kind"], "ellipse", f"True ellipse misclassified as {pr_el}")
 
+    def test_phase25_dark_slate_unification_stray_cleanup_and_enclosed_cream_guard(self) -> None:
+        from . import build_planar as BP
+        from . import segment as SEG
+
+        # Part 1: #3c2e44 unifies into #403545 while #463751 stays separate; #948f96 / #fff057 / #a9b2a1 clean;
+        # and #ffffff NEVER swallows warm cream #f9edd1!
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'
+            '<g id="icon-01"><path fill="#403545" d="M0 0"/><path fill="#ffffff" d="M1 0"/>'
+            '<path fill="#fdf4e1" d="M2 0"/><path fill="#fed877" d="M3 0"/></g>'
+            '<g id="icon-02"><path fill="#3c2e44" d="M0 0"/><path fill="#ababae" d="M1 0"/></g>'
+            '<g id="icon-03"><path fill="#463751" d="M0 0"/><path fill="#948f96" d="M1 0"/></g>'
+            '<g id="icon-04"><path fill="#fff057" d="M0 0"/></g>'
+            '<g id="icon-05"><path fill="#ababae" d="M0 0"/><path fill="#fed877" d="M1 0"/></g>'
+            '</svg>'
+        )
+        regions = [
+            ("#403545", 100000),
+            ("#ffffff", 40000),
+            ("#3c2e44", 60000),
+            ("#463751", 61100),
+            ("#ababae", 30000),
+            ("#fed877", 25000),
+            ("#fdf4e1", 2400),
+            ("#948f96", 3200),
+            ("#fff057", 1184),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#3c2e44"], "#403545", f"Near-identical dark slate #3c2e44 split from #403545: {cmap}")
+        self.assertEqual(cmap["#463751"], "#463751", f"Distinct reaper purple #463751 collapsed: {cmap}")
+        self.assertEqual(cmap["#fdf4e1"], "#fdf4e1", f"Warm cream #fdf4e1 bleached into #ffffff: {cmap}")
+        self.assertEqual(cmap["#948f96"], "#ababae", f"Neutral grey stray #948f96 survived: {cmap}")
+        self.assertEqual(cmap["#fff057"], "#fed877", f"Yellow micro-stray #fff057 survived: {cmap}")
+
+        svg_b = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'
+            '<g id="icon-01"><path fill="#c6c9cb" d="M0 0"/></g>'
+            '<g id="icon-02"><path fill="#a9b2a1" d="M0 0"/></g>'
+            '<g id="icon-03"><path fill="#c6c9cb" d="M0 0"/></g>'
+            '<g id="icon-04"><path fill="#c6c9cb" d="M0 0"/></g>'
+            '</svg>'
+        )
+        _, cmap_b = BP.consolidate_colors_lab(
+            svg_b, [("#c6c9cb", 16000), ("#a9b2a1", 736)], de_tol=BP.CLEAN["palette_de"]
+        )
+        self.assertEqual(cmap_b["#a9b2a1"], "#c6c9cb", f"Grey-sage micro-stray #a9b2a1 survived: {cmap_b}")
+
+        # Part 2: Warm cream bay (D=40 < 46, raw_diff=35 < 36, span=39 >= 20) adjacent to black outline & bg
+        # must NOT be eroded into background by _refine_soft_alpha_mask!
+        crop = np.full((64, 64, 3), 255, dtype=np.uint8)
+        crop[10:54, 10:54] = (10, 8, 18)        # dark border
+        crop[14:46, 14:50] = (215, 239, 253)    # warm cream #fdefd7 (D=40, span=38)
+        crop[46:54, 24:40] = (215, 239, 253)    # narrow cream rim touching white bg at y=54
+        up = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_NEAREST)
+        _, _, mask, _ = SEG.upscale_and_mask(crop, S=4, pad=8, up_4x=up)
+        py4, px4 = (48 + 8) * 4, (32 + 8) * 4
+        self.assertTrue(bool(mask[py4, px4]), "Warm cream exterior rim falsely masked out as pale glow!")
+
 
 if __name__ == "__main__":
     unittest.main()

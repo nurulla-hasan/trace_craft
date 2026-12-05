@@ -385,7 +385,8 @@ def _refine_soft_alpha_mask(crop, den, bg, diff, med, pale_ratio, mask_sigma, up
         D = 255 - den.min(axis=2)
         Dm = cv2.dilate(np.where(fg0 > 0, D, 0).astype(np.uint8), _el(10))
         if up_4x is not None:
-            pale = ((fg0 > 0) & (D < pale_ratio * Dm) & (D < 46) & (raw_diff_c < 36.0)).astype(np.uint8)
+            den_span = den.max(axis=2).astype(np.int16) - den.min(axis=2).astype(np.int16)
+            pale = ((fg0 > 0) & (D < pale_ratio * Dm) & (D < 46) & (raw_diff_c < 36.0) & (den_span < 20)).astype(np.uint8)
         else:
             pale = ((fg0 > 0) & (D < pale_ratio * Dm) & (D < 68)).astype(np.uint8)
         wide = cv2.morphologyEx(pale, cv2.MORPH_OPEN, _el(8)) > 0
