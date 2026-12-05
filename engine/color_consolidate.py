@@ -343,17 +343,25 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
         multi_small_ok = (ic_r <= 3) or (a_r < 9200 and (a_r / max(ic_r, 1)) < 2600)
         if float(rgb_i.min()) < 250.0 and multi_small_ok:
             if is_dark_r and L_r >= 10.0 and a_r < 16000 and ic_r <= 3:
+                dark_seam = {rep_map.get(nb, nb) for nb in rep_seam_adj.get(r, ())}
                 for rl, r_rgb, rch, rhue, rh, a_m, _ic_m in final_reps:
-                    if float(rl[0]) >= 18.0 or float(rl[0]) < 6.0 or rch < 13.5 or a_m < max(a_r * 1.25, 2000):
+                    if float(rl[0]) >= 22.0 or float(rl[0]) < 6.0 or rch < 10.0 or a_m < max(a_r * 1.25, 2000):
                         continue
-                    if any(rep_map.get(nb, nb) == rh for nb in rep_seam_adj.get(r, ())):
+                    shares_dk = (rh in dark_seam)
+                    d_rgb = float(np.linalg.norm(rgb_i - r_rgb))
+                    dL = abs(L_r - float(rl[0]))
+                    d94 = float(PAL.delta_e94(li, rl))
+                    if a_r < 1600 and ic_r <= 2 and a_m >= max(a_r * 5.0, 5000):
+                        if d94 < 10.5 and d_rgb < 34.0 and dL <= 8.0 and (best is None or d94 < best[0]):
+                            best = (d94, rh)
+                        continue
+                    if shares_dk:
                         continue
                     co_dk = any(rep_map.get(nb, nb) == rh for nb in rep_same_icon_adj.get(r, ()))
                     if co_dk and (a_r >= 2400 or ic_r > 2):
                         continue
-                    d_rgb = float(np.linalg.norm(rgb_i - r_rgb))
-                    dL = abs(L_r - float(rl[0]))
-                    d94 = float(PAL.delta_e94(li, rl))
+                    if rch < 13.5:
+                        continue
                     max_94 = 6.2 if co_dk else 7.6
                     max_dL = 4.5 if co_dk else 6.8
                     if d94 < max_94 and d_rgb < 23.0 and dL <= max_dL and (best is None or d94 < best[0]):
@@ -383,6 +391,10 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                         if a_r < 1000 and L_r >= 22.0 and not_hl and a_m >= 4.0 * a_r and d94 < 14.5 and d_rgb < 48.0:
                             if best is None or d94 < best[0]:
                                 best = (d94, rh)
+                        elif 1000 <= a_r < 1950 and ic_r <= 2 and L_r >= 22.0 and not_hl and a_m >= max(10.0 * a_r, 12000):
+                            if d94 < 11.8 and d_rgb < 55.0 and dL <= 8.5 and ((max(ch_r, rch) < 15.0) or dh <= 18.0) and (max(ch_r, rch) < 28.0 or ch_ratio >= 0.58):
+                                if best is None or d94 < best[0]:
+                                    best = (d94, rh)
                         elif (ic_r >= 4 and a_r < 7600 and (a_r / ic_r) < 1600) and L_r >= 22.0 and not_hl:
                             if d94 < 10.2 and d_rgb < 44.0 and (max(ch_r, rch) < 15.0 or dh <= 22.0) and ch_ratio >= 0.56:
                                 if best is None or d94 < best[0]:
@@ -391,7 +403,9 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                     hue_ok_tiny = (min(ch_r, rch) < 14.0) or (dh <= 26.0) or (d_rgb < 28.0 and dh <= 32.0)
                     ch_ok = (max(ch_r, rch) < 38.0) or (ch_ratio >= 0.74)
                     matched = False
-                    if a_r < 3600:
+                    if is_grey_s2 and a_r < 4200 and ic_r <= 2 and a_m >= max(1.4 * a_r, 3800):
+                        matched = (d94 < 11.5 and d_rgb < 36.0 and dL <= 10.5)
+                    if (not matched) and a_r < 3600:
                         max_d94_t = 10.5 if co else 13.2
                         max_drgb_t = 44.0 if co else 58.0
                         matched = (d94 < max_d94_t and d_rgb < max_drgb_t and dL <= 11.5 and hue_ok_tiny and ch_ok)

@@ -351,6 +351,8 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
         segs = _merge_collinear_line_segs(segs, S=S, closed=False)
     if mdl_solver and len(segs) >= 3:
         segs = CS.snap_hv_open_segs(segs, S=S, angle_deg=1.8, min_len=4.0, line_tol=max(lt_eff, 0.16))
+    if mdl_solver and S >= 2.0 and len(segs) >= 2:
+        segs = CS.GO.polish_chain_g1_and_coalesce(segs, S=S, closed=False, err=err)
     return segs
 
 def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, line_tol=None, arc_tol=None):
@@ -486,7 +488,10 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                             out += BF.fit_cubic(Q, ta, tb, err_c)
             if out:
                 out = _merge_collinear_line_segs(out, S=S, closed=True)
-                return CS.snap_hv_closed_segs(out, S=S, angle_deg=1.8, min_len=3.5, line_tol=max(lt_eff, 0.16))
+                out = CS.snap_hv_closed_segs(out, S=S, angle_deg=1.8, min_len=3.5, line_tol=max(lt_eff, 0.16))
+                if S >= 2.0 and len(out) >= 2:
+                    out = CS.GO.polish_chain_g1_and_coalesce(out, S=S, closed=True, err=err)
+                return out
     fit = BF.fit_contour(np.asarray(pts[:-1], float), err, step, cdeg, win=3, smooth=sm_eff, max_dev=max_dev, fair=(fair and not small), S=S)
     if fit is None:                                     # tiny island: keep as a polygon of straight cubics
         P = np.asarray(pts, float)
@@ -646,7 +651,7 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
             if sil_d:
                 g += f'<defs><clipPath id="{clip_id}"><path clip-rule="evenodd" d="{sil_d}"/></clipPath></defs>'
                 clip_attr = f' clip-path="url(#{clip_id})"'
-        g += f'<g{clip_attr} stroke-width="1.50" fill="none" stroke-linecap="round">' + ''.join(strokes) + '</g>'
+        g += f'<g{clip_attr} stroke-width="2.00" fill="none" stroke-linecap="butt">' + ''.join(strokes) + '</g>'
     out = g + ''.join(fills)
     if return_regions:
         return out, len(chains), [(_rgb_hex(pal_rgb[l]), areas[l]) for l in sorted(starts, key=lambda k: -areas[k])]

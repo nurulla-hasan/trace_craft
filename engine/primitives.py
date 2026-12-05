@@ -6,6 +6,113 @@ from .svg_emit import _fmt
 def _signed_area(P):
     return 0.5 * float(np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1]))
 
+def _try_fit_rect(P, S, tol, allow_capsule, cw):
+    """Evaluate rounded rectangle / capsule / pill fit on closed contour `P`."""
+    min_pts = 12 if S >= 2.0 else 16
+    min_h = 1.25 * S if S >= 2.0 else 1.6 * S
+    if len(P) < min_pts:
+        return None
+    try:
+        (cx, cy), (w, h), angle = cv2.minAreaRect(P.astype(np.float32))
+        if w < h:
+            w, h = h, w
+            angle = (angle + 90.0) % 180.0
+        ratio = w / max(h, 1e-6)
+        if not (h >= min_h and ratio <= 14.0):
+            return None
+        if angle > 90.0:
+            angle -= 180.0
+
+        def _eval_rect(ang_deg):
+            rad_a = np.radians(ang_deg)
+            ca_a, sa_a = np.cos(rad_a), np.sin(rad_a)
+            dx0_a, dy0_a = P[:, 0] - cx, P[:, 1] - cy
+            u0_a = dx0_a * ca_a + dy0_a * sa_a
+            v0_a = -dx0_a * sa_a + dy0_a * ca_a
+
+            def _fit_box(cx_b, cy_b, w_b, h_b):
+                du_b = P[:, 0] - cx_b
+                dv_b = P[:, 1] - cy_b
+                au_a = np.abs(du_b * ca_a + dv_b * sa_a)
+                av_a = np.abs(-du_b * sa_a + dv_b * ca_a)
+                hw_a, hh_a = w_b / 2.0, h_b / 2.0
+                best_box = None
+                for frac in np.linspace(0.0, 1.0, 41):
+                    r_try = frac * hh_a
+                    qx = au_a - (hw_a - r_try)
+                    qy = av_a - (hh_a - r_try)
+                    sdf = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r_try
+                    ad = np.abs(sdf)
+                    err_r = float(ad.max())
+                    p95_r = float(np.percentile(ad, 95))
+                    p90_r = float(np.percentile(ad, 90))
+                    rms_r = float(np.sqrt(np.mean(ad * ad)))
+                    if err_r < tol * S:
+                        score = rms_r
+                    elif tol >= 0.35 and rms_r < 0.16 * S and p95_r < 0.30 * S and err_r < max(tol, 0.48) * S:
+                        score = rms_r + 0.05 * S
+                    elif allow_capsule and ratio >= 2.2 and frac >= 0.70:
+                        score = p90_r + 1.0 * S
+                    else:
+                        score = err_r + 10.0 * S
+                    if best_box is None or score < best_box[0]:
+                        best_box = (score, err_r, p90_r, p95_r, rms_r, float(r_try), float(frac), cx_b, cy_b, w_b, h_b)
+                return best_box
+
+            if ratio >= 2.2:
+                u_lo, u_hi = float(np.percentile(u0_a, 1)), float(np.percentile(u0_a, 99))
+                v_lo, v_hi = float(np.percentile(v0_a, 2)), float(np.percentile(v0_a, 98))
+                du = 0.5 * (u_lo + u_hi)
+                dv = 0.5 * (v_lo + v_hi)
+                return _fit_box(
+                    float(cx + du * ca_a - dv * sa_a),
+                    float(cy + du * sa_a + dv * ca_a),
+                    min(float(w), max(w * 0.85, u_hi - u_lo)),
+                    min(float(h), max(h * 0.80, v_hi - v_lo)),
+                )
+            cand_raw = _fit_box(float(cx), float(cy), float(w), float(h))
+            u_lo, u_hi = float(np.percentile(u0_a, 2)), float(np.percentile(u0_a, 98))
+            v_lo, v_hi = float(np.percentile(v0_a, 2)), float(np.percentile(v0_a, 98))
+            du = 0.5 * (u_lo + u_hi)
+            dv = 0.5 * (v_lo + v_hi)
+            cand_trim = _fit_box(
+                float(cx + du * ca_a - dv * sa_a),
+                float(cy + du * sa_a + dv * ca_a),
+                min(float(w), max(w * 0.88, u_hi - u_lo)),
+                min(float(h), max(h * 0.88, v_hi - v_lo)),
+            )
+            return cand_trim if cand_trim[0] < cand_raw[0] else cand_raw
+
+        best_r = _eval_rect(angle)
+        if best_r is not None:
+            _, err_r, p90_r, p95_r, rms_r, r_best, f_best, cx_f, cy_f, w_f, h_f = best_r
+            ok_std = (err_r < tol * S) or (
+                tol >= 0.35 and rms_r < 0.16 * S and p95_r < 0.30 * S and err_r < max(tol, 0.48) * S
+            )
+            ok_cap = allow_capsule and (ratio >= 2.2 and f_best >= 0.70 and p90_r < 0.28 * S and err_r < 1.05 * S)
+            if ok_std or ok_cap:
+                final_ang = float(angle)
+                for target_ang in (-90.0, -45.0, 0.0, 45.0, 90.0):
+                    if abs(final_ang - target_ang) <= 2.2:
+                        snap_r = _eval_rect(target_ang)
+                        if snap_r is not None:
+                            _, s_err, s_p90, s_p95, s_rms, s_rb, s_fb, s_cx, s_cy, s_w, s_h = snap_r
+                            s_ok_std = (s_err < tol * S) or (
+                                tol >= 0.35 and s_rms < 0.16 * S and s_p95 < 0.30 * S and s_err < max(tol, 0.48) * S
+                            )
+                            s_ok_cap = allow_capsule and (ratio >= 2.2 and s_fb >= 0.70 and s_p90 < 0.28 * S and s_err < 1.05 * S)
+                            if s_ok_std or s_ok_cap:
+                                final_ang = float(target_ang)
+                                r_best, cx_f, cy_f, w_f, h_f = s_rb, s_cx, s_cy, s_w, s_h
+                                err_r, rms_r, f_best = s_err, s_rms, s_fb
+                        break
+                pr = dict(kind='rect', cx=cx_f, cy=cy_f, w=w_f, h=h_f, r=r_best, rot=final_ang, cw=cw)
+                return pr, rms_r, err_r, f_best
+    except cv2.error:
+        pass
+    return None
+
+
 def fit_primitive(pts, S=4, tol=0.32, allow_capsule=True):
     """Test if a closed loop fits a <circle>, <ellipse>, or rounded <rect rx> within `tol` 1x-pixels.
     Returns None or dict(kind='circle'|'ellipse'|'rect', ...) in 4x pixel coordinates."""
@@ -13,6 +120,13 @@ def fit_primitive(pts, S=4, tol=0.32, allow_capsule=True):
     if len(P) < 10:
         return None
     cw = _signed_area(P) > 0
+    rect_cache = []
+
+    def _get_rect():
+        if not rect_cache:
+            rect_cache.append(_try_fit_rect(P, S, tol, allow_capsule, cw))
+        return rect_cache[0]
+
     # 1) Algebraic circle fit (Kasa) — allow small clean dots (eye highlights, button holes) down to r=0.55 1x-px!
     A = np.column_stack([2.0 * P[:, 0], 2.0 * P[:, 1], np.ones(len(P))])
     b = P[:, 0] ** 2 + P[:, 1] ** 2
@@ -24,10 +138,18 @@ def fit_primitive(pts, S=4, tol=0.32, allow_capsule=True):
             r = float(np.sqrt(r2))
             if r >= 0.55 * S:
                 tol_c = max(tol, 0.38) if r < 3.0 * S else tol
-                err_c = float(np.abs(np.hypot(P[:, 0] - cx, P[:, 1] - cy) - r).max())
+                d_c = np.abs(np.hypot(P[:, 0] - cx, P[:, 1] - cy) - r)
+                err_c = float(d_c.max())
                 ang = np.arctan2(P[:, 1] - cy, P[:, 0] - cx)
                 quads = len(set(int((a + np.pi) / (np.pi / 2)) % 4 for a in ang))
                 if quads == 4 and err_c < tol_c * S:
+                    if S >= 2.0 and r < 6.0 * S and err_c > 0.16 * S:
+                        rc = _get_rect()
+                        if rc is not None:
+                            pr_r, rms_r, err_r, f_best = rc
+                            rms_c = float(np.sqrt(np.mean(d_c * d_c)))
+                            if err_r < min(tol, 0.28) * S and f_best <= 0.72 and rms_r < 0.68 * rms_c:
+                                return pr_r
                     return dict(kind='circle', cx=float(cx), cy=float(cy), rx=r, ry=r, rot=0.0, cw=cw)
     except np.linalg.LinAlgError:
         pass
@@ -49,6 +171,13 @@ def fit_primitive(pts, S=4, tol=0.32, allow_capsule=True):
                 g = np.hypot(u / (rx * rx), v / (ry * ry))
                 dist = np.abs(k * k - 1.0) / (2.0 * np.maximum(g, 1e-9))
                 if float(dist.max()) < tol_e * S:
+                    if S >= 2.0 and rx < 12.0 * S:
+                        rc = _get_rect()
+                        if rc is not None:
+                            pr_r, rms_r, err_r, f_best = rc
+                            rms_e = float(np.sqrt(np.mean(dist * dist)))
+                            if err_r < min(tol, 0.28) * S and f_best <= 0.72 and rms_r < 0.68 * rms_e:
+                                return pr_r
                     if angle > 90.0: angle -= 180.0
                     # Axis & circle prior snapping on clean geometric fits
                     if abs(rx - ry) / max(rx, ry) < 0.045:
@@ -71,98 +200,8 @@ def fit_primitive(pts, S=4, tol=0.32, allow_capsule=True):
         except cv2.error:
             pass
     # 3) Rounded rectangle / capsule / pill fit (<rect rx="...">)
-    if len(P) >= 16:
-        try:
-            (cx, cy), (w, h), angle = cv2.minAreaRect(P.astype(np.float32))
-            if w < h:
-                w, h = h, w; angle = (angle + 90.0) % 180.0
-            ratio = w / max(h, 1e-6)
-            if h >= 1.6 * S and ratio <= 14.0:
-                if angle > 90.0: angle -= 180.0
-                # Check exact axis snap within 2.2 deg (0, +-45, +-90)
-                def _eval_rect(ang_deg):
-                    rad_a = np.radians(ang_deg)
-                    ca_a, sa_a = np.cos(rad_a), np.sin(rad_a)
-                    dx0_a, dy0_a = P[:, 0] - cx, P[:, 1] - cy
-                    u0_a = dx0_a * ca_a + dy0_a * sa_a
-                    v0_a = -dx0_a * sa_a + dy0_a * ca_a
-
-                    def _fit_box(cx_b, cy_b, w_b, h_b):
-                        du_b = P[:, 0] - cx_b
-                        dv_b = P[:, 1] - cy_b
-                        au_a = np.abs(du_b * ca_a + dv_b * sa_a)
-                        av_a = np.abs(-du_b * sa_a + dv_b * ca_a)
-                        hw_a, hh_a = w_b / 2.0, h_b / 2.0
-                        best_box = None
-                        for frac in np.linspace(0.0, 1.0, 41):
-                            r_try = frac * hh_a
-                            qx = au_a - (hw_a - r_try); qy = av_a - (hh_a - r_try)
-                            sdf = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r_try
-                            ad = np.abs(sdf)
-                            err_r = float(ad.max())
-                            p95_r = float(np.percentile(ad, 95))
-                            p90_r = float(np.percentile(ad, 90))
-                            rms_r = float(np.sqrt(np.mean(ad * ad)))
-                            if err_r < tol * S:
-                                score = rms_r
-                            elif tol >= 0.35 and rms_r < 0.16 * S and p95_r < 0.30 * S and err_r < max(tol, 0.48) * S:
-                                score = rms_r + 0.05 * S
-                            elif allow_capsule and ratio >= 2.2 and frac >= 0.70:
-                                score = p90_r + 1.0 * S
-                            else:
-                                score = err_r + 10.0 * S
-                            if best_box is None or score < best_box[0]:
-                                best_box = (score, err_r, p90_r, p95_r, rms_r, float(r_try), float(frac), cx_b, cy_b, w_b, h_b)
-                        return best_box
-
-                    if ratio >= 2.2:
-                        u_lo, u_hi = float(np.percentile(u0_a, 1)), float(np.percentile(u0_a, 99))
-                        v_lo, v_hi = float(np.percentile(v0_a, 2)), float(np.percentile(v0_a, 98))
-                        du = 0.5 * (u_lo + u_hi); dv = 0.5 * (v_lo + v_hi)
-                        return _fit_box(
-                            float(cx + du * ca_a - dv * sa_a),
-                            float(cy + du * sa_a + dv * ca_a),
-                            min(float(w), max(w * 0.85, u_hi - u_lo)),
-                            min(float(h), max(h * 0.80, v_hi - v_lo)),
-                        )
-                    cand_raw = _fit_box(float(cx), float(cy), float(w), float(h))
-                    u_lo, u_hi = float(np.percentile(u0_a, 2)), float(np.percentile(u0_a, 98))
-                    v_lo, v_hi = float(np.percentile(v0_a, 2)), float(np.percentile(v0_a, 98))
-                    du = 0.5 * (u_lo + u_hi); dv = 0.5 * (v_lo + v_hi)
-                    cand_trim = _fit_box(
-                        float(cx + du * ca_a - dv * sa_a),
-                        float(cy + du * sa_a + dv * ca_a),
-                        min(float(w), max(w * 0.88, u_hi - u_lo)),
-                        min(float(h), max(h * 0.88, v_hi - v_lo)),
-                    )
-                    return cand_trim if cand_trim[0] < cand_raw[0] else cand_raw
-
-                best_r = _eval_rect(angle)
-                if best_r is not None:
-                    _, err_r, p90_r, p95_r, rms_r, r_best, f_best, cx_f, cy_f, w_f, h_f = best_r
-                    ok_std = (err_r < tol * S) or (
-                        tol >= 0.35 and rms_r < 0.16 * S and p95_r < 0.30 * S and err_r < max(tol, 0.48) * S
-                    )
-                    ok_cap = allow_capsule and (ratio >= 2.2 and f_best >= 0.70 and p90_r < 0.28 * S and err_r < 1.05 * S)
-                    if ok_std or ok_cap:
-                        final_ang = float(angle)
-                        for target_ang in (-90.0, -45.0, 0.0, 45.0, 90.0):
-                            if abs(final_ang - target_ang) <= 2.2:
-                                snap_r = _eval_rect(target_ang)
-                                if snap_r is not None:
-                                    _, s_err, s_p90, s_p95, s_rms, s_rb, s_fb, s_cx, s_cy, s_w, s_h = snap_r
-                                    s_ok_std = (s_err < tol * S) or (
-                                        tol >= 0.35 and s_rms < 0.16 * S and s_p95 < 0.30 * S and s_err < max(tol, 0.48) * S
-                                    )
-                                    s_ok_cap = allow_capsule and (ratio >= 2.2 and s_fb >= 0.70 and s_p90 < 0.28 * S and s_err < 1.05 * S)
-                                    if s_ok_std or s_ok_cap:
-                                        final_ang = float(target_ang)
-                                        r_best, cx_f, cy_f, w_f, h_f = s_rb, s_cx, s_cy, s_w, s_h
-                                break
-                        return dict(kind='rect', cx=cx_f, cy=cy_f, w=w_f, h=h_f, r=r_best, rot=final_ang, cw=cw)
-        except cv2.error:
-            pass
-    return None
+    rc = _get_rect()
+    return rc[0] if rc is not None else None
 
 def prim_loop_d(pr, S, ox, oy, rev=False):
     """Exact closed SVG path for a circle/ellipse/rounded-rect primitive (for parent hole & seam stroke)."""

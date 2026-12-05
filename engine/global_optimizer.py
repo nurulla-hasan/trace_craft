@@ -888,28 +888,289 @@ def reduce_smooth_knots(
     return cur_segs, dropped
 
 
-def _align_mild_g1(segs: list[np.ndarray], kinds: list[str] | None, closed: bool) -> None:
-    """Repair residual 4-22 deg tangent kinks across adjacent smooth (non-'L') segments."""
+def _is_straight_cubic(c: np.ndarray, S: float = 4.0, tol: float = 0.08) -> bool:
+    """Return True if cubic `c` represents a straight segment within `tol * S` and collinear handles."""
+    d = c[3] - c[0]
+    L = float(np.hypot(d[0], d[1]))
+    if L < 1e-6:
+        return True
+    u = d / L
+    nn = np.array([-u[1], u[0]], dtype=np.float64)
+    if max(abs(float((c[1] - c[0]) @ nn)), abs(float((c[2] - c[0]) @ nn))) > tol * S:
+        return False
+    v0 = c[1] - c[0]
+    v1 = c[3] - c[2]
+    n0 = float(np.hypot(v0[0], v0[1]))
+    n1 = float(np.hypot(v1[0], v1[1]))
+    if n0 > 1e-6 and float((v0 / n0) @ u) < 0.9985:
+        return False
+    if n1 > 1e-6 and float((v1 / n1) @ u) < 0.9985:
+        return False
+    return True
+
+
+def _align_mild_g1(segs: list[np.ndarray], kinds: list[str] | None, closed: bool, S: float = 1.0) -> None:
+    """Repair residual tangent kinks across adjacent smooth (and smooth L-C / C-L) joins."""
     n = len(segs)
     if n < 2:
         return
     pairs = range(n) if closed else range(n - 1)
+    if S < 2.0:
+        for k in pairs:
+            nxt = (k + 1) % n
+            if kinds is not None and (kinds[k] == 'L' or kinds[nxt] == 'L'):
+                continue
+            c1, c2 = segs[k], segs[nxt]
+            v1 = c1[3] - c1[2]
+            v2 = c2[1] - c2[0]
+            n1 = float(np.hypot(v1[0], v1[1]))
+            n2 = float(np.hypot(v2[0], v2[1]))
+            if n1 > 1e-6 and n2 > 1e-6:
+                t1, t2 = v1 / n1, v2 / n2
+                dot = float(t1 @ t2)
+                if 0.927 < dot < 0.9975:
+                    tm = _unit(t1 + t2)
+                    c1[2] = c1[3] - n1 * tm
+                    c2[1] = c2[0] + n2 * tm
+        return
+
     for k in pairs:
         nxt = (k + 1) % n
-        if kinds is not None and (kinds[k] == 'L' or kinds[nxt] == 'L'):
-            continue
         c1, c2 = segs[k], segs[nxt]
+        s1 = (kinds[k] == 'L') if kinds is not None else _is_straight_cubic(c1, S=S)
+        s2 = (kinds[nxt] == 'L') if kinds is not None else _is_straight_cubic(c2, S=S)
+        if s1 and s2:
+            continue
         v1 = c1[3] - c1[2]
         v2 = c2[1] - c2[0]
         n1 = float(np.hypot(v1[0], v1[1]))
         n2 = float(np.hypot(v2[0], v2[1]))
-        if n1 > 1e-6 and n2 > 1e-6:
-            t1, t2 = v1 / n1, v2 / n2
+        if n1 <= 1e-6 or n2 <= 1e-6:
+            continue
+        t1, t2 = v1 / n1, v2 / n2
+        if not s1 and not s2:
             dot = float(t1 @ t2)
-            if 0.927 < dot < 0.9975:
+            if 0.970 < dot < 0.999985:
                 tm = _unit(t1 + t2)
-                c1[2] = c1[3] - n1 * tm
-                c2[1] = c2[0] + n2 * tm
+                new1 = c1[3] - n1 * tm
+                new2 = c2[0] + n2 * tm
+                sh1 = 0.375 * float(np.hypot(*(new1 - c1[2])))
+                sh2 = 0.375 * float(np.hypot(*(new2 - c2[1])))
+                if sh1 <= 0.09 * S and sh2 <= 0.09 * S:
+                    c1[2] = new1
+                    c2[1] = new2
+        elif s1 and not s2:
+            u_l = _unit(c1[3] - c1[0])
+            dot = float(u_l @ t2)
+            if 0.9816 <= dot < 0.999985 and float((c2[3] - c2[0]) @ u_l) > 0.0:
+                new2 = c2[0] + n2 * u_l
+                if 0.375 * float(np.hypot(*(new2 - c2[1]))) <= 0.12 * S:
+                    c2[1] = new2
+        elif s2 and not s1:
+            u_l = _unit(c2[3] - c2[0])
+            dot = float(t1 @ u_l)
+            if 0.9816 <= dot < 0.999985 and float((c1[3] - c1[0]) @ u_l) > 0.0:
+                new1 = c1[3] - n1 * u_l
+                if 0.375 * float(np.hypot(*(new1 - c1[2]))) <= 0.12 * S:
+                    c1[2] = new1
+
+
+def polish_chain_g1_and_coalesce(
+    segs: list[np.ndarray],
+    S: float = 4.0,
+    closed: bool = False,
+    err: float = 0.95,
+) -> list[np.ndarray]:
+    """Coalesce smooth L-L facet staircases & <1.8px micro-segments, then lock exact G1 tangents.
+
+    Orientation-canonicalized so shared boundaries stay 100% bit-identical in both directions.
+    """
+    if S < 2.0 or len(segs) < 2:
+        return segs
+
+    def _is_locked_hv(c: np.ndarray) -> bool:
+        d = c[3] - c[0]
+        dx = abs(float(d[0]))
+        dy = abs(float(d[1]))
+        chL = math.hypot(dx, dy)
+        return _is_straight_cubic(c, S=S) and chL >= 8.0 * S and min(dx, dy) <= 0.03 * chL
+
+    def _parabolic_start_tan(pts: np.ndarray) -> np.ndarray:
+        if len(pts) >= 3:
+            d1v = pts[1] - pts[0]
+            d2v = pts[2] - pts[1]
+            d1 = float(np.hypot(d1v[0], d1v[1]))
+            d2 = float(np.hypot(d2v[0], d2v[1]))
+            if d1 > 1e-6 and d2 > 1e-6:
+                tp = ((2.0 * d1 + d2) / (d1 + d2)) * (d1v / d1) - (d1 / (d1 + d2)) * (d2v / d2)
+                tu = _unit(tp)
+                if float(tu @ (d1v / d1)) >= 0.94:
+                    return tu
+        return _unit(pts[1] - pts[0])
+
+    flip = False
+    work = [c.copy() for c in segs]
+    if not closed:
+        p_s = (round(float(work[0][0, 0]), 5), round(float(work[0][0, 1]), 5))
+        p_e = (round(float(work[-1][3, 0]), 5), round(float(work[-1][3, 1]), 5))
+        flip = p_e < p_s
+        if p_e == p_s:
+            p_a = (round(float(work[0][1, 0]), 5), round(float(work[0][1, 1]), 5))
+            p_b = (round(float(work[-1][2, 0]), 5), round(float(work[-1][2, 1]), 5))
+            flip = p_b < p_a
+        if flip:
+            work = [c[::-1].copy() for c in work[::-1]]
+    else:
+        n_w = len(work)
+        best_rot = min(
+            range(n_w),
+            key=lambda k: (
+                round(float(work[k][0, 0]), 5),
+                round(float(work[k][0, 1]), 5),
+                round(float(work[k][3, 0]), 5),
+                round(float(work[k][3, 1]), 5),
+            ),
+        )
+        if best_rot > 0:
+            work = work[best_rot:] + work[:best_rot]
+
+    # Pass A: Coalesce consecutive smooth L-L facet staircases into clean cubics
+    is_st = [_is_straight_cubic(c, S=S, tol=0.09) and not _is_locked_hv(c) for c in work]
+    dirs = [_unit(c[3] - c[0]) for c in work]
+    lens = [float(np.hypot(*(c[3] - c[0]))) for c in work]
+    out_a: list[np.ndarray] = []
+    n_w = len(work)
+    i = 0
+    while i < n_w:
+        if not is_st[i] or lens[i] >= 8.0 * S:
+            out_a.append(work[i])
+            i += 1
+            continue
+        j = i
+        cum_turn = 0.0
+        while j + 1 < n_w and is_st[j + 1] and lens[j + 1] < 8.0 * S:
+            dot = float(dirs[j] @ dirs[j + 1])
+            if not (0.980 <= dot <= 0.99996):
+                break
+            ang_step = math.acos(max(-1.0, min(1.0, dot)))
+            if cum_turn + ang_step > math.radians(110.0):
+                break
+            cum_turn += ang_step
+            j += 1
+        merged_run = False
+        while j > i:
+            run = work[i:j + 1]
+            pts_list = []
+            for c_r in run:
+                pts_list.append(c_r[0])
+                pts_list.append(0.5 * (c_r[0] + c_r[3]))
+            pts_list.append(run[-1][3])
+            pts = np.asarray(pts_list, dtype=np.float64)
+            ch = pts[-1] - pts[0]
+            chL = float(np.hypot(ch[0], ch[1]))
+            if chL > 1e-6:
+                arc_l = float(np.hypot(*np.diff(pts, axis=0).T).sum())
+                if arc_l <= 1.9 * chL:
+                    ta = _parabolic_start_tan(pts)
+                    if i > 0 or closed:
+                        prev_c = work[(i - 1) % n_w]
+                        t_prev = _unit(prev_c[3] - prev_c[2])
+                        if float(t_prev @ dirs[i]) >= 0.9659:
+                            ta = t_prev
+                    tb_in = _parabolic_start_tan(pts[::-1])
+                    if j + 1 < n_w or closed:
+                        nxt_c = work[(j + 1) % n_w]
+                        t_nxt = _unit(nxt_c[1] - nxt_c[0])
+                        if float(dirs[j] @ t_nxt) >= 0.9659:
+                            tb_in = -t_nxt
+                    err_lim = (0.085 * S) if chL >= 6.0 * S else (0.11 * S)
+                    c_fit, max_e, _ = _fit_cubic_span(pts, ta, tb_in, err_lim)
+                    h1 = float(np.hypot(*(c_fit[1] - c_fit[0])))
+                    h2 = float(np.hypot(*(c_fit[3] - c_fit[2])))
+                    if max_e <= err_lim and 0.05 * chL <= h1 <= 1.15 * chL and 0.05 * chL <= h2 <= 1.15 * chL:
+                        out_a.append(c_fit)
+                        i = j + 1
+                        merged_run = True
+                        break
+            j -= 1
+        if not merged_run:
+            out_a.append(work[i])
+            i += 1
+
+    # Pass B: Absorb smooth <1.8*S micro-segments into neighbor cubics
+    ts9 = np.linspace(0.0, 1.0, 9)[:, None]
+    mt9 = 1.0 - ts9
+    def _eval9(c: np.ndarray) -> np.ndarray:
+        return (mt9 ** 3) * c[0] + 3.0 * (mt9 ** 2) * ts9 * c[1] + 3.0 * mt9 * (ts9 ** 2) * c[2] + (ts9 ** 3) * c[3]
+
+    cur = out_a
+    err_b = 0.095 * S
+    for _ in range(2):
+        if len(cur) < 2 or (closed and len(cur) <= 3):
+            break
+        nxt_list: list[np.ndarray] = []
+        changed = False
+        k = 0
+        nc = len(cur)
+        while k < nc:
+            if k == nc - 1 or (closed and nc - int(changed) <= 3):
+                nxt_list.append(cur[k])
+                k += 1
+                continue
+            c1, c2 = cur[k], cur[k + 1]
+            L1 = float(np.hypot(*(c1[3] - c1[0])))
+            L2 = float(np.hypot(*(c2[3] - c2[0])))
+            if min(L1, L2) >= 1.5 * S or _is_locked_hv(c1) or _is_locked_hv(c2):
+                nxt_list.append(c1)
+                k += 1
+                continue
+            t1_e = _unit(c1[3] - c1[2])
+            t2_s = _unit(c2[1] - c2[0])
+            if float(t1_e @ t2_s) < 0.980:
+                nxt_list.append(c1)
+                k += 1
+                continue
+            t_s = _unit(c1[1] - c1[0])
+            t_e = _unit(c2[3] - c2[2])
+            if float(t_s @ t_e) <= -0.45:
+                nxt_list.append(c1)
+                k += 1
+                continue
+            ch = c2[3] - c1[0]
+            chL = float(np.hypot(ch[0], ch[1]))
+            if chL < 1e-6:
+                nxt_list.append(c1)
+                k += 1
+                continue
+            pts17 = np.vstack([_eval9(c1), _eval9(c2)[1:]])
+            arc_l = float(np.hypot(*np.diff(pts17, axis=0).T).sum())
+            if arc_l > 1.9 * chL:
+                nxt_list.append(c1)
+                k += 1
+                continue
+            c_m, max_e, _ = _fit_cubic_span(pts17, t_s, -t_e, err_b)
+            h1 = float(np.hypot(*(c_m[1] - c_m[0])))
+            h2 = float(np.hypot(*(c_m[3] - c_m[2])))
+            if max_e <= err_b and h1 <= 1.15 * chL and h2 <= 1.15 * chL:
+                r1 = _cubic_curv_roughness(c1, S=S)
+                r2 = _cubic_curv_roughness(c2, S=S)
+                if _cubic_curv_roughness(c_m, S=S) <= 1.25 * (r1 + r2 + 0.30):
+                    nxt_list.append(c_m)
+                    k += 2
+                    changed = True
+                    continue
+            nxt_list.append(c1)
+            k += 1
+        cur = nxt_list
+        if not changed:
+            break
+
+    # Pass C: Lock all residual smooth joins to <0.5 deg G1
+    _align_mild_g1(cur, None, closed=closed, S=S)
+
+    if flip:
+        cur = [c[::-1].copy() for c in cur[::-1]]
+    return cur
 
 
 def optimize_smooth_run(
@@ -1059,7 +1320,7 @@ def optimize_smooth_run(
                     lam_g2=lam_g2, lam_jerk=fair_weight, lam_bend=lam_bend,
                     outer_iters=1, max_nfev=10,
                 )
-            _align_mild_g1(segs, None, closed=True)
+            _align_mild_g1(segs, None, closed=True, S=S)
             return segs
 
     out: list[np.ndarray] = []
@@ -1125,7 +1386,7 @@ def optimize_smooth_run(
                 out_kinds.append(typed_segs[k_r][0])
         i = j
 
-    _align_mild_g1(out, out_kinds, closed=False)
+    _align_mild_g1(out, out_kinds, closed=False, S=S)
 
     if flip:
         out = [c[::-1].copy() for c in reversed(out)]

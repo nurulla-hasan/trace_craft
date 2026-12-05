@@ -3024,6 +3024,348 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         abs_qr = (round(float(m_r.group(1)) + float(m_r.group(3)), 2), round(float(m_r.group(2)) + float(m_r.group(4)), 2))
         self.assertEqual(abs_qf, abs_qr, f"Reversal symmetry broken on quadratic 'q': {abs_qf} vs {abs_qr}")
 
+    def test_phase19_align_mild_g1_tight_and_line_curve_join(self) -> None:
+        import math
+        from . import global_optimizer as GO
+
+        S = 4.0
+        # 1) C-C join with 2.2 deg kink (dot ~ 0.99926 > legacy 0.9975)
+        ang = math.radians(2.2)
+        c1 = np.array([[0.0, 0.0], [10.0, 0.0], [20.0, 0.0], [30.0, 0.0]], dtype=np.float64)
+        c2 = np.array([
+            [30.0, 0.0],
+            [30.0 + 10.0 * math.cos(ang), 10.0 * math.sin(ang)],
+            [40.0, 5.0],
+            [50.0, 10.0],
+        ], dtype=np.float64)
+        segs_cc = [c1.copy(), c2.copy()]
+        GO._align_mild_g1(segs_cc, ["C", "C"], closed=False, S=S)
+        t1 = segs_cc[0][3] - segs_cc[0][2]
+        t2 = segs_cc[1][1] - segs_cc[1][0]
+        dot_cc = float((t1 @ t2) / (np.hypot(*t1) * np.hypot(*t2)))
+        self.assertLess(math.degrees(math.acos(min(1.0, max(-1.0, dot_cc)))), 0.2)
+        np.testing.assert_allclose(segs_cc[0][3], [30.0, 0.0], atol=1e-9)
+        np.testing.assert_allclose(segs_cc[1][0], [30.0, 0.0], atol=1e-9)
+
+        # 2) L-C join with 6.5 deg kink
+        ang_lc = math.radians(6.5)
+        l_seg = np.array([[0.0, 0.0], [10.0, 0.0], [20.0, 0.0], [30.0, 0.0]], dtype=np.float64)
+        c_seg = np.array([
+            [30.0, 0.0],
+            [30.0 + 10.0 * math.cos(ang_lc), 10.0 * math.sin(ang_lc)],
+            [42.0, 8.0],
+            [56.0, 14.0],
+        ], dtype=np.float64)
+        segs_lc = [l_seg.copy(), c_seg.copy()]
+        GO._align_mild_g1(segs_lc, ["L", "C"], closed=False, S=S)
+        tl = segs_lc[0][3] - segs_lc[0][0]
+        tc = segs_lc[1][1] - segs_lc[1][0]
+        dot_lc = float((tl @ tc) / (np.hypot(*tl) * np.hypot(*tc)))
+        self.assertLess(math.degrees(math.acos(min(1.0, max(-1.0, dot_lc)))), 0.2)
+        # Straight line segment stays straight
+        np.testing.assert_allclose(segs_lc[0], l_seg, atol=1e-9)
+
+        # 3) Intentional 35 deg sharp corner must remain untouched
+        ang_sh = math.radians(35.0)
+        c_sharp = np.array([
+            [30.0, 0.0],
+            [30.0 + 10.0 * math.cos(ang_sh), 10.0 * math.sin(ang_sh)],
+            [45.0, 15.0],
+            [55.0, 22.0],
+        ], dtype=np.float64)
+        segs_sh = [c1.copy(), c_sharp.copy()]
+        GO._align_mild_g1(segs_sh, ["C", "C"], closed=False, S=S)
+        t1s = segs_sh[0][3] - segs_sh[0][2]
+        t2s = segs_sh[1][1] - segs_sh[1][0]
+        ang_after = math.degrees(math.acos(min(1.0, max(-1.0, float((t1s @ t2s) / (np.hypot(*t1s) * np.hypot(*t2s)))))))
+        self.assertGreater(ang_after, 30.0)
+
+        # 4) S=1.0 preserves legacy behavior (2.2 deg ignored, L-C skipped)
+        segs_s1 = [c1.copy(), c2.copy()]
+        GO._align_mild_g1(segs_s1, ["C", "C"], closed=False, S=1.0)
+        np.testing.assert_allclose(segs_s1[0], c1, atol=1e-12)
+        segs_lc1 = [l_seg.copy(), c_seg.copy()]
+        GO._align_mild_g1(segs_lc1, ["L", "C"], closed=False, S=1.0)
+        np.testing.assert_allclose(segs_lc1[1], c_seg, atol=1e-12)
+
+    def test_phase19_polish_chain_g1_and_coalesce_symmetry_and_facets(self) -> None:
+        import math
+        from . import global_optimizer as GO
+
+        S = 4.0
+        # 4 short L chords turning ~5 deg each (smooth arc staircase) + 1 tiny <1.4px micro-cubic
+        pts = []
+        r = 160.0
+        for k in range(5):
+            th = math.radians(-10.0 + 5.0 * k)
+            pts.append(np.array([r * math.cos(th), r * math.sin(th)], dtype=np.float64))
+        segs = []
+        for a, b in zip(pts[:-1], pts[1:]):
+            d = b - a
+            segs.append(np.array([a, a + d / 3.0, a + 2.0 * d / 3.0, b], dtype=np.float64))
+        # Append a <1.4*S smooth micro-cubic continuing smoothly along the circle tangent
+        p_last = pts[-1]
+        th_end = math.radians(10.0 + 1.5)
+        p_tiny = np.array([r * math.cos(th_end), r * math.sin(th_end)], dtype=np.float64)
+        d_tiny = p_tiny - p_last
+        segs.append(np.array([p_last, p_last + d_tiny / 3.0, p_last + 2.0 * d_tiny / 3.0, p_tiny], dtype=np.float64))
+
+        out_fwd = GO.polish_chain_g1_and_coalesce(segs, S=S, closed=False, err=0.95)
+        self.assertLess(len(out_fwd), len(segs), f"Expected fewer segments after coalescing, got {len(out_fwd)}")
+        np.testing.assert_allclose(out_fwd[0][0], segs[0][0], atol=1e-9)
+        np.testing.assert_allclose(out_fwd[-1][3], segs[-1][3], atol=1e-9)
+
+        # Check G1 < 0.5 deg at interior smooth joins
+        for a, b in zip(out_fwd[:-1], out_fwd[1:]):
+            t1 = a[3] - a[2]
+            t2 = b[1] - b[0]
+            dot = float((t1 @ t2) / (np.hypot(*t1) * np.hypot(*t2)))
+            self.assertLess(math.degrees(math.acos(min(1.0, max(-1.0, dot)))), 0.5)
+
+        # Verify max deviation from original polyline stays within 0.25 * S
+        ts = np.linspace(0.0, 1.0, 17)
+        dense_out = np.vstack([
+            ((1 - ts)[:, None] ** 3) * c[0]
+            + 3 * ((1 - ts)[:, None] ** 2) * ts[:, None] * c[1]
+            + 3 * (1 - ts)[:, None] * (ts[:, None] ** 2) * c[2]
+            + (ts[:, None] ** 3) * c[3]
+            for c in out_fwd
+        ])
+        arc_pts = np.vstack([p for p in pts] + [p_tiny])
+        dists = np.sqrt(((dense_out[:, None, :] - arc_pts[None, :, :]) ** 2).sum(axis=2)).min(axis=1)
+        # Compare against segment polyline (closest point to original segments)
+        dense_in = np.vstack([
+            ((1 - ts)[:, None] ** 3) * c[0]
+            + 3 * ((1 - ts)[:, None] ** 2) * ts[:, None] * c[1]
+            + 3 * (1 - ts)[:, None] * (ts[:, None] ** 2) * c[2]
+            + (ts[:, None] ** 3) * c[3]
+            for c in segs
+        ])
+        max_dev = float(np.sqrt(((dense_out[:, None, :] - dense_in[None, :, :]) ** 2).sum(axis=2)).min(axis=1).max())
+        self.assertLess(max_dev, 0.25 * S)
+
+        # Reversal symmetry
+        segs_rev = [c[::-1].copy() for c in segs[::-1]]
+        out_rev = GO.polish_chain_g1_and_coalesce(segs_rev, S=S, closed=False, err=0.95)
+        out_rev_unflipped = [c[::-1].copy() for c in out_rev[::-1]]
+        self.assertEqual(len(out_fwd), len(out_rev_unflipped))
+        for ca, cb in zip(out_fwd, out_rev_unflipped):
+            np.testing.assert_allclose(ca, cb, atol=1e-6)
+
+    def test_phase19_seg_rel_g1_safe_line_tangent_exact_q_and_elliptical_arc(self) -> None:
+        import math
+        import re as _re
+        from . import planar as PL
+        from . import svg_emit as SE
+
+        S = 4.0
+        # (a) Short curved cubic (L=2.5px = 10 in 4x, tangents 9 deg off chord, dev ~ 0.10*S < 0.12*S)
+        # Must NOT flatten to 'l' because endpoint tangents deviate > ~2.5 deg
+        ang9 = math.radians(9.0)
+        L_4x = 2.5 * S
+        h_4x = 0.35 * L_4x
+        c_short_curve = np.array([
+            [0.0, 0.0],
+            [h_4x * math.cos(ang9), h_4x * math.sin(ang9)],
+            [L_4x - h_4x * math.cos(ang9), h_4x * math.sin(ang9)],
+            [L_4x, 0.0],
+        ], dtype=np.float64)
+        cmd_a, _ = SE.seg_rel(c_short_curve, S=S, ox=0.0, oy=0.0, cur=(0, 0), line_tol=0.12, arc_tol=0.0, quad_tol=0.0)
+        self.assertFalse(cmd_a.startswith("l"), f"seg_rel flattened curved 9-deg cubic to 'l': {cmd_a}")
+
+        # (b) Asymmetric convex cubic well-approximated by tangent-intersection quadratic
+        # Construct cubic near quadratic (0,0) -> (20,24) -> (80,0) with slight cubic perturbation
+        p0 = np.array([0.0, 0.0])
+        q1_true = np.array([20.0, 24.0])
+        p3 = np.array([80.0, 0.0])
+        cub_q = np.array([
+            p0,
+            p0 + (2.0 / 3.0) * (q1_true - p0),
+            p3 + (2.0 / 3.0) * (q1_true - p3),
+            p3,
+        ], dtype=np.float64)
+        # Perturb handle lengths asymmetrically while keeping exact endpoint tangents!
+        t0_q = (cub_q[1] - cub_q[0]) / np.hypot(*(cub_q[1] - cub_q[0]))
+        t1_q = (cub_q[3] - cub_q[2]) / np.hypot(*(cub_q[3] - cub_q[2]))
+        cub_q[1] = cub_q[0] + 1.06 * (cub_q[1] - cub_q[0])
+        cub_q[2] = cub_q[3] + 0.94 * (cub_q[2] - cub_q[3])
+        d_qf, _ = SE.chain_d([cub_q], S=S, ox=0.0, oy=0.0, move=True, quad_tol=0.22)
+        d_qr, _ = SE.chain_d([PL._rev([cub_q])[0]], S=S, ox=0.0, oy=0.0, move=True, quad_tol=0.22)
+        self.assertIn("q", d_qf, f"Expected tangent-exact 'q' emission, got: {d_qf}")
+        self.assertIn("q", d_qr, f"Expected reversed tangent-exact 'q' emission, got: {d_qr}")
+        num = r"(-?(?:\d+\.\d*|\.\d+|\d+))"
+        mf = _re.match(rf"M{num}\s*{num}q{num}\s*{num}", d_qf)
+        mr = _re.match(rf"M{num}\s*{num}q{num}\s*{num}", d_qr)
+        self.assertIsNotNone(mf)
+        self.assertIsNotNone(mr)
+        qf = np.array([float(mf.group(1)) + float(mf.group(3)), float(mf.group(2)) + float(mf.group(4))])
+        qr = np.array([float(mr.group(1)) + float(mr.group(3)), float(mr.group(2)) + float(mr.group(4))])
+        np.testing.assert_allclose(qf, qr, atol=1e-6)
+        # Endpoint tangents of emitted 'q' match cubic tangents within < 0.5 deg
+        tq0 = (qf * S - p0) / np.hypot(*(qf * S - p0))
+        tq1 = (p3 - qf * S) / np.hypot(*(p3 - qf * S))
+        self.assertLess(math.degrees(math.acos(min(1.0, max(-1.0, float(tq0 @ t0_q))))), 0.5)
+        self.assertLess(math.degrees(math.acos(min(1.0, max(-1.0, float(tq1 @ t1_q))))), 0.5)
+
+        # (c) Rotated elliptical arc cubic (rx=24*S, ry=10*S, rot=32 deg, span 75 deg)
+        rx_e, ry_e, rot_deg = 24.0 * S, 10.0 * S, 32.0
+        phi = math.radians(rot_deg)
+        cphi, sphi = math.cos(phi), math.sin(phi)
+        th0, th1 = math.radians(15.0), math.radians(90.0)
+        def _el_pt_tan(th):
+            xl, yl = rx_e * math.cos(th), ry_e * math.sin(th)
+            px = cphi * xl - sphi * yl + 50.0 * S
+            py = sphi * xl + cphi * yl + 50.0 * S
+            dxl, dyl = -rx_e * math.sin(th), ry_e * math.cos(th)
+            tx = cphi * dxl - sphi * dyl
+            ty = sphi * dxl + cphi * dyl
+            n = math.hypot(tx, ty)
+            return np.array([px, py]), np.array([tx / n, ty / n]), math.hypot(tx, ty)
+        ep0, et0, sp0 = _el_pt_tan(th0)
+        ep3, et1, sp1 = _el_pt_tan(th1)
+        dth = th1 - th0
+        alpha = math.sin(dth) * (math.sqrt(4.0 + 3.0 * math.tan(dth / 2.0) ** 2) - 1.0) / 3.0
+        # For exact affine image of unit circle: control offsets are alpha * r'(theta)
+        dxl0, dyl0 = -rx_e * math.sin(th0), ry_e * math.cos(th0)
+        dxl1, dyl1 = -rx_e * math.sin(th1), ry_e * math.cos(th1)
+        v0 = np.array([cphi * dxl0 - sphi * dyl0, sphi * dxl0 + cphi * dyl0])
+        v1 = np.array([cphi * dxl1 - sphi * dyl1, sphi * dxl1 + cphi * dyl1])
+        cub_el = np.array([ep0, ep0 + alpha * v0, ep3 - alpha * v1, ep3], dtype=np.float64)
+        d_ef, _ = SE.chain_d([cub_el], S=S, ox=0.0, oy=0.0, move=True, arc_tol=0.14, quad_tol=0.16)
+        d_er, _ = SE.chain_d([PL._rev([cub_el])[0]], S=S, ox=0.0, oy=0.0, move=True, arc_tol=0.14, quad_tol=0.16)
+        ma_f = _re.search(rf"a{num}\s*{num}\s*{num}\s*([01])\s*([01])\s*{num}\s*{num}", d_ef)
+        ma_r = _re.search(rf"a{num}\s*{num}\s*{num}\s*([01])\s*([01])\s*{num}\s*{num}", d_er)
+        self.assertIsNotNone(ma_f, f"Expected rotated elliptical 'a' command, got: {d_ef}")
+        self.assertIsNotNone(ma_r, f"Expected reversed rotated elliptical 'a' command, got: {d_er}")
+        rx_out, ry_out, rot_out = float(ma_f.group(1)), float(ma_f.group(2)), float(ma_f.group(3))
+        self.assertGreater(abs(rx_out - ry_out), 2.0)
+        self.assertGreater(abs(rot_out), 5.0)
+        self.assertEqual(ma_f.group(1), ma_r.group(1))
+        self.assertEqual(ma_f.group(2), ma_r.group(2))
+        self.assertEqual(ma_f.group(3), ma_r.group(3))
+        self.assertNotEqual(ma_f.group(5), ma_r.group(5), "Forward & reverse arc must flip sweep flag")
+        # Raster parity between forward cubic SVG and emitted elliptical arc SVG via resvg_py
+        svg_cub = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">'
+            f'<rect width="100" height="100" fill="#ffffff"/>'
+            f'<path fill="none" stroke="#000000" stroke-width="2" d="M{cub_el[0,0]/S:.2f} {cub_el[0,1]/S:.2f}'
+            f'C{cub_el[1,0]/S:.2f} {cub_el[1,1]/S:.2f} {cub_el[2,0]/S:.2f} {cub_el[2,1]/S:.2f} {cub_el[3,0]/S:.2f} {cub_el[3,1]/S:.2f}"/></svg>'
+        )
+        svg_arc_f = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">'
+            f'<rect width="100" height="100" fill="#ffffff"/>'
+            f'<path fill="none" stroke="#000000" stroke-width="2" d="{d_ef}"/></svg>'
+        )
+        svg_arc_r = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">'
+            f'<rect width="100" height="100" fill="#ffffff"/>'
+            f'<path fill="none" stroke="#000000" stroke-width="2" d="{d_er}"/></svg>'
+        )
+        im_cub = np.array(Image.open(io.BytesIO(resvg_py.svg_to_bytes(svg_cub, zoom=2))).convert("RGB"), dtype=np.float32)
+        im_af = np.array(Image.open(io.BytesIO(resvg_py.svg_to_bytes(svg_arc_f, zoom=2))).convert("RGB"), dtype=np.float32)
+        im_ar = np.array(Image.open(io.BytesIO(resvg_py.svg_to_bytes(svg_arc_r, zoom=2))).convert("RGB"), dtype=np.float32)
+        self.assertLess(float(np.abs(im_cub - im_af).mean()), 0.5)
+        self.assertLess(float(np.abs(im_af - im_ar).mean()), 0.05)
+
+        # (d) S=1.0 keeps legacy behavior (does not emit rotated elliptical arc)
+        cmd_s1, _ = SE.seg_rel(cub_el / S, S=1.0, ox=0.0, oy=0.0, cur=(0, 0), arc_tol=0.18, quad_tol=0.22)
+        self.assertTrue(cmd_s1.startswith("c"), f"S=1.0 must preserve legacy emission, got: {cmd_s1}")
+
+    def test_phase19_gap_filler_butt_cap_width_2(self) -> None:
+        from . import planar as PL
+
+        L = np.zeros((40, 40), dtype=np.int32)
+        L[:, :20] = 0
+        L[:, 20:] = 1
+        pal = np.array([[220, 60, 40], [40, 120, 220]], dtype=np.uint8)
+        svg_part, _ = PL.planar_group(L, pal, S=4, err=0.95, seams=True, clip_id="cp-test", subpixel=False)
+        self.assertIn('stroke-width="2.00" fill="none" stroke-linecap="butt"', svg_part)
+        self.assertIn('clip-path="url(#cp-test)"', svg_part)
+
+    def test_phase19_fit_primitive_small_rounded_rect_not_stolen_by_ellipse(self) -> None:
+        from . import primitives as PR
+
+        S = 4.0
+        # 1) Small 3.0 x 4.5 (1x px) rounded rect with rx=0.55 (1x px) -> must return 'rect'
+        hw, hh, rx_r = 1.5 * S, 2.25 * S, 0.55 * S
+        pts_rect = []
+        # Dense perimeter in CW order
+        n_edge = 12
+        for k in range(n_edge):
+            u = -hw + rx_r + (2 * (hw - rx_r)) * k / n_edge
+            pts_rect.append([u, -hh])
+        for k in range(8):
+            a = -np.pi / 2 + (np.pi / 2) * k / 8
+            pts_rect.append([hw - rx_r + rx_r * np.cos(a), -hh + rx_r + rx_r * np.sin(a)])
+        for k in range(n_edge):
+            v = -hh + rx_r + (2 * (hh - rx_r)) * k / n_edge
+            pts_rect.append([hw, v])
+        for k in range(8):
+            a = 0.0 + (np.pi / 2) * k / 8
+            pts_rect.append([hw - rx_r + rx_r * np.cos(a), hh - rx_r + rx_r * np.sin(a)])
+        for k in range(n_edge):
+            u = hw - rx_r - (2 * (hw - rx_r)) * k / n_edge
+            pts_rect.append([u, hh])
+        for k in range(8):
+            a = np.pi / 2 + (np.pi / 2) * k / 8
+            pts_rect.append([-hw + rx_r + rx_r * np.cos(a), hh - rx_r + rx_r * np.sin(a)])
+        for k in range(n_edge):
+            v = hh - rx_r - (2 * (hh - rx_r)) * k / n_edge
+            pts_rect.append([-hw, v])
+        for k in range(8):
+            a = np.pi + (np.pi / 2) * k / 8
+            pts_rect.append([-hw + rx_r + rx_r * np.cos(a), -hh + rx_r + rx_r * np.sin(a)])
+        pts_rect.append(pts_rect[0])
+        pr_rect = PR.fit_primitive(np.array(pts_rect, dtype=np.float64) + 20.0 * S, S=S, tol=0.38, allow_capsule=True)
+        self.assertIsNotNone(pr_rect)
+        self.assertEqual(pr_rect["kind"], "rect", f"Small rounded rect was stolen by {pr_rect}")
+
+        # 2) True 3.0 x 4.5 (1x px) ellipse -> must still return 'ellipse'
+        th = np.linspace(0.0, 2.0 * np.pi, 65)
+        pts_el = np.column_stack([1.5 * S * np.cos(th) + 20.0 * S, 2.25 * S * np.sin(th) + 20.0 * S])
+        pr_el = PR.fit_primitive(pts_el, S=S, tol=0.38, allow_capsule=True)
+        self.assertIsNotNone(pr_el)
+        self.assertEqual(pr_el["kind"], "ellipse", f"True small ellipse misclassified as {pr_el}")
+
+    def test_phase19_consolidate_sheet_strays_seam_fringe_and_dark_stray(self) -> None:
+        from . import build_planar as BP
+
+        # 5-icon synthetic sheet testing:
+        # (i) 120 1x-px (=1920 4x-px) seam-sharing AA fringe (#e37f70 near #fa5361)
+        # (ii) 75 1x-px (=1200 4x-px) dark stray (#451a0b near #331416)
+        # (iii) distinct accent color (#2a9d8f) preserved
+        # (iv) bright highlight (#f9ebc4) adjacent to mid-tone (#735351) preserved
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">'
+            '<g id="icon-01"><g stroke-width="2.00" fill="none" stroke-linecap="butt">'
+            '<path stroke="SEAM:#fa5361:#e37f70" d="M0 0"/>'
+            '<path stroke="SEAM:#331416:#451a0b" d="M1 0"/>'
+            '<path stroke="SEAM:#735351:#f9ebc4" d="M2 0"/>'
+            '</g>'
+            '<path fill="#fa5361" d="M0 0"/><path fill="#e37f70" d="M1 0"/>'
+            '<path fill="#331416" d="M2 0"/><path fill="#451a0b" d="M3 0"/>'
+            '<path fill="#735351" d="M4 0"/><path fill="#f9ebc4" d="M5 0"/></g>'
+            '<g id="icon-02"><path fill="#fa5361" d="M0 0"/><path fill="#2a9d8f" d="M1 0"/></g>'
+            '<g id="icon-03"><path fill="#fa5361" d="M0 0"/><path fill="#331416" d="M1 0"/></g>'
+            '<g id="icon-04"><path fill="#735351" d="M0 0"/><path fill="#f9ebc4" d="M1 0"/></g>'
+            '<g id="icon-05"><path fill="#fa5361" d="M0 0"/><path fill="#331416" d="M1 0"/></g>'
+            '</svg>'
+        )
+        regions = [
+            ("#fa5361", 25000),
+            ("#331416", 18000),
+            ("#735351", 12000),
+            ("#f9ebc4", 1500),
+            ("#2a9d8f", 1600),
+            ("#e37f70", 1920),  # 120 1x-px seam fringe -> must merge into #fa5361
+            ("#451a0b", 1200),  # 75 1x-px dark stray -> must merge into #331416
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#e37f70"], "#fa5361", f"Seam fringe #e37f70 survived: {cmap}")
+        self.assertEqual(cmap["#451a0b"], "#331416", f"Dark stray #451a0b survived: {cmap}")
+        self.assertEqual(cmap["#2a9d8f"], "#2a9d8f", f"Distinct accent #2a9d8f collapsed: {cmap}")
+        self.assertEqual(cmap["#f9ebc4"], "#f9ebc4", f"Bright highlight #f9ebc4 collapsed: {cmap}")
+
 
 if __name__ == "__main__":
     unittest.main()
