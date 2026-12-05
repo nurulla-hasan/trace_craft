@@ -3585,6 +3585,74 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         self.assertEqual(cmap_strays["#cce396"], "#b2d169", f"Light-green micro-stray #cce396 survived: {cmap_strays}")
         self.assertEqual(cmap_strays["#a9684d"], "#a95a2a", f"Brown micro-stray #a9684d survived: {cmap_strays}")
 
+    def test_phase21_dark_ink_lab_and_solid_dark_fill_preserve_dark_plum_cluster(self) -> None:
+        from . import palette as PAL
+
+        def _bgr_lab(r: int, g: int, b: int) -> np.ndarray:
+            return PAL.bgr_to_lab_f32(np.array([[[b, g, r]]], dtype=np.uint8))[0, 0]
+
+        lab_ink = _bgr_lab(0x13, 0x07, 0x09)
+        lab_red_ink = _bgr_lab(0x1f, 0x05, 0x07)
+        lab_plum_25 = _bgr_lab(0x25, 0x11, 0x1a)
+        lab_plum_29 = _bgr_lab(0x29, 0x16, 0x1d)
+        lab_dk_grey = np.array([12.0, 2.0, -2.0], dtype=np.float32)
+
+        self.assertTrue(PAL._is_dark_ink_lab(lab_ink, is_ai=True))
+        self.assertTrue(PAL._is_dark_ink_lab(lab_red_ink, is_ai=True))
+        self.assertTrue(PAL._is_dark_ink_lab(lab_dk_grey, is_ai=True))
+        self.assertFalse(PAL._is_dark_ink_lab(lab_plum_25, is_ai=True), f"#25111a misclassified as outline ink: {lab_plum_25}")
+        self.assertFalse(PAL._is_dark_ink_lab(lab_plum_29, is_ai=True), f"#29161d misclassified as outline ink: {lab_plum_29}")
+
+        # Synthetic 4x image with #000000/#130709 outline + thick #25111a dark plum fill (L ~ 7.3, C ~ 12.1)
+        H, W = 120, 120
+        den = np.full((H, W, 3), 255, dtype=np.uint8)
+        den[10:110, 10:110] = (9, 7, 19)    # #130709 outline
+        den[25:85, 25:85] = (26, 17, 37)     # #25111a dark plum fill
+        fc = np.zeros((H, W), dtype=bool)
+        fc[12:108, 12:108] = True
+        lab_im = PAL.bgr_to_lab_f32(den)
+        C_fc, _ = PAL._cluster_flat_core(lab_im, fc, merge_de=8.5, dark_de=15.0, is_ai=True)
+        has_plum_c = any(5.8 <= float(c[0]) <= 12.0 and float(np.hypot(c[1], c[2])) >= 9.0 for c in C_fc)
+        self.assertTrue(has_plum_c, f"#25111a dark plum collapsed in _cluster_flat_core: {C_fc}")
+
+        m_plum = np.zeros((H, W), dtype=bool)
+        m_plum[25:85, 25:85] = True
+        self.assertTrue(PAL._detect_solid_dark_fill(lab_im, fc, m_plum, is_ai=True))
+
+    def test_phase21_merge_similar_preserves_chromatic_dark_plum_next_to_outline(self) -> None:
+        from . import region_cleanup as RC
+
+        L = np.zeros((80, 120), dtype=np.int32)
+        L[:, 40:120] = 1
+        L[60:, 0:25] = 2  # Touches only region 0 (#130709), not region 1 (#29161d)
+        cols = {
+            0: (19.0, 7.0, 9.0),   # #130709 black outline
+            1: (41.0, 22.0, 29.0), # #29161d chromatic dark plum (L=10.1, C=10.9, dRGB=33.3)
+            2: (28.0, 20.0, 21.0), # #1c1415 neutral dark AA tint (L~7, C~3.5)
+        }
+        L_out, cols_out = RC.merge_similar(L, cols, tol=22.0)
+        plum_id = int(L_out[20, 75])
+        ink_id = int(L_out[20, 30])
+        self.assertNotEqual(plum_id, ink_id, f"#29161d collapsed into #130709 in merge_similar: {cols_out}")
+        self.assertEqual(int(L_out[70, 10]), ink_id, f"Neutral dark AA strip failed to merge into #130709: {cols_out}")
+
+    def test_phase21_build_background_mask_preserves_warm_cream_bay(self) -> None:
+        from . import segment as SEG
+
+        H, W = 120, 120
+        den = np.full((H, W, 3), 255, dtype=np.uint8)
+        # Black outline border enclosing top/left/right of a 10x24 exterior-touching warm cream notch
+        den[16:96, 16:104] = (9, 7, 19)         # #130709
+        den[30:90, 30:90] = (215, 240, 249)     # #f9f0d7 warm cream interior
+        # Open a 10px narrow cream neck touching white bg on the bottom
+        den[90:102, 54:66] = (220, 242, 250)    # #faf2dc diff=35<40, 255-Y=13.5<23, span=30>=20
+        # Plus a neutral JPEG white glow bay touching top bg
+        den[8:16, 54:66] = (241, 242, 243)      # diff=14, span=2<20 -> neutral glow
+        diff = (255 - den.min(axis=2)).astype(np.int32)
+        bg = SEG._build_background_mask(den, diff, med=100, glow_px=14)
+        self.assertFalse(bool(bg[95, 60]), "Warm cream #faf2dc exterior-adjacent fill falsely marked as background glow")
+        self.assertTrue(bool(bg[12, 60]), "Neutral white JPEG glow bay failed to be masked as background")
+
 
 if __name__ == "__main__":
     unittest.main()

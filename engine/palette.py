@@ -188,7 +188,7 @@ def _is_dark_ink_lab(lab_c, is_ai=False):
     """Identify dark outline ink clusters while preserving rich chromatic dark fills."""
     ch = float(np.hypot(lab_c[1], lab_c[2]))
     if is_ai:
-        return (lab_c[0] < 8.5) or (lab_c[0] < 17.5 and ch < 9.0)
+        return (lab_c[0] < 5.8) or (lab_c[0] < 17.5 and ch < 9.0)
     return (lab_c[0] < 14.0) or (lab_c[0] < 22.0 and ch > 18.0) or (lab_c[0] < 19.0 and ch < 16.0)
 
 
@@ -634,8 +634,8 @@ def _detect_solid_dark_fill(lab, flat_core, m_l, is_ai):
     m_use_chk = m_flat if fc_cnt >= 16 else m_l
     med_lab_chk = np.median(lab[m_use_chk], axis=0)
     ch_chk = float(np.hypot(med_lab_chk[1], med_lab_chk[2]))
-    if is_ai and 7.5 <= float(med_lab_chk[0]) < 20.0:
-        is_large_dark = (fc_cnt >= 1200 and ch_chk >= 7.5)
+    if is_ai and 6.0 <= float(med_lab_chk[0]) < 20.0:
+        is_large_dark = (fc_cnt >= 1200 and ch_chk >= (9.0 if float(med_lab_chk[0]) < 7.5 else 7.5))
         is_compact_chroma_dark = (fc_cnt >= 450 and ch_chk >= 9.5)
         if is_large_dark or is_compact_chroma_dark:
             ys_m, xs_m = np.where(m_l)

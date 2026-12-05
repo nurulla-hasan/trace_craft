@@ -190,7 +190,8 @@ def _build_background_mask(den, diff, med, glow_px, raw_cub=None):
         bg = bg | (wide & (_edt(~bg) <= glow_px))
     if med >= 65:
         Y_bg0 = _bgr_luma_u8(den)
-        bay_cand = (bg | (((255.0 - Y_bg0) < 23.0) & (den.max(axis=2) >= 246) & (diff < 40))).astype(np.uint8)
+        span_bg0 = den.max(axis=2).astype(np.int16) - den.min(axis=2).astype(np.int16)
+        bay_cand = (bg | (((255.0 - Y_bg0) < 23.0) & (den.max(axis=2) >= 246) & (diff < 40) & (span_bg0 < 20))).astype(np.uint8)
         wide_bay = cv2.morphologyEx((bay_cand > 0).astype(np.uint8) & (~bg).astype(np.uint8), cv2.MORPH_OPEN, _el(7)) > 0
         bay_narrow = (bay_cand > 0) & (~wide_bay | bg)
         n_bay, lab_bay = cv2.connectedComponents(bay_narrow.astype(np.uint8), connectivity=8)

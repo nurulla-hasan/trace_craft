@@ -681,7 +681,10 @@ def merge_similar(L, cols, tol):
     rgb_arr_m = np.array([np.clip(np.round(col[i]), 0, 255) for i in ids], dtype=np.uint8)
     lab_arr_m = cv2.cvtColor((rgb_arr_m.astype(np.float32) / 255.0).reshape(-1, 1, 3), cv2.COLOR_RGB2Lab).reshape(-1, 3)
     ink_ok = {
-        ids[idx]: (float(lab_arr_m[idx, 0]) < 14.0 and float(np.hypot(lab_arr_m[idx, 1], lab_arr_m[idx, 2])) < 13.0)
+        ids[idx]: (
+            (float(lab_arr_m[idx, 0]) < 6.0 and float(np.hypot(lab_arr_m[idx, 1], lab_arr_m[idx, 2])) < 13.0)
+            or (float(lab_arr_m[idx, 0]) < 14.0 and float(np.hypot(lab_arr_m[idx, 1], lab_arr_m[idx, 2])) < 9.0)
+        )
         for idx in range(len(ids))
     }
     lum_m = {i: 0.299 * col[i][0] + 0.587 * col[i][1] + 0.114 * col[i][2] for i in ids}
