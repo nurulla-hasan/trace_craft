@@ -92,10 +92,10 @@ def _chain_tangents_normals(Q, closed):
     n_left = np.stack([t[:, 1], -t[:, 0]], axis=1)
     return t, n_left
 
-def refine_chains_1x_coverage(chains, pal_rgb, raw_crop_bgr, pad=8, S=4, max_shift_1x=0.22, damping=0.55):
-    """Phase 3 Direct 1x Analytical Raster-Coverage Refinement:
-    Centers continuous chain boundaries onto the true local symmetric inflection midpoint of
-    the original 1x image (`raw_crop_bgr`), keeping endpoints & symmetry 100% intact.
+def refine_chains_1x_coverage(chains, pal_rgb, raw_crop_bgr, pad=8, S=4, max_shift_1x=0.22, damping=0.55, iters=2):
+    """Phase 22 Unbiased 2-Pass 1x Analytical Raster-Coverage Refinement:
+    Centers continuous chain boundaries onto the true 0.50-coverage contour of the original
+    1x image (`raw_crop_bgr`), keeping endpoints & reversal symmetry 100% intact.
     """
     if not chains or raw_crop_bgr is None or pal_rgb is None:
         return chains
@@ -106,11 +106,12 @@ def refine_chains_1x_coverage(chains, pal_rgb, raw_crop_bgr, pad=8, S=4, max_shi
         cv2.BORDER_CONSTANT, value=(255, 255, 255),
     ).astype(np.float32)
 
+    n_iters = max(1, int(iters))
     for c in chains:
         P = c['pts']
         closed = c['closed']
-        Q = P[:-1].copy() if closed else P.copy()
-        if len(Q) < 5:
+        Q_orig = P[:-1].copy() if closed else P.copy()
+        if len(Q_orig) < 5:
             continue
 
         cL = np.asarray(pal_rgb[c['left']], dtype=np.float64) if c['left'] >= 0 else np.array([255.0, 255.0, 255.0])
@@ -121,60 +122,69 @@ def refine_chains_1x_coverage(chains, pal_rgb, raw_crop_bgr, pad=8, S=4, max_shi
         if norm_v < 28.0:
             continue
 
-        _, n_left = _chain_tangents_normals(Q, closed)
-        gx = Q[:, 0] / S - pad + pad_r
-        gy = Q[:, 1] / S - pad + pad_r
-
-        I0 = _bilerp_rgb(raw_rgb, gx, gy).astype(np.float64)
-        Ip = _bilerp_rgb(raw_rgb, gx + 0.75 * n_left[:, 0], gy + 0.75 * n_left[:, 1]).astype(np.float64)
-        Im = _bilerp_rgb(raw_rgb, gx - 0.75 * n_left[:, 0], gy - 0.75 * n_left[:, 1]).astype(np.float64)
-
-        a0 = ((I0 - cR) @ v) / vv
-        ap = ((Ip - cR) @ v) / vv
-        am = ((Im - cR) @ v) / vv
-
-        proj = cR + np.clip(a0, 0.0, 1.0)[:, None] * v[None, :]
-        perp_ratio = np.linalg.norm(I0 - proj, axis=1) / norm_v
-
-        a_mid = 0.5 * (ap + am)
+        _, n_left = _chain_tangents_normals(Q_orig, closed)
         yL = 0.299 * cL[0] + 0.587 * cL[1] + 0.114 * cL[2]
         yR = 0.299 * cR[0] + 0.587 * cR[1] + 0.114 * cR[2]
         is_int_ink_edge = (c['left'] >= 0 and c['right'] >= 0 and norm_v >= 90.0 and min(yL, yR) < 35.0)
         eff_max = max(max_shift_1x, 0.34) if is_int_ink_edge else max_shift_1x
         eff_damp = max(damping, 0.72) if is_int_ink_edge else damping
-        if is_int_ink_edge:
-            valid = (
-                (perp_ratio < 0.28)
-                & ((ap - am) >= 0.35)
-                & (ap >= a0 - 1e-4)
-                & (a0 >= am - 1e-4)
-            )
-        else:
-            valid = (
-                (perp_ratio < 0.25)
-                & ((ap - am) >= 0.35)
-                & (ap > a0)
-                & (a0 > am)
-            )
-        if not valid.any():
-            continue
 
-        slope = np.maximum((ap - am) / 1.50, 0.75)
-        ds = np.where(valid, np.clip((a_mid - a0) / slope, -eff_max, eff_max) * eff_damp, 0.0)
-        if not closed:
-            ds[0] = 0.0
-            ds[-1] = 0.0
+        cum_ds = np.zeros(len(Q_orig), dtype=np.float64)
+        for _ in range(n_iters):
+            Q = Q_orig + (cum_ds * S)[:, None] * n_left
+            gx = Q[:, 0] / S - pad + pad_r
+            gy = Q[:, 1] / S - pad + pad_r
 
-        for _ in range(2):
-            if closed:
-                ds = 0.5 * ds + 0.25 * (np.roll(ds, 1) + np.roll(ds, -1))
+            I0 = _bilerp_rgb(raw_rgb, gx, gy).astype(np.float64)
+            Ip = _bilerp_rgb(raw_rgb, gx + 0.75 * n_left[:, 0], gy + 0.75 * n_left[:, 1]).astype(np.float64)
+            Im = _bilerp_rgb(raw_rgb, gx - 0.75 * n_left[:, 0], gy - 0.75 * n_left[:, 1]).astype(np.float64)
+
+            a0 = ((I0 - cR) @ v) / vv
+            ap = ((Ip - cR) @ v) / vv
+            am = ((Im - cR) @ v) / vv
+
+            proj = cR + np.clip(a0, 0.0, 1.0)[:, None] * v[None, :]
+            perp_ratio = np.linalg.norm(I0 - proj, axis=1) / norm_v
+
+            if is_int_ink_edge:
+                valid = (
+                    (perp_ratio < 0.28)
+                    & ((ap - am) >= 0.35)
+                    & (ap >= a0 - 1e-4)
+                    & (a0 >= am - 1e-4)
+                )
             else:
-                ds[1:-1] = 0.5 * ds[1:-1] + 0.25 * (ds[:-2] + ds[2:])
+                valid = (
+                    (perp_ratio < 0.25)
+                    & ((ap - am) >= 0.35)
+                    & (ap > a0)
+                    & (a0 > am)
+                )
+            if not valid.any():
+                break
+
+            slope = np.maximum((ap - am) / 1.50, 0.75)
+            ds = np.where(valid, np.clip((0.5 - a0) / slope, -eff_max, eff_max) * eff_damp, 0.0)
+            if not closed:
                 ds[0] = 0.0
                 ds[-1] = 0.0
-        ds = np.clip(ds, -eff_max, eff_max)
 
-        Q_new = Q + (ds * S)[:, None] * n_left
+            for _sm in range(2):
+                if closed:
+                    ds = 0.5 * ds + 0.25 * (np.roll(ds, 1) + np.roll(ds, -1))
+                else:
+                    ds[1:-1] = 0.5 * ds[1:-1] + 0.25 * (ds[:-2] + ds[2:])
+                    ds[0] = 0.0
+                    ds[-1] = 0.0
+            new_cum = np.clip(cum_ds + ds, -eff_max, eff_max)
+            if float(np.max(np.abs(new_cum - cum_ds))) < 1e-3:
+                cum_ds = new_cum
+                break
+            cum_ds = new_cum
+
+        if not float(np.max(np.abs(cum_ds))) > 0.0:
+            continue
+        Q_new = Q_orig + (cum_ds * S)[:, None] * n_left
         if closed:
             c['pts'] = np.vstack([Q_new, Q_new[:1]])
         else:

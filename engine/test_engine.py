@@ -3653,6 +3653,60 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         self.assertFalse(bool(bg[95, 60]), "Warm cream #faf2dc exterior-adjacent fill falsely marked as background glow")
         self.assertTrue(bool(bg[12, 60]), "Neutral white JPEG glow bay failed to be masked as background")
 
+    def test_phase22_refine_chains_1x_coverage_snaps_shifted_edge_and_exterior_ink(self) -> None:
+        from . import topology as TOP
+
+        S, pad = 4, 8
+        h, w = 48, 48
+        # Test A: 0.35 px shifted teal-vs-white edge snaps to < 0.40 * err_before with reversal symmetry
+        raw = np.full((h, w, 3), 255, dtype=np.uint8)
+        left_rgb = np.array([30.0, 120.0, 200.0])
+        right_rgb = np.array([255.0, 255.0, 255.0])
+        x_true = 24.0
+        xs_c = np.arange(w) + 0.5
+        alpha_x = np.clip(0.5 + (x_true - xs_c) / 1.2, 0.0, 1.0)
+        row_rgb = np.clip(np.round(alpha_x[:, None] * left_rgb + (1.0 - alpha_x[:, None]) * right_rgb), 0, 255).astype(np.uint8)
+        raw[:, :, :] = row_rgb[None, :, ::-1]
+
+        ys_1x = np.linspace(8.0, 40.0, 33)
+        x_shifted = (pad + x_true - 0.35) * S
+        pts_fwd = np.column_stack([np.full_like(ys_1x, x_shifted), (pad + ys_1x) * S])
+        pts_rev = pts_fwd[::-1].copy()
+        pal_rgb = np.array([[30.0, 120.0, 200.0]], dtype=np.float64)
+        c_fwd = [dict(v=[0, 1], left=-1, right=0, closed=False, pts=pts_fwd.copy())]
+        c_rev = [dict(v=[1, 0], left=0, right=-1, closed=False, pts=pts_rev.copy())]
+        TOP.refine_chains_1x_coverage(c_fwd, pal_rgb, raw, pad=pad, S=S)
+        TOP.refine_chains_1x_coverage(c_rev, pal_rgb, raw, pad=pad, S=S)
+
+        p_f = c_fwd[0]["pts"]
+        np.testing.assert_allclose(p_f[0], pts_fwd[0])
+        np.testing.assert_allclose(p_f[-1], pts_fwd[-1])
+        np.testing.assert_allclose(p_f, c_rev[0]["pts"][::-1], atol=1e-9)
+        err_before = abs(x_shifted - (pad + x_true) * S)
+        err_after = abs(float(p_f[10:-10, 0].mean()) - (pad + x_true) * S)
+        self.assertLess(err_after, 0.40 * err_before, f"Edge failed <0.40x snap: before={err_before:.2f}, after={err_after:.2f}")
+
+        # Test B: Exterior dark outline (#130709) shifted outward by 0.35 px pulls back; unshifted stays <0.05 px
+        raw_ink = np.full((h, w, 3), 255, dtype=np.uint8)
+        ink_rgb = np.array([19.0, 7.0, 9.0])
+        row_ink = np.clip(np.round(alpha_x[:, None] * ink_rgb + (1.0 - alpha_x[:, None]) * right_rgb), 0, 255).astype(np.uint8)
+        raw_ink[:, :, :] = row_ink[None, :, ::-1]
+        pal_ink = np.array([[19.0, 7.0, 9.0]], dtype=np.float64)
+
+        x_out = (pad + x_true + 0.35) * S
+        pts_out = np.column_stack([np.full_like(ys_1x, x_out), (pad + ys_1x) * S])
+        c_out = [dict(v=[0, 1], left=-1, right=0, closed=False, pts=pts_out.copy())]
+        TOP.refine_chains_1x_coverage(c_out, pal_ink, raw_ink, pad=pad, S=S)
+        err_ink_after = abs(float(c_out[0]["pts"][10:-10, 0].mean()) - (pad + x_true) * S)
+        self.assertLess(err_ink_after, 0.40 * err_before, f"Exterior dark ink failed pullback: after={err_ink_after:.2f}")
+
+        x_crisp = (pad + x_true) * S
+        pts_crisp = np.column_stack([np.full_like(ys_1x, x_crisp), (pad + ys_1x) * S])
+        c_crisp = [dict(v=[0, 1], left=-1, right=0, closed=False, pts=pts_crisp.copy())]
+        TOP.refine_chains_1x_coverage(c_crisp, pal_ink, raw_ink, pad=pad, S=S)
+        drift_crisp = float(np.abs(c_crisp[0]["pts"][:, 0] - x_crisp).max()) / S
+        self.assertLess(drift_crisp, 0.05, f"Unshifted crisp ink drifted {drift_crisp:.4f} px")
+
 
 if __name__ == "__main__":
     unittest.main()
