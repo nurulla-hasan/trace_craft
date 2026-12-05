@@ -57,7 +57,7 @@ def seg_rel(c, S, ox, oy, cur, line_tol=None, arc_tol=None, quad_tol=None):
     dev2 = abs((p2x - p0x) * nx + (p2y - p0y) * ny)
     dev_max = dev1 if dev1 > dev2 else dev2
     if dev_max < line_tol * S:
-        if S <= 1.5 or L < 0.45 * S or dev_max < 0.025 * S or (L < 2.0 * S and dev_max < 0.040 * S):
+        if S <= 1.5 or L < 0.45 * S or dev_max < 0.025 * S or (L < 1.6 * S and dev_max < 0.068 * S) or (L < 2.0 * S and dev_max < 0.050 * S):
             return 'l' + _join([fnum(d0), fnum(d1)]), e
         u_chx = chx / L
         u_chy = chy / L
@@ -73,6 +73,34 @@ def seg_rel(c, S, ox, oy, cur, line_tol=None, arc_tol=None, quad_tol=None):
         for b0, b1, b2, b3 in _ARC_BASIS
     ]
     mx, my = pts[3]
+    if S > 1.5 and L < 2.0 * S:
+        ux = chx / L
+        uy = chy / L
+        max_c_err = 0.0
+        for px, py in pts:
+            rx = px - p0x
+            ry = py - p0y
+            perp = abs(rx * nx + ry * ny)
+            proj = rx * ux + ry * uy
+            over = -proj if proj < 0.0 else (proj - L if proj > L else 0.0)
+            ce = math.hypot(perp, over)
+            if ce > max_c_err:
+                max_c_err = ce
+                if max_c_err > 0.072 * S:
+                    break
+        if max_c_err <= 0.072 * S:
+            s_d1 = (p1x - p0x) * nx + (p1y - p0y) * ny
+            s_d2 = (p2x - p0x) * nx + (p2y - p0y) * ny
+            tan_chord_ok = False
+            if s_d1 * s_d2 > 0.0:
+                t0lx = p1x - p0x; t0ly = p1y - p0y
+                t1lx = p3x - p2x; t1ly = p3y - p2y
+                n0l = math.hypot(t0lx, t0ly)
+                n1l = math.hypot(t1lx, t1ly)
+                if n0l > 1e-6 and n1l > 1e-6:
+                    tan_chord_ok = (t0lx * ux + t0ly * uy) / n0l > 0.998 and (t1lx * ux + t1ly * uy) / n1l > 0.998
+            if s_d1 * s_d2 <= 0.0 or tan_chord_ok:
+                return 'l' + _join([fnum(d0), fnum(d1)]), e
     if arc_tol > 0:
         a00 = 2.0 * chx
         a01 = 2.0 * chy
@@ -156,44 +184,60 @@ def seg_rel(c, S, ox, oy, cur, line_tol=None, arc_tol=None, quad_tol=None):
                         qiy = int(round((q1y_1 * inv_s + oy) * 100.0))
                         return 'q' + _join([fnum(qix - cur[0]), fnum(qiy - cur[1]), fnum(d0), fnum(d1)]), e
         else:
-            q_lim = min(quad_tol, 0.085 if L < 2.0 * S else 0.06) * S
+            q_lim = min(quad_tol, 0.115 if L < 2.0 * S else 0.075) * S
+            tan_thr_q = (0.995 if L < 1.5 * S else 0.998) if L < 2.0 * S else 0.9994
+            q_cands: list[tuple[float, float]] = []
             if has_ray:
+                q_cands.append((q1x, q1y))
+                if L < 2.0 * S:
+                    q_cands.append((0.75 * (a1x + a2x) - 0.25 * (a0x + a3x), 0.75 * (a1y + a2y) - 0.25 * (a0y + a3y)))
+            elif L < 2.0 * S:
+                q_cands.append((0.75 * (a1x + a2x) - 0.25 * (a0x + a3x), 0.75 * (a1y + a2y) - 0.25 * (a0y + a3y)))
+                mx_q = 0.125 * (a0x + 3.0 * a1x + 3.0 * a2x + a3x)
+                my_q = 0.125 * (a0y + 3.0 * a1y + 3.0 * a2y + a3y)
+                q_cands.append((2.0 * mx_q - 0.5 * (a0x + a3x), 2.0 * my_q - 0.5 * (a0y + a3y)))
+                q_lim = min(quad_tol, 0.080) * S
+            best_q: tuple[float, int, int] | None = None
+            ca0x = int(round((a0x * inv_s + ox) * 100.0))
+            ca0y = int(round((a0y * inv_s + oy) * 100.0))
+            ca3x = int(round((a3x * inv_s + ox) * 100.0))
+            ca3y = int(round((a3y * inv_s + oy) * 100.0))
+            for q_cand_x, q_cand_y in q_cands:
                 max_q_err = 0.0
                 for idx_t, (b0, b1, b2, b3) in enumerate(_ARC_BASIS):
                     t = 0.125 * (idx_t + 1)
                     om = 1.0 - t
                     cx_t = b0 * a0x + b1 * a1x + b2 * a2x + b3 * a3x
                     cy_t = b0 * a0y + b1 * a1y + b2 * a2y + b3 * a3y
-                    qx = om * om * a0x + 2.0 * om * t * q1x + t * t * a3x
-                    qy = om * om * a0y + 2.0 * om * t * q1y + t * t * a3y
-                    dqx = 2.0 * (om * (q1x - a0x) + t * (a3x - q1x))
-                    dqy = 2.0 * (om * (q1y - a0y) + t * (a3y - q1y))
+                    qx = om * om * a0x + 2.0 * om * t * q_cand_x + t * t * a3x
+                    qy = om * om * a0y + 2.0 * om * t * q_cand_y + t * t * a3y
+                    dqx = 2.0 * (om * (q_cand_x - a0x) + t * (a3x - q_cand_x))
+                    dqy = 2.0 * (om * (q_cand_y - a0y) + t * (a3y - q_cand_y))
                     s = t + ((cx_t - qx) * dqx + (cy_t - qy) * dqy) / (dqx * dqx + dqy * dqy + 1e-12)
                     if s < 0.0:
                         s = 0.0
                     elif s > 1.0:
                         s = 1.0
                     oms = 1.0 - s
-                    qpx = oms * oms * a0x + 2.0 * oms * s * q1x + s * s * a3x
-                    qpy = oms * oms * a0y + 2.0 * oms * s * q1y + s * s * a3y
+                    qpx = oms * oms * a0x + 2.0 * oms * s * q_cand_x + s * s * a3x
+                    qpy = oms * oms * a0y + 2.0 * oms * s * q_cand_y + s * s * a3y
                     er = math.hypot(cx_t - qpx, cy_t - qpy)
                     if er > max_q_err:
                         max_q_err = er
                         if max_q_err >= q_lim:
                             break
                 if max_q_err < q_lim:
-                    ca0x = int(round((a0x * inv_s + ox) * 100.0))
-                    ca0y = int(round((a0y * inv_s + oy) * 100.0))
-                    ca3x = int(round((a3x * inv_s + ox) * 100.0))
-                    ca3y = int(round((a3y * inv_s + oy) * 100.0))
-                    qix = int(round((q1x * inv_s + ox) * 100.0))
-                    qiy = int(round((q1y * inv_s + oy) * 100.0))
+                    qix = int(round((q_cand_x * inv_s + ox) * 100.0))
+                    qiy = int(round((q_cand_y * inv_s + oy) * 100.0))
                     rq0x = qix - ca0x; rq0y = qiy - ca0y
                     rq1x = ca3x - qix; rq1y = ca3y - qiy
                     nr0 = math.hypot(rq0x, rq0y); nr1 = math.hypot(rq1x, rq1y)
-                    if nr0 > 1e-6 and nr1 > 1e-6:
-                        if (t0x * rq0x + t0y * rq0y) / (n0c * nr0) > 0.99978 and (t1x * rq1x + t1y * rq1y) / (n1c * nr1) > 0.99978:
-                            return 'q' + _join([fnum(qix - cur[0]), fnum(qiy - cur[1]), fnum(d0), fnum(d1)]), e
+                    if nr0 > 1e-6 and nr1 > 1e-6 and n0c > 1e-6 and n1c > 1e-6:
+                        if (t0x * rq0x + t0y * rq0y) / (n0c * nr0) > tan_thr_q and (t1x * rq1x + t1y * rq1y) / (n1c * nr1) > tan_thr_q:
+                            if best_q is None or max_q_err < best_q[0]:
+                                best_q = (max_q_err, qix, qiy)
+            if best_q is not None:
+                return 'q' + _join([fnum(best_q[1] - cur[0]), fnum(best_q[2] - cur[1]), fnum(d0), fnum(d1)]), e
     # Rotated elliptical arc check for S > 1.5 (exact G1 tangent-preserving rational quadratic -> ellipse)
     if S > 1.5 and arc_tol > 0 and has_ray and L >= 1.5 * S and 0.08 * L < s_ray < 1.35 * L and 0.08 * L < r_ray < 1.35 * L:
         hx_c = 0.5 * (a0x + a3x); hy_c = 0.5 * (a0y + a3y)

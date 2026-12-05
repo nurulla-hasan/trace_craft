@@ -4017,6 +4017,537 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         self.assertEqual(cmap["#281419"], "#291419", f"Near-duplicate cool plum #281419 split: {cmap}")
         self.assertEqual(cmap["#331416"], "#331416", f"Distinct warm maroon #331416 collapsed into cool plum: {cmap}")
 
+    def test_phase28_multi_neighbor_pinwheel_aa_blob_dissolved(self) -> None:
+        from . import region_cleanup as RC
+
+        # Synthetic 4x pinwheel of 6 spoke sectors (purple #8b44ad, orange #ff780e, yellow #ffc82a)
+        # with an irregular #e9b074 AA-blend hub (area1 ~ 24 >= 18, thick1 < 0.48) whose den pixels
+        # sit inside the 3-color linear-light triangle (each neighbor < 20% border, bypassing 2-way (1)/(1c)).
+        H, W = 140, 140
+        L = np.zeros((H, W), dtype=np.int32)
+        yy, xx = np.mgrid[0:H, 0:W]
+        ang = np.arctan2(yy - 70.0, xx - 70.0)
+        L[(ang >= -np.pi) & (ang < -2 * np.pi / 3)] = 0
+        L[(ang >= -2 * np.pi / 3) & (ang < -np.pi / 3)] = 1
+        L[(ang >= -np.pi / 3) & (ang < 0.0)] = 2
+        L[(ang >= 0.0) & (ang < np.pi / 3)] = 3
+        L[(ang >= np.pi / 3) & (ang < 2 * np.pi / 3)] = 4
+        L[(ang >= 2 * np.pi / 3)] = 5
+        r = np.hypot(yy - 70.0, xx - 70.0)
+        # Thin spoked star hub (area ~ 384 4x-px = 24 1x-px, high perimeter -> thick1 < 0.45)
+        arm = np.zeros_like(ang, dtype=bool)
+        for a0 in (-2 * np.pi / 3, -np.pi / 3, 0.0, np.pi / 3, 2 * np.pi / 3, np.pi):
+            d_a = np.abs((ang - a0 + np.pi) % (2 * np.pi) - np.pi)
+            arm |= (d_a < 0.14)
+        hub = (r <= 4.5) | ((r <= 18.0) & arm)
+        L[hub] = 6
+
+        c_p = [139.0, 68.0, 173.0]   # #8b44ad
+        c_o = [255.0, 120.0, 14.0]   # #ff780e
+        c_y = [255.0, 200.0, 42.0]   # #ffc82a
+        c_blend = [233.0, 176.0, 116.0]  # #e9b074 (3-color linear-light mix)
+        cols_rgb = {0: c_p, 1: c_o, 2: c_y, 3: c_p, 4: c_o, 5: c_y, 6: c_blend}
+        den = np.zeros((H, W, 3), dtype=np.uint8)
+        for cid, rgb in cols_rgb.items():
+            den[L == cid] = np.array(rgb[::-1], dtype=np.uint8)
+        # Fill hub den pixels with graded 3-way mixtures inside the (p, o, y) triangle
+        hy, hx = np.where(hub)
+        base_cols = [np.array(c_p), np.array(c_o), np.array(c_y)]
+        for idx_p, (y_p, x_p) in enumerate(zip(hy, hx)):
+            k0 = idx_p % 3
+            c_mix = 0.40 * base_cols[k0] + 0.35 * base_cols[(k0 + 1) % 3] + 0.25 * base_cols[(k0 + 2) % 3]
+            den[y_p, x_p] = np.clip(np.round(c_mix[::-1]), 0, 255).astype(np.uint8)
+
+        L_out, cols_out = RC.absorb_halos(L, cols_rgb, den, S=4)
+        # Region 6 (#e9b074) must be completely dissolved into the real fills!
+        self.assertEqual(len(cols_out), 6, f"Pinwheel AA hub #e9b074 survived: {cols_out}")
+        for rgb in cols_out.values():
+            self.assertGreater(float(np.linalg.norm(np.array(rgb) - np.array(c_blend))), 20.0)
+
+    def test_phase28_real_highlight_preserved_between_three_fills(self) -> None:
+        from . import region_cleanup as RC
+
+        # Genuine specular highlight (#c48fdc, thick1 >= 0.85, flat den interior) touching 3 larger fills
+        H, W = 120, 120
+        L = np.zeros((H, W), dtype=np.int32)
+        L[0:60, 0:60] = 0
+        L[0:60, 60:120] = 1
+        L[60:120, :] = 2
+        # Solid circular/elliptical highlight radius ~ 11 (4x px) -> thick1 ~ 1.38 >= 0.85, flat interior
+        yy, xx = np.mgrid[0:H, 0:W]
+        hl = ((yy - 60.0) ** 2 + (xx - 60.0) ** 2) <= 11.0 ** 2
+        L[hl] = 3
+        cols_rgb = {
+            0: [139.0, 68.0, 173.0],   # #8b44ad
+            1: [255.0, 120.0, 14.0],   # #ff780e
+            2: [255.0, 200.0, 42.0],   # #ffc82a
+            3: [196.0, 143.0, 220.0],  # #c48fdc genuine lavender highlight
+        }
+        den = np.zeros((H, W, 3), dtype=np.uint8)
+        for cid, rgb in cols_rgb.items():
+            den[L == cid] = np.array(rgb[::-1], dtype=np.uint8)
+
+        L_out, cols_out = RC.absorb_halos(L, cols_rgb, den, S=4)
+        self.assertEqual(len(cols_out), 4, f"Genuine flat highlight was wrongly dissolved: {cols_out}")
+
+    def test_phase28_two_neighbor_rim_highlight_preserved(self) -> None:
+        from . import region_cleanup as RC
+
+        # Thin rim highlight (#b974cc, thick1 ~ 0.40) wedged against dark outline (#1d090f, lum < 45)
+        # and only 2 lighter fills (#8b44ad, #a42171) -> fewer than 3 distinct bright fills, must stay intact.
+        H, W = 120, 120
+        L = np.zeros((H, W), dtype=np.int32)
+        L[:, 0:40] = 0     # dark outline (#1d090f, lum < 45)
+        L[0:60, 40:] = 1   # purple fill
+        L[60:, 40:] = 2    # magenta fill
+        # Thin vertical highlight sliver along x=40..43, y=20..100 (area ~ 240 4x-px = 15 1x-px, thick1 ~ 0.35)
+        L[20:100, 40:43] = 3
+        cols_rgb = {
+            0: [29.0, 9.0, 15.0],      # #1d090f dark outline (lum < 45)
+            1: [139.0, 68.0, 173.0],   # #8b44ad
+            2: [164.0, 33.0, 113.0],   # #a42171
+            3: [185.0, 116.0, 204.0],  # #b974cc rim highlight
+        }
+        den = np.zeros((H, W, 3), dtype=np.uint8)
+        for cid, rgb in cols_rgb.items():
+            den[L == cid] = np.array(rgb[::-1], dtype=np.uint8)
+        # Slight edge shading on highlight den pixels so IQR >= 18 won't falsely kill it
+        den[20:60, 40, :] = np.array([175, 95, 195], dtype=np.uint8)
+        den[60:100, 42, :] = np.array([210, 145, 225], dtype=np.uint8)
+
+        L_out, cols_out = RC.absorb_halos(L, cols_rgb, den, S=4)
+        self.assertIn(3, cols_out, f"2-fill + dark-outline rim highlight #b974cc was wrongly dissolved: {cols_out}")
+
+    def test_phase28_10sector_pinwheel_dissolved(self) -> None:
+        from . import region_cleanup as RC
+
+        # 10-sector pinwheel of 3 distinct fill colors with larger AA hub (area1 ~ 44, thick1 ~ 0.52, n_big=10)
+        H, W = 180, 180
+        L = np.zeros((H, W), dtype=np.int32)
+        yy, xx = np.mgrid[0:H, 0:W]
+        ang = (np.arctan2(yy - 90.0, xx - 90.0) + np.pi) / (2.0 * np.pi) * 10.0
+        sec_idx = np.clip(np.floor(ang).astype(np.int32), 0, 9)
+        L[:, :] = sec_idx
+        r = np.hypot(yy - 90.0, xx - 90.0)
+        arm = np.zeros_like(r, dtype=bool)
+        for k_s in range(10):
+            a0 = -np.pi + k_s * (2.0 * np.pi / 10.0)
+            a_ang = np.arctan2(yy - 90.0, xx - 90.0)
+            d_a = np.abs((a_ang - a0 + np.pi) % (2.0 * np.pi) - np.pi)
+            arm |= (d_a < 0.11)
+        # Larger hub: r<=6.5 plus 10 thin spoke arms -> area1 ~ 44 (in [36, 60)), thick1 ~ 0.52 (in [0.50, 0.65))
+        hub = (r <= 6.5) | ((r <= 24.0) & arm)
+        L[hub] = 10
+
+        pal3 = [
+            [139.0, 68.0, 173.0],   # #8b44ad purple
+            [255.0, 120.0, 14.0],   # #ff780e orange
+            [255.0, 200.0, 42.0],   # #ffc82a yellow
+        ]
+        c_blend = [232.0, 168.0, 106.0]  # #e8a86a AA pinwheel center web
+        cols_rgb = {k_s: pal3[k_s % 3] for k_s in range(10)}
+        cols_rgb[10] = c_blend
+        den = np.zeros((H, W, 3), dtype=np.uint8)
+        for cid, rgb in cols_rgb.items():
+            den[L == cid] = np.array(rgb[::-1], dtype=np.uint8)
+        hy, hx = np.where(hub)
+        for idx_p, (y_p, x_p) in enumerate(zip(hy, hx)):
+            c_mix = (
+                0.42 * np.array(pal3[idx_p % 3])
+                + 0.33 * np.array(pal3[(idx_p + 1) % 3])
+                + 0.25 * np.array(pal3[(idx_p + 2) % 3])
+            )
+            den[y_p, x_p] = np.clip(np.round(c_mix[::-1]), 0, 255).astype(np.uint8)
+
+        L_out, cols_out = RC.absorb_halos(L, cols_rgb, den, S=4)
+        self.assertNotIn(10, cols_out, f"10-sector pinwheel hub #e8a86a (area1~44, thick1~0.52) survived: {cols_out}")
+
+    def test_phase29_cocircular_tjunctions_inner_ring(self) -> None:
+        from collections import defaultdict
+        from . import topology as TOPO
+        from . import svg_emit as EMIT
+
+        S = 4.0
+        cx, cy, R = 200.0, 200.0, 38.0 * S
+        n_sec = 10
+        rng = np.random.RandomState(42)
+        v_pts = []
+        for k in range(n_sec):
+            th = 2.0 * np.pi * k / n_sec
+            rj = R + rng.uniform(-0.22 * S, 0.22 * S)
+            v_pts.append(np.array([cx + rj * np.cos(th), cy + rj * np.sin(th)]))
+
+        chains = []
+        # 10 ring chains (left=0 dark ring, right=1..10 fills)
+        for k in range(n_sec):
+            k2 = (k + 1) % n_sec
+            th0 = 2.0 * np.pi * k / n_sec
+            th1 = 2.0 * np.pi * (k + 1) / n_sec
+            ts = np.linspace(th0, th1, 18)
+            r_arr = R + rng.uniform(-0.18 * S, 0.18 * S, size=len(ts))
+            pts = np.column_stack([cx + r_arr * np.cos(ts), cy + r_arr * np.sin(ts)])
+            pts[0] = v_pts[k].copy()
+            pts[-1] = v_pts[k2].copy()
+            chains.append(dict(v=[k, k2], pts=pts, left=0, right=k + 1, closed=False))
+        # 10 inward radial spoke chains meeting at v=0..9 and center vertex v=10
+        v_ctr = np.array([cx, cy])
+        for k in range(n_sec):
+            k_prev = (k - 1) % n_sec
+            ts = np.linspace(0.0, 1.0, 12)
+            pts = v_pts[k][None, :] + ts[:, None] * (v_ctr - v_pts[k])[None, :]
+            chains.append(dict(v=[k, 10], pts=pts, left=k + 1, right=k_prev + 1, closed=False))
+
+        starts = {l: defaultdict(list) for l in range(n_sec + 1)}
+        bg_starts = defaultdict(list)
+        ends = {}
+        for ci, c in enumerate(chains):
+            sv, ev = c["v"][0], c["v"][-1]
+            starts[c["left"]][sv].append((ci, False))
+            ends[(ci, False)] = ev
+            starts[c["right"]][ev].append((ci, True))
+            ends[(ci, True)] = sv
+
+        circ_ov = TOPO.align_cocircular_tjunctions(chains, starts, bg_starts, ends, S=S)
+        self.assertEqual(len(circ_ov), n_sec, f"Expected all {n_sec} inner ring chains fitted, got {len(circ_ov)}")
+        for k in range(n_sec):
+            # Junction vertex must lie cleanly on the fitted circle and match spoke endpoint to 0.000
+            p_ring = chains[k]["pts"][0]
+            p_spoke = chains[n_sec + k]["pts"][0]
+            self.assertLess(float(np.hypot(*(p_ring - p_spoke))), 1e-6)
+            d_txt, _ = EMIT.chain_d(circ_ov[k], S=S, ox=0.0, oy=0.0)
+            self.assertIn("a", d_txt, f"Expected circular arc 'a' on ring chain {k}: {d_txt}")
+
+    def test_phase29_partial_circle_lollipop_silhouette(self) -> None:
+        import re
+        from . import planar as PL
+        from . import svg_emit as EMIT
+
+        S = 4.0
+        cx, cy, R = 200.0, 200.0, 41.0 * S
+        # 330-deg circular head (from 105 deg around top to 75 deg in screen y-down coords)
+        # Note: cos(75)=+0.258, sin(75)=+0.966 -> bottom-right stick join; cos(105)=-0.258, sin(105)=+0.966 -> bottom-left stick join
+        thetas = np.linspace(np.radians(105.0), np.radians(435.0), 180, endpoint=True)
+        rng = np.random.RandomState(7)
+        rad_n = R + rng.uniform(-0.14 * S, 0.14 * S, size=len(thetas))
+        head = np.column_stack([cx + rad_n * np.cos(thetas), cy + rad_n * np.sin(thetas)])
+        # Rectangular stick going down from bottom-right to bottom-left
+        xR, xL = float(head[-1, 0]), float(head[0, 0])
+        y_top = float(head[-1, 1])
+        y_bot = y_top + 45.0 * S
+        stick_r = np.column_stack([np.full(24, xR), np.linspace(y_top, y_bot, 24)])
+        stick_b = np.column_stack([np.linspace(xR, xL, 12), np.full(12, y_bot)])
+        stick_l = np.column_stack([np.full(24, xL), np.linspace(y_bot, y_top, 24)])
+        loop = np.vstack([head, stick_r[1:], stick_b[1:], stick_l[1:]])
+
+        segs = PL.fit_loop(loop, err=0.95, smooth=24, fair=True, S=S, mdl_solver=True)
+        d_txt, _ = EMIT.chain_d(segs, S=S, ox=0.0, oy=0.0)
+        arc_radii = [float(m) for m in re.findall(r"a(\d+(?:\.\d+)?)\s+\d+(?:\.\d+)?\s+0\s+[01]\s+[01]", d_txt)]
+        # Must emit circular arcs around R=41 along the 330-deg head
+        head_arcs = [r for r in arc_radii if abs(r - 41.0) <= 0.6]
+        self.assertGreaterEqual(len(head_arcs), 3, f"Lollipop head did not lock to circular arcs (arcs={arc_radii}): {d_txt[:200]}")
+
+    def test_phase29_noncircular_rounded_rect_not_snapped(self) -> None:
+        from . import topology as TOPO
+
+        S = 4.0
+        # 80*4 x 80*4 rounded square (rx=16*S) sampled densely
+        pts = []
+        x0, y0, w, h, r = 40.0 * S, 40.0 * S, 80.0 * S, 80.0 * S, 16.0 * S
+        # top edge + TR arc + right edge + BR arc + bottom edge + BL arc + left edge + TL arc
+        for t in np.linspace(x0 + r, x0 + w - r, 24, endpoint=False):
+            pts.append([t, y0])
+        for th in np.linspace(-np.pi / 2, 0, 12, endpoint=False):
+            pts.append([x0 + w - r + r * np.cos(th), y0 + r + r * np.sin(th)])
+        for t in np.linspace(y0 + r, y0 + h - r, 24, endpoint=False):
+            pts.append([x0 + w, t])
+        for th in np.linspace(0, np.pi / 2, 12, endpoint=False):
+            pts.append([x0 + w - r + r * np.cos(th), y0 + h - r + r * np.sin(th)])
+        for t in np.linspace(x0 + w - r, x0 + r, 24, endpoint=False):
+            pts.append([t, y0 + h])
+        for th in np.linspace(np.pi / 2, np.pi, 12, endpoint=False):
+            pts.append([x0 + r + r * np.cos(th), y0 + h - r + r * np.sin(th)])
+        for t in np.linspace(y0 + h - r, y0 + r, 24, endpoint=False):
+            pts.append([x0, t])
+        for th in np.linspace(np.pi, 1.5 * np.pi, 12, endpoint=False):
+            pts.append([x0 + r + r * np.cos(th), y0 + r + r * np.sin(th)])
+        arr = np.array(pts, dtype=np.float64)
+        self.assertIsNone(TOPO.split_partial_circular_arc_loop(arr, S=S))
+
+    def test_phase29_open_exterior_partial_circle_locked(self) -> None:
+        import re
+        from . import planar as PL
+        from . import svg_emit as EMIT
+
+        S = 4.0
+        cx, cy, R = 200.0, 200.0, 41.0 * S
+        thetas = np.linspace(np.radians(105.0), np.radians(435.0), 170, endpoint=True)
+        head = np.column_stack([cx + R * np.cos(thetas), cy + R * np.sin(thetas)])
+        # Append a stick stub at the end so endpoints are fixed open T-junctions
+        p_end = head[-1]
+        stick = np.column_stack([np.full(20, p_end[0]), np.linspace(p_end[1], p_end[1] + 40.0 * S, 20)])
+        open_pts = np.vstack([head, stick[1:]])
+        segs = PL.fit_chain(open_pts, err=0.95, smooth=24, fair=True, S=S, mdl_solver=True)
+        self.assertLess(float(np.hypot(*(segs[0][0] - open_pts[0]))), 1e-6)
+        self.assertLess(float(np.hypot(*(segs[-1][3] - open_pts[-1]))), 1e-6)
+        d_txt, _ = EMIT.chain_d(segs, S=S, ox=0.0, oy=0.0)
+        arc_radii = [float(m) for m in re.findall(r"a(\d+(?:\.\d+)?)\s+\d+(?:\.\d+)?\s+0\s+[01]\s+[01]", d_txt)]
+        self.assertGreaterEqual(sum(1 for r in arc_radii if abs(r - 41.0) <= 0.6), 3, f"Open head failed circle lock: {d_txt[:180]}")
+
+    def test_phase30_ll_kink_coalesces_to_exact_tangent_quad(self) -> None:
+        from . import global_optimizer as GO
+        from . import svg_emit as EMIT
+        from . import bezier_fit as BF
+
+        S = 4.0
+        ang = np.radians(7.5)
+        def _line_c(a, b):
+            d = b - a
+            return np.array([a, a + d / 3.0, a + 2.0 * d / 3.0, b], dtype=np.float64)
+
+        # Short kink (L1=3.2*S, L2=3.2*S, 7.5 deg): 0.5*h_mid ~ 0.105*S <= 0.11*S -> exact-tangent 'q'
+        p0s = np.array([0.0, 0.0])
+        p1s = np.array([3.2 * S, 0.0])
+        p2s = p1s + np.array([3.2 * S * np.cos(ang), 3.2 * S * np.sin(ang)])
+        res_s = GO.polish_chain_g1_and_coalesce([_line_c(p0s, p1s), _line_c(p1s, p2s)], S=S, closed=False, err=0.95)
+        self.assertEqual(len(res_s), 1, f"Short 7.5-deg LL kink failed to coalesce: {len(res_s)} segs")
+        t_in0 = res_s[0][1] - res_s[0][0]
+        t_out1 = res_s[0][3] - res_s[0][2]
+        u0 = (p1s - p0s) / np.hypot(*(p1s - p0s))
+        u1 = (p2s - p1s) / np.hypot(*(p2s - p1s))
+        self.assertGreater(float((t_in0 / np.hypot(*t_in0)) @ u0), np.cos(np.radians(0.5)))
+        self.assertGreater(float((t_out1 / np.hypot(*t_out1)) @ u1), np.cos(np.radians(0.5)))
+        d_s, _ = EMIT.chain_d(res_s, S=S, ox=0.0, oy=0.0)
+        self.assertTrue("q" in d_s or "a" in d_s, f"Expected smooth 'q'/'a' command for short LL kink: {d_s}")
+
+        # Longer kink (L1=11*S, L2=10*S, 7.5 deg): Pass B3 smooths via G1-bisector cubics with exact p1 vertex & <0.5 deg G1
+        p0 = np.array([0.0, 0.0])
+        p1 = np.array([11.0 * S, 0.0])
+        p2 = p1 + np.array([10.0 * S * np.cos(ang), 10.0 * S * np.sin(ang)])
+        res = GO.polish_chain_g1_and_coalesce([_line_c(p0, p1), _line_c(p1, p2)], S=S, closed=False, err=0.95)
+        self.assertEqual(len(res), 2, f"Expected 2 G1-bisector cubics for long LL kink, got {len(res)} segs")
+        self.assertLess(float(np.hypot(*(res[0][3] - p1))), 1e-6, "Long LL kink drifted from junction vertex p1!")
+        t_jl = res[0][3] - res[0][2]
+        t_jr = res[1][1] - res[1][0]
+        self.assertGreater(float((t_jl / np.hypot(*t_jl)) @ (t_jr / np.hypot(*t_jr))), np.cos(np.radians(0.5)))
+        t_s0 = res[0][1] - res[0][0]
+        t_e1 = res[1][3] - res[1][2]
+        u0_l = (p1 - p0) / np.hypot(*(p1 - p0))
+        u1_l = (p2 - p1) / np.hypot(*(p2 - p1))
+        self.assertGreater(float((t_s0 / np.hypot(*t_s0)) @ u0_l), np.cos(np.radians(0.5)))
+        self.assertGreater(float((t_e1 / np.hypot(*t_e1)) @ u1_l), np.cos(np.radians(0.5)))
+        d_txt, _ = EMIT.chain_d(res, S=S, ox=0.0, oy=0.0)
+        self.assertTrue("c" in d_txt or "q" in d_txt, f"Expected smooth 'c'/'q' commands for long LL kink: {d_txt}")
+
+    def test_phase30_hv_curve_apex_unlocked_while_box_wall_locked(self) -> None:
+        from . import global_optimizer as GO
+
+        S = 4.0
+        def _line_c(a, b):
+            d = b - a
+            return np.array([a, a + d / 3.0, a + 2.0 * d / 3.0, b], dtype=np.float64)
+
+        # Case 1: curve apex [+6 deg tilted L (11*S)] - [0 deg horizontal L (12*S)] - [-6 deg tilted L (11*S)]
+        a6 = np.radians(6.0)
+        q0 = np.array([0.0, 11.0 * S * np.sin(a6)])
+        q1 = np.array([11.0 * S * np.cos(a6), 0.0])
+        q2 = np.array([q1[0] + 12.0 * S, 0.0])
+        q3 = np.array([q2[0] + 11.0 * S * np.cos(a6), q0[1]])
+        apex_segs = [_line_c(q0, q1), _line_c(q1, q2), _line_c(q2, q3)]
+        res_apex = GO.polish_chain_g1_and_coalesce(apex_segs, S=S, closed=False, err=0.95)
+        self.assertLess(len(res_apex), 3, f"Curve-apex horizontal chord stayed locked: {len(res_apex)} segs")
+
+        # Case 2: orthogonal box wall [90 deg vertical (12*S)] - [0 deg horizontal (12*S)] - [90 deg vertical (12*S)]
+        b0 = np.array([0.0, 12.0 * S])
+        b1 = np.array([0.0, 0.0])
+        b2 = np.array([12.0 * S, 0.0])
+        b3 = np.array([12.0 * S, 12.0 * S])
+        box_segs = [_line_c(b0, b1), _line_c(b1, b2), _line_c(b2, b3)]
+        res_box = GO.polish_chain_g1_and_coalesce(box_segs, S=S, closed=False, err=0.95)
+        self.assertEqual(len(res_box), 3, f"Box wall corners were wrongly coalesced: {len(res_box)} segs")
+
+    def test_phase30_g1_aligns_lc_cl_and_aa_within_15deg(self) -> None:
+        from . import global_optimizer as GO
+
+        S = 4.0
+        # 1) L - C join at 12 deg
+        p0 = np.array([0.0, 0.0])
+        p1 = np.array([10.0 * S, 0.0])
+        c_l = np.array([p0, p0 + (p1 - p0) / 3.0, p0 + 2.0 * (p1 - p0) / 3.0, p1], dtype=np.float64)
+        a12 = np.radians(12.0)
+        t12 = np.array([np.cos(a12), np.sin(a12)])
+        p2 = p1 + np.array([12.0 * S, 3.0 * S])
+        c_r = np.array([p1, p1 + 3.0 * S * t12, p2 - np.array([4.0 * S, 0.5 * S]), p2], dtype=np.float64)
+        segs_lc = [c_l, c_r]
+        mid_before = 0.125 * c_r[0] + 0.375 * c_r[1] + 0.375 * c_r[2] + 0.125 * c_r[3]
+        GO._align_mild_g1(segs_lc, None, closed=False, S=S)
+        t_j = (segs_lc[1][1] - segs_lc[1][0])
+        u_l = np.array([1.0, 0.0])
+        dot_lc = float((t_j / np.hypot(*t_j)) @ u_l)
+        self.assertGreater(dot_lc, np.cos(np.radians(0.5)), f"12-deg L-C join not G1 aligned: dot={dot_lc}")
+        mid_after = 0.125 * segs_lc[1][0] + 0.375 * segs_lc[1][1] + 0.375 * segs_lc[1][2] + 0.125 * segs_lc[1][3]
+        self.assertLessEqual(float(np.hypot(*(mid_after - mid_before))), 0.25 * S)
+
+        # 2) Non-straight C-C / A-A join at 8 deg
+        a8 = np.radians(8.0)
+        c1 = np.array([[0.0, 0.0], [3.0 * S, 1.0 * S], [7.0 * S, 0.0], [10.0 * S, 0.0]], dtype=np.float64)
+        # Note exit tangent of c1 is +x; make entry tangent of c2 tilted +8 deg
+        c2 = np.array([[10.0 * S, 0.0], [10.0 * S + 4.0 * S * np.cos(a8), 4.0 * S * np.sin(a8)], [17.0 * S, 3.0 * S], [20.0 * S, 4.0 * S]], dtype=np.float64)
+        segs_cc = [c1, c2]
+        GO._align_mild_g1(segs_cc, None, closed=False, S=S)
+        t1 = (segs_cc[0][3] - segs_cc[0][2]); t1 /= np.hypot(*t1)
+        t2 = (segs_cc[1][1] - segs_cc[1][0]); t2 /= np.hypot(*t2)
+        self.assertGreater(float(t1 @ t2), np.cos(np.radians(0.5)), f"8-deg C-C join not G1 aligned: dot={float(t1@t2)}")
+
+    def test_phase31_pair_of_sub_1_5px_micro_cubics_coalesces(self) -> None:
+        from . import global_optimizer as GO
+
+        S = 4.0
+        # Two consecutive <1.2*S micro-cubics with midpoint offset ~0.125*S (> 0.105*S) and hard exterior corners
+        p0 = np.array([0.0, 0.0])
+        p1 = np.array([0.9 * S, 0.25 * S])
+        p2 = np.array([1.7 * S, 0.70 * S])
+        c1 = np.array([p0, np.array([0.30 * S, -0.06 * S]), np.array([0.62 * S, 0.22 * S]), p1], dtype=np.float64)
+        c2 = np.array([p1, np.array([1.22 * S, 0.28 * S]), np.array([1.50 * S, 0.45 * S]), p2], dtype=np.float64)
+        c0 = np.array([[0.0, 6.0 * S], [0.0, 4.0 * S], [0.0, 2.0 * S], p0], dtype=np.float64)
+        c3 = np.array([p2, np.array([p2[0], p2[1] + 2.0 * S]), np.array([p2[0], p2[1] + 4.0 * S]), np.array([p2[0], p2[1] + 6.0 * S])], dtype=np.float64)
+        res = GO.polish_chain_g1_and_coalesce([c0, c1, c2, c3], S=S, closed=False, err=0.95)
+        self.assertEqual(len(res), 3, f"Pair of <1.5*S micro-cubics failed to coalesce: {len(res)} segs")
+
+    def test_phase31_short_cubic_emits_quad_or_line_cleanly_at_S4(self) -> None:
+        from . import svg_emit as EMIT
+
+        S = 4.0
+        # 1.2*S cubic with parallel endpoint tangents (det_r == 0 -> has_ray=False) and dev=0.065*S (>0.04*S)
+        # Wait: mild S-inflection dev=0.065*S has q1 midpoint right on chord, max err < 0.07*S
+        c = np.array([
+            [10.0 * S, 10.0 * S],
+            [10.40 * S, 10.065 * S],
+            [10.80 * S, 9.935 * S],
+            [11.20 * S, 10.00 * S],
+        ], dtype=np.float64)
+        cmd_f, end_f = EMIT.seg_rel(c, S=S, ox=0.0, oy=0.0, cur=(1000, 1000))
+        self.assertTrue(cmd_f.startswith("q") or cmd_f.startswith("l"), f"Expected 'q' or 'l' for short 1.2*S cubic, got {cmd_f}")
+        c_rev = c[::-1].copy()
+        cmd_r, _ = EMIT.seg_rel(c_rev, S=S, ox=0.0, oy=0.0, cur=end_f)
+        self.assertEqual(cmd_f[0], cmd_r[0])
+
+    def test_phase31_short_s_inflection_emits_line_reversibly(self) -> None:
+        from . import svg_emit as EMIT
+
+        S = 4.0
+        # 1.4*S S-inflection with dev_max = 0.20*S -> actual curve-to-chord max error ~0.0577*S <= 0.072*S
+        c_s = np.array([
+            [10.0 * S, 10.0 * S],
+            [(10.0 + 1.4 / 3.0) * S, 10.20 * S],
+            [(10.0 + 2.8 / 3.0) * S, 9.80 * S],
+            [11.4 * S, 10.0 * S],
+        ], dtype=np.float64)
+        cmd_f, end_f = EMIT.seg_rel(c_s, S=S, ox=0.0, oy=0.0, cur=(1000, 1000))
+        self.assertTrue(cmd_f.startswith("l"), f"Expected 'l' for flat-curve S-inflection at S=4, got {cmd_f}")
+        cmd_r, _ = EMIT.seg_rel(c_s[::-1].copy(), S=S, ox=0.0, oy=0.0, cur=end_f)
+        self.assertTrue(cmd_r.startswith("l"), f"Reversed S-inflection did not emit 'l': {cmd_r}")
+        c_s1 = c_s / S
+        cmd_s1, _ = EMIT.seg_rel(c_s1, S=1.0, ox=0.0, oy=0.0, cur=(1000, 1000), line_tol=0.12, arc_tol=0.18, quad_tol=0.22)
+        self.assertTrue(cmd_s1.startswith("c"), f"S=1.0 path changed unexpectedly: {cmd_s1}")
+
+    def test_phase31_S1_monochrome_unchanged(self) -> None:
+        from . import svg_emit as EMIT
+
+        # S=1.0 path must stay 100% invariant (exact quadratic elevated to cubic -> 'q')
+        c_q = np.array([[0.0, 0.0], [2.0, 0.0], [3.0, 1.0], [3.0, 3.0]], dtype=np.float64)
+        cmd, end = EMIT.seg_rel(c_q, S=1.0, ox=0.0, oy=0.0, cur=(0, 0), line_tol=0.12, arc_tol=0.18, quad_tol=0.22)
+        self.assertEqual(end, (300, 300))
+        self.assertEqual(cmd, "q3 0 3 3")
+        c_l = np.array([[0.0, 0.0], [1.0, 0.02], [2.0, 0.02], [3.0, 0.0]], dtype=np.float64)
+        cmd_l, _ = EMIT.seg_rel(c_l, S=1.0, ox=0.0, oy=0.0, cur=(0, 0), line_tol=0.12, arc_tol=0.18, quad_tol=0.22)
+        self.assertEqual(cmd_l, "l3 0")
+
+    def test_phase32_cross_icon_near_dup_under_500px_merges(self) -> None:
+        from . import build_planar as BP
+
+        # Under <200 1x-px (180*16=2880 < 3200), cross-icon purple #69286e merges into #512d66 (578*16=9248),
+        # whereas at 480 1x-px (7680 >= 3200), #69286e stays separate to preserve share_dE>5.
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'
+            '<g id="icon-01"><path fill="#512d66" d="M0 0"/></g>'
+            '<g id="icon-02"><path fill="#69286e" d="M0 0"/></g>'
+            '<g id="icon-03"><path fill="#ff780e" d="M0 0"/></g>'
+            '<g id="icon-04"><path fill="#8b44ad" d="M0 0"/></g>'
+            '</svg>'
+        )
+        regions_small = [
+            ("#ff780e", 80000),
+            ("#8b44ad", 50000),
+            ("#512d66", 9248),   # 578 * 16
+            ("#69286e", 2880),   # 180 * 16 (< 200 1x-px)
+        ]
+        _, cmap_small = BP.consolidate_colors_lab(svg, regions_small, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap_small["#69286e"], "#512d66", f"Cross-icon <200px purple #69286e failed to merge: {cmap_small}")
+
+        regions_480 = [
+            ("#ff780e", 80000),
+            ("#8b44ad", 50000),
+            ("#512d66", 9248),   # 578 * 16
+            ("#69286e", 7680),   # 480 * 16 (>= 200 1x-px distinct fill)
+        ]
+        _, cmap_480 = BP.consolidate_colors_lab(svg, regions_480, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap_480["#69286e"], "#69286e", f"Distinct 480px purple #69286e was over-merged: {cmap_480}")
+
+    def test_phase32_tiny_single_icon_speck_merges_while_highlight_and_accent_preserved(self) -> None:
+        from . import build_planar as BP
+
+        # #ffe99e (5px, 1 icon) pale/neutral speck merges into #f9dbb2 (5346px),
+        # while multi-icon highlight #c48fdc (6 icons) and distinct vivid teal accent #48a895 stay separate.
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'
+            '<g id="icon-01"><path fill="#f9dbb2" d="M0 0"/><path fill="#ffe99e" d="M1 0"/>'
+            '<path fill="none" stroke="SEAM:#f9dbb2:#ffe99e" stroke-width="2" d="M0 0 L1 0"/></g>'
+            '<g id="icon-02"><path fill="#b667d1" d="M0 0"/><path fill="#c48fdc" d="M1 0"/></g>'
+            '<g id="icon-03"><path fill="#c48fdc" d="M0 0"/><path fill="#70904d" d="M1 0"/></g>'
+            '<g id="icon-04"><path fill="#c48fdc" d="M0 0"/><path fill="#48a895" d="M1 0"/></g>'
+            '<g id="icon-05"><path fill="#c48fdc" d="M0 0"/></g>'
+            '<g id="icon-06"><path fill="#c48fdc" d="M0 0"/></g>'
+            '<g id="icon-07"><path fill="#c48fdc" d="M0 0"/></g>'
+            '</svg>'
+        )
+        regions = [
+            ("#f9dbb2", 85536),  # 5346 * 16
+            ("#70904d", 32000),
+            ("#b667d1", 18352),
+            ("#c48fdc", 4688),   # 293 * 16 across 6 icons -> real highlight
+            ("#48a895", 1968),   # 123 * 16 vivid distinct teal accent
+            ("#ffe99e", 80),     # 5 * 16 tiny speck
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#ffe99e"], "#f9dbb2", f"Tiny 5px speck #ffe99e stayed unmerged: {cmap}")
+        self.assertEqual(cmap["#c48fdc"], "#c48fdc", f"Multi-icon highlight #c48fdc was wrongly swallowed: {cmap}")
+        self.assertEqual(cmap["#48a895"], "#48a895", f"Vivid distinct accent #48a895 was wrongly swallowed: {cmap}")
+
+    def test_phase32_bright_eye_iris_preserved(self) -> None:
+        from . import build_planar as BP
+
+        # Bright yellow eye iris #ffda84 (L=88.4 >= 82.0, a_r=5600, ic_r=2) shares a seam with
+        # golden fill #ffcf6e (a_m=60000) and sits alongside #ffd048 (a_m=45000) & non-seam #fcd275 (a_m=6500).
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'
+            '<g id="icon-01"><path fill="#ffcf6e" d="M0 0"/><path fill="#ffda84" d="M1 0"/>'
+            '<path fill="none" stroke="SEAM:#ffcf6e:#ffda84" stroke-width="2" d="M0 0 L1 0"/></g>'
+            '<g id="icon-02"><path fill="#ffd048" d="M0 0"/><path fill="#ffda84" d="M1 0"/></g>'
+            '<g id="icon-03"><path fill="#fcd275" d="M0 0"/><path fill="#180a10" d="M1 0"/></g>'
+            '<g id="icon-04"><path fill="#8b44ad" d="M0 0"/><path fill="#ffcf6e" d="M1 0"/></g>'
+            '</svg>'
+        )
+        regions = [
+            ("#ffcf6e", 60000),
+            ("#ffd048", 45000),
+            ("#180a10", 30000),
+            ("#8b44ad", 20000),
+            ("#fcd275", 6500),
+            ("#ffda84", 5600),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#ffda84"], "#ffda84", f"Bright eye iris #ffda84 wrongly collapsed: {cmap}")
+
 
 if __name__ == "__main__":
     unittest.main()

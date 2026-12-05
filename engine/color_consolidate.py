@@ -346,7 +346,7 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
         best = None
         multi_small_ok = (ic_r <= 3) or (a_r < 9200 and (a_r / max(ic_r, 1)) < 2600)
         if float(rgb_i.min()) < 250.0 and multi_small_ok:
-            if is_dark_r and L_r >= 10.0 and a_r < 16000 and ic_r <= 3:
+            if is_dark_r and L_r >= 7.5 and a_r < 16000 and ic_r <= 3:
                 dark_seam = {rep_map.get(nb, nb) for nb in rep_seam_adj.get(r, ())}
                 for rl, r_rgb, rch, rhue, rh, a_m, _ic_m in final_reps:
                     if float(rl[0]) >= 22.0 or float(rl[0]) < 6.0 or rch < 10.0 or a_m < max(a_r * 1.25, 2000):
@@ -354,10 +354,17 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                     shares_dk = (rh in dark_seam)
                     d_rgb = float(np.linalg.norm(rgb_i - r_rgb))
                     dL = abs(L_r - float(rl[0]))
+                    dh_dk = abs((h_r - rhue + 180.0) % 360.0 - 180.0)
                     d94 = float(PAL.delta_e94(li, rl))
-                    if a_r < 1600 and ic_r <= 2 and a_m >= max(a_r * 5.0, 5000):
-                        if d94 < 10.5 and d_rgb < 34.0 and dL <= 8.0 and (best is None or d94 < best[0]):
+                    if a_r < 2600 and ic_r <= 2 and a_m >= max(a_r * 5.0, 5000):
+                        ok_dk_tiny = (
+                            (L_r >= 10.0 and d94 < 10.5 and d_rgb < 34.0 and dL <= 8.0)
+                            or (d94 < 8.5 and d_rgb < 34.0 and dL <= 8.5 and dh_dk <= 6.0)
+                        )
+                        if ok_dk_tiny and (best is None or d94 < best[0]):
                             best = (d94, rh)
+                        continue
+                    if L_r < 10.0:
                         continue
                     if shares_dk:
                         continue
@@ -371,13 +378,15 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                     if d94 < max_94 and d_rgb < 23.0 and dL <= max_dL and (best is None or d94 < best[0]):
                         best = (d94, rh)
             elif (not is_dark_r) and a_r < 28000:
-                min_master_a = max(a_r * 1.35, 600 if a_r < 1200 else 2000)
+                min_master_a = max(a_r * 1.12, 600 if a_r < 1200 else 2000)
                 seam_mapped = {rep_map.get(nb, nb) for nb in rep_seam_adj.get(r, ())}
                 for rl, r_rgb, rch, rhue, rh, a_m, _ic_m in final_reps:
                     if float(rl[0]) < 18.0 or a_m < min_master_a:
                         continue
                     if float(r_rgb.min()) >= 250.0 and ch_r >= 7.0:
                         continue
+                    shares_s = (rh in seam_mapped)
+                    co = any(rep_map.get(nb, nb) == rh for nb in rep_same_icon_adj.get(r, ()))
                     is_cream_s2 = (min(L_r, float(rl[0])) >= 86.0) and (max(ch_r, rch) < 19.0)
                     is_grey_s2 = (max(ch_r, rch) < 12.0)
                     tiny_neutral_micro = (
@@ -386,10 +395,9 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                         and (rh not in seam_mapped)
                         and float(np.linalg.norm(rgb_i - r_rgb)) < 26.0
                     )
-                    if (not is_cream_s2) and (not is_grey_s2) and (not tiny_neutral_micro) and (ch_r < 9.0) != (rch < 9.0) and max(ch_r, rch) > 13.0:
+                    tiny_pale_speck = (a_r < 800 and ic_r == 1 and a_m >= max(8.0 * a_r, 6000) and (ch_r < 22.0 or L_r >= 82.0))
+                    if (not is_cream_s2) and (not is_grey_s2) and (not tiny_neutral_micro) and (not tiny_pale_speck) and (ch_r < 9.0) != (rch < 9.0) and max(ch_r, rch) > 13.0:
                         continue
-                    shares_s = (rh in seam_mapped)
-                    co = any(rep_map.get(nb, nb) == rh for nb in rep_same_icon_adj.get(r, ()))
                     d_rgb = float(np.linalg.norm(rgb_i - r_rgb))
                     dL = abs(L_r - float(rl[0]))
                     dh = abs((h_r - rhue + 180.0) % 360.0 - 180.0)
@@ -398,8 +406,15 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                     if a_r >= 8000 and not is_cream_s2:
                         if not ((not shares_s) and (not co) and a_m >= 6.0 * a_r and d94 < 5.65 and dh <= 5.5 and dL <= 4.5):
                             continue
+                    not_hl = not (L_r >= 88.0 and float(rl[0]) < 72.0)
+                    # Rule C: ultra-tiny single-icon pale/low-chroma specks (< 50 1x-px)
+                    if tiny_pale_speck and L_r >= 22.0 and not_hl and d94 < 15.2 and d_rgb < 58.0 and dL <= 9.5 and max(ch_r, rch) < 42.0:
+                        if best is None or d94 < best[0]:
+                            best = (d94, rh)
+                        continue
                     if shares_s:
-                        not_hl = not (L_r >= 88.0 and float(rl[0]) < 72.0)
+                        if a_m < max(a_r * 1.35, 600 if a_r < 1200 else 2000):
+                            continue
                         if a_r < 1000 and L_r >= 22.0 and not_hl and a_m >= 4.0 * a_r and d94 < 14.5 and d_rgb < 48.0:
                             if best is None or d94 < best[0]:
                                 best = (d94, rh)
@@ -407,10 +422,22 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                             if d94 < 11.8 and d_rgb < 55.0 and dL <= 8.5 and ((max(ch_r, rch) < 15.0) or dh <= 18.0) and (max(ch_r, rch) < 28.0 or ch_ratio >= 0.58):
                                 if best is None or d94 < best[0]:
                                     best = (d94, rh)
+                        elif 1950 <= a_r < 7600 and ic_r <= 3 and 22.0 <= L_r < 82.0 and not_hl and a_m >= max(6.0 * a_r, 20000):
+                            if d94 < 8.0 and d_rgb < 36.0 and dL <= 3.5 and ((min(ch_r, rch) < 12.0) or dh <= 7.0) and ch_ratio >= 0.62:
+                                if best is None or d94 < best[0]:
+                                    best = (d94, rh)
                         elif (ic_r >= 4 and a_r < 7600 and (a_r / ic_r) < 1600) and L_r >= 22.0 and not_hl:
                             if d94 < 10.2 and d_rgb < 44.0 and (max(ch_r, rch) < 15.0 or dh <= 22.0) and ch_ratio >= 0.56:
                                 if best is None or d94 < best[0]:
                                     best = (d94, rh)
+                        continue
+                    # Rule A: cross-icon near-duplicate under 200 1x-px with stronger major area
+                    if (not co) and a_r < 3200 and ic_r <= 2 and L_r < 82.0 and a_m >= max(a_r * 1.35, 2000):
+                        if d94 < 6.4 and d_rgb < 28.0 and dL <= 3.5 and (min(ch_r, rch) < 12.0 or dh <= 10.0):
+                            if best is None or d94 < best[0]:
+                                best = (d94, rh)
+                            continue
+                    if a_m < max(a_r * 1.35, 600 if a_r < 1200 else 2000):
                         continue
                     hue_ok_tiny = (min(ch_r, rch) < 14.0) or (dh <= 26.0) or (d_rgb < 28.0 and dh <= 32.0)
                     ch_ok = (max(ch_r, rch) < 38.0) or (ch_ratio >= 0.74)

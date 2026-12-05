@@ -878,3 +878,502 @@ def snap_icon_bilateral_symmetry(chains, pal_rgb, S=4.0, p95_tol=0.30, max_tol=0
                     Q_out[-1] = v_sym[ev_j]
                 cj['pts'] = Q_out
     return chains
+
+
+def _fit_circle_geom(pts: np.ndarray) -> tuple[float, float, float]:
+    """Kasa algebraic circle initialization followed by 8 geometric Gauss-Newton steps."""
+    P = np.asarray(pts, dtype=np.float64)
+    xm = float(P[:, 0].mean())
+    ym = float(P[:, 1].mean())
+    u = P[:, 0] - xm
+    v = P[:, 1] - ym
+    A = np.column_stack([2.0 * u, 2.0 * v, np.ones(len(P), dtype=np.float64)])
+    b = u * u + v * v
+    sol, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
+    cx = float(sol[0]) + xm
+    cy = float(sol[1]) + ym
+    x, y = P[:, 0], P[:, 1]
+    R = 1.0
+    for _ in range(8):
+        dx = x - cx
+        dy = y - cy
+        d = np.hypot(dx, dy)
+        R = float(d.mean())
+        dn = np.maximum(d, 1e-9)
+        cx = float((x - R * dx / dn).mean())
+        cy = float((y - R * dy / dn).mean())
+    return cx, cy, R
+
+
+def _circle_arc_to_cubics(
+    p0: np.ndarray,
+    p3: np.ndarray,
+    cen: np.ndarray,
+    R: float,
+    sgn: float,
+    span: float,
+) -> list[np.ndarray]:
+    """Split a circular arc into equal <=75.6 deg exact tangent-matched cubics
+    with lexicographic canonicalization so forward and reversed borders stay bit-identical."""
+    p0_a = np.asarray(p0, dtype=np.float64)
+    p3_a = np.asarray(p3, dtype=np.float64)
+    flip = (round(float(p3_a[0]), 6), round(float(p3_a[1]), 6)) < (round(float(p0_a[0]), 6), round(float(p0_a[1]), 6))
+    qa_pt, qb_pt, s_eff = (p3_a, p0_a, -sgn) if flip else (p0_a, p3_a, sgn)
+    k = max(1, int(math.ceil(span / (0.42 * math.pi))))
+    dth = span / float(k)
+    a0 = math.atan2(float(qa_pt[1] - cen[1]), float(qa_pt[0] - cen[0]))
+    pts_sub = [qa_pt]
+    for j in range(1, k):
+        th = a0 + s_eff * float(j) * dth
+        pts_sub.append(np.array([cen[0] + R * math.cos(th), cen[1] + R * math.sin(th)], dtype=np.float64))
+    pts_sub.append(qb_pt)
+    h = (4.0 / 3.0) * math.tan(0.25 * dth) * R
+    segs = []
+    for j in range(k):
+        sa, sb = pts_sub[j], pts_sub[j + 1]
+        va = sa - cen
+        vb = sb - cen
+        na = max(float(np.hypot(va[0], va[1])), 1e-9)
+        nb = max(float(np.hypot(vb[0], vb[1])), 1e-9)
+        r0 = va / na
+        r1 = vb / nb
+        t0 = np.array([-s_eff * r0[1], s_eff * r0[0]], dtype=np.float64)
+        t1 = np.array([-s_eff * r1[1], s_eff * r1[0]], dtype=np.float64)
+        segs.append(np.array([sa, sa + h * t0, sb - h * t1, sb], dtype=np.float64))
+    if flip:
+        segs = [c[::-1].copy() for c in segs[::-1]]
+    return segs
+
+
+def align_cocircular_tjunctions(
+    chains,
+    starts,
+    bg_starts,
+    ends,
+    S: float = 4.0,
+    skip_chains=None,
+) -> dict[int, list[np.ndarray]]:
+    """Detect closed multi-chain loops formed by radial T-junction spokes along a shared circle
+    (e.g. swirl lollipop inner border), project junction vertices identically across all incident
+    chains, and emit exact circular arc cubics for every arc chain on the loop."""
+    circ_overrides: dict[int, list[np.ndarray]] = {}
+    if S < 2.0 or not chains:
+        return circ_overrides
+    skip = set(skip_chains or ())
+
+    # Incident lookup across ALL open chains so stem spokes stay 100% watertight at projected junctions
+    v_inc = defaultdict(list)
+    v_pos = {}
+    for ci, c in enumerate(chains):
+        pts_c = np.asarray(c['pts'], dtype=np.float64)
+        if c['closed'] or len(pts_c) < 2:
+            continue
+        sv, ev = c['v'][0], c['v'][-1]
+        v_inc[sv].append((ci, False))
+        v_inc[ev].append((ci, True))
+        v_pos.setdefault(sv, pts_c[0].copy())
+        v_pos.setdefault(ev, pts_c[-1].copy())
+
+    def _walk_copy(pool_dict):
+        pool = {v: list(lst) for v, lst in pool_dict.items() if lst}
+        loops = []
+        while any(pool.values()):
+            k = next(kk for kk, vv in pool.items() if vv)
+            first = pool[k].pop()
+            loop = [first]
+            cur = ends[first]
+            guard = 0
+            while cur != k and pool.get(cur) and guard < 100000:
+                nxt = pool[cur].pop()
+                loop.append(nxt)
+                cur = ends[nxt]
+                guard += 1
+            if cur == k and len(loop) >= 2:
+                loops.append(loop)
+        return loops
+
+    cand_loops = []
+    if bg_starts:
+        cand_loops.extend(_walk_copy(bg_starts))
+    for l in sorted(starts):
+        cand_loops.extend(_walk_copy(starts[l]))
+
+    pinned_v = set()
+    for loop in cand_loops:
+        if len(loop) < 2:
+            continue
+        c_ids = [ci for ci, _ in loop]
+        if len(set(c_ids)) != len(c_ids):
+            continue
+        if any(ci in skip or ci in circ_overrides or chains[ci]['closed'] for ci in c_ids):
+            continue
+        loop_vs = []
+        pts_chunks = []
+        per_tot = 0.0
+        for ci, rev in loop:
+            arr = np.asarray(chains[ci]['pts'], dtype=np.float64)
+            ori = arr[::-1] if rev else arr
+            if len(ori) < 2:
+                per_tot = 0.0
+                break
+            per_tot += float(np.hypot(*np.diff(ori, axis=0).T).sum())
+            pts_chunks.append(ori[:-1])
+            loop_vs.append(chains[ci]['v'][-1] if rev else chains[ci]['v'][0])
+        if per_tot < 36.0 * S or not pts_chunks:
+            continue
+        if any(v_id in pinned_v for v_id in loop_vs):
+            continue
+
+        P_loop = np.vstack(pts_chunks)
+        if len(P_loop) < 20:
+            continue
+        cx, cy, R = _fit_circle_geom(P_loop)
+        if not (6.0 * S <= R <= 180.0 * S):
+            continue
+        cen = np.array([cx, cy], dtype=np.float64)
+        rad_vecs = P_loop - cen
+        errs = np.abs(np.hypot(rad_vecs[:, 0], rad_vecs[:, 1]) - R)
+        if float(np.percentile(errs, 95)) > 0.20 * S or float(errs.max()) > 0.45 * S:
+            continue
+
+        # Monotonic angular progression around center totaling 2*pi
+        angs = np.arctan2(rad_vecs[:, 1], rad_vecs[:, 0])
+        da = (np.diff(np.append(angs, angs[0])) + math.pi) % (2.0 * math.pi) - math.pi
+        tot_ang = float(da.sum())
+        if abs(abs(tot_ang) - 2.0 * math.pi) > 0.16:
+            continue
+        sgn_loop = 1.0 if tot_ang > 0.0 else -1.0
+        if float((-sgn_loop * da).max()) > 0.28 or float((sgn_loop * da >= -0.02).mean()) < 0.85:
+            continue
+
+        # Verify chain tangents align with circle tangents using ~4 1x-px chords (ignores 4x staircase steps)
+        tan_errs = []
+        for ci, rev in loop:
+            arr = np.asarray(chains[ci]['pts'], dtype=np.float64)
+            if len(arr) >= 6 and float(np.hypot(*(arr[-1] - arr[0]))) >= 4.0 * S:
+                step_t = max(4, min(int(round(4.0 * S)), (len(arr) - 1) // 2))
+                sample_starts = (
+                    (0, max(0, len(arr) // 2 - step_t // 2), len(arr) - 1 - step_t)
+                    if len(arr) > 2 * step_t
+                    else (0,)
+                )
+                for idx_s in sample_starts:
+                    j_e = (len(arr) - 1) if len(arr) <= 2 * step_t else min(len(arr) - 1, idx_s + step_t)
+                    dv = arr[j_e] - arr[idx_s]
+                    nv = float(np.hypot(dv[0], dv[1]))
+                    if nv > 1e-6:
+                        u_loc = dv / nv
+                        if rev:
+                            u_loc = -u_loc
+                        pm = 0.5 * (arr[idx_s] + arr[j_e]) - cen
+                        nm = float(np.hypot(pm[0], pm[1]))
+                        if nm > 1e-6:
+                            tc = np.array([-sgn_loop * pm[1] / nm, sgn_loop * pm[0] / nm])
+                            dot_t = max(-1.0, min(1.0, float(u_loc @ tc)))
+                            tan_errs.append(math.degrees(math.acos(dot_t)))
+        if tan_errs and float(np.percentile(tan_errs, 90)) > 18.0:
+            continue
+
+        # Check projected junction displacement
+        v_new = {}
+        shift_ok = True
+        for v_id in loop_vs:
+            pv = v_pos[v_id]
+            dv = pv - cen
+            dn = float(np.hypot(dv[0], dv[1]))
+            if dn < 1e-6:
+                shift_ok = False
+                break
+            p_proj = cen + R * (dv / dn)
+            if float(np.hypot(*(p_proj - pv))) > 0.45 * S:
+                shift_ok = False
+                break
+            v_new[v_id] = p_proj
+        if not shift_ok:
+            continue
+
+        # Apply exact watertight vertex projection to every chain incident to `v_new`
+        loop_set = set(c_ids)
+        for v_id, p_proj in v_new.items():
+            pinned_v.add(v_id)
+            old_pt = v_pos[v_id]
+            delta = p_proj - old_pt
+            v_pos[v_id] = p_proj
+            for ci_i, at_end in v_inc.get(v_id, ()):
+                pts_i = np.asarray(chains[ci_i]['pts'], dtype=np.float64).copy()
+                if at_end:
+                    pts_i[-1] = p_proj
+                    if ci_i not in loop_set and len(pts_i) >= 4:
+                        for w_idx, w_val in ((2, 0.55), (3, 0.25)):
+                            if len(pts_i) > w_idx:
+                                pts_i[-w_idx] += w_val * delta
+                else:
+                    pts_i[0] = p_proj
+                    if ci_i not in loop_set and len(pts_i) >= 4:
+                        for w_idx, w_val in ((1, 0.55), (2, 0.25)):
+                            if len(pts_i) > w_idx + 1:
+                                pts_i[w_idx] += w_val * delta
+                chains[ci_i]['pts'] = pts_i
+
+        # Build exact circular arc cubics for each chain on the loop
+        for ci, rev in loop:
+            pts_c = np.asarray(chains[ci]['pts'], dtype=np.float64)
+            p_start = pts_c[0]
+            p_end = pts_c[-1]
+            a_s = math.atan2(float(p_start[1] - cy), float(p_start[0] - cx))
+            a_e = math.atan2(float(p_end[1] - cy), float(p_end[0] - cx))
+            sgn_c = -sgn_loop if rev else sgn_loop
+            span_c = (sgn_c * (a_e - a_s)) % (2.0 * math.pi)
+            if span_c < 1e-4:
+                continue
+            segs_c = _circle_arc_to_cubics(p_start, p_end, cen, R, sgn_c, span_c)
+            circ_overrides[ci] = segs_c
+
+    return circ_overrides
+
+
+def _seed_circle_ransac(P: np.ndarray, closed: bool, S: float, tol_r: float = 0.55):
+    """Deterministic 3-point sliding-chord circumcircle seeding + 3-step IRLS geometric refinement."""
+    N = len(P)
+    min_inl = max(18, int(0.42 * N))
+    best = None  # (inlier_count, cx, cy, R)
+    strides = (max(4, N // 8), max(4, N // 6), max(4, N // 4))
+    t_px = tol_r * S
+    for s_step in strides:
+        if (not closed) and 2 * s_step >= N:
+            continue
+        limit = N if closed else (N - 2 * s_step)
+        n_starts = min(16, limit)
+        if n_starts <= 0:
+            continue
+        starts_i = np.linspace(0, limit - 1, n_starts).round().astype(int)
+        for i in starts_i:
+            j = (int(i) + s_step) % N
+            k = (int(i) + 2 * s_step) % N
+            ax, ay = float(P[int(i), 0]), float(P[int(i), 1])
+            bx, by = float(P[j, 0]), float(P[j, 1])
+            cx_p, cy_p = float(P[k, 0]), float(P[k, 1])
+            d_det = 2.0 * (ax * (by - cy_p) + bx * (cy_p - ay) + cx_p * (ay - by))
+            if abs(d_det) < 1e-5:
+                continue
+            a2 = ax * ax + ay * ay
+            b2 = bx * bx + by * by
+            c2 = cx_p * cx_p + cy_p * cy_p
+            ux = (a2 * (by - cy_p) + b2 * (cy_p - ay) + c2 * (ay - by)) / d_det
+            uy = (a2 * (cx_p - bx) + b2 * (ax - cx_p) + c2 * (bx - ax)) / d_det
+            R = math.hypot(ax - ux, ay - uy)
+            if not (7.5 * S <= R <= 185.0 * S):
+                continue
+            cnt = int((np.abs(np.hypot(P[:, 0] - ux, P[:, 1] - uy) - R) <= t_px).sum())
+            if cnt >= min_inl and (best is None or cnt > best[0]):
+                best = (cnt, ux, uy, R)
+    if best is None:
+        return None
+    _, cx, cy, R = best
+    for tol_k in (0.50 * S, 0.42 * S, 0.38 * S):
+        errs = np.abs(np.hypot(P[:, 0] - cx, P[:, 1] - cy) - R)
+        inliers = errs <= tol_k
+        if int(inliers.sum()) < min_inl:
+            return None
+        cx, cy, R = _fit_circle_geom(P[inliers])
+    if not (8.0 * S <= R <= 180.0 * S):
+        return None
+    return cx, cy, R
+
+
+def split_partial_circular_arc_loop(pts: np.ndarray, S: float = 4.0):
+    """Detect a dominant (>=180 deg) circular head inside a closed non-primitive loop
+    (such as a lollipop outer outline with a stick/handle), returning `(arc_segs, Q_rem_pts)`
+    or `None` when the loop is non-circular."""
+    if S < 2.0:
+        return None
+    P = np.asarray(pts, dtype=np.float64)
+    if len(P) >= 3 and float(np.hypot(*(P[-1] - P[0]))) < 1e-6:
+        P = P[:-1]
+    N = len(P)
+    if N < 30:
+        return None
+    per = float(np.hypot(*np.diff(np.vstack([P, P[:1]]), axis=0).T).sum())
+    if per < 55.0 * S:
+        return None
+
+    seeded = _seed_circle_ransac(P, closed=True, S=S, tol_r=0.55)
+    if seeded is None:
+        return None
+    cx, cy, R = seeded
+    cen = np.array([cx, cy], dtype=np.float64)
+    errs = np.abs(np.hypot(P[:, 0] - cx, P[:, 1] - cy) - R)
+    inl = errs <= 0.38 * S
+    if int(inl.sum()) >= N - 5:
+        return None
+
+    # Find longest contiguous cyclic True run
+    inl2 = np.concatenate([inl, inl])
+    best_len = 0
+    best_start = 0
+    cur_len = 0
+    for idx in range(2 * N):
+        if inl2[idx]:
+            cur_len += 1
+            if cur_len > best_len and cur_len <= N:
+                best_len = cur_len
+                best_start = idx - cur_len + 1
+        else:
+            cur_len = 0
+    best_start %= N
+    if best_len < max(18, int(0.45 * N)) or best_len > N - 6:
+        return None
+
+    # Trim 1 boundary sample on each end for crisp corner transition
+    trim = 1 if best_len >= 24 else 0
+    a_idx = (best_start + trim) % N
+    arc_n = best_len - 2 * trim
+    if arc_n < 16:
+        return None
+    b_idx = (a_idx + arc_n - 1) % N
+
+    arc_ids = [(a_idx + k) % N for k in range(arc_n)]
+    rem_n = N - arc_n + 2
+    rem_ids = [(b_idx + k) % N for k in range(rem_n)]
+    Q_arc = P[arc_ids]
+    Q_rem = P[rem_ids].copy()
+
+    arc_errs = np.abs(np.hypot(Q_arc[:, 0] - cx, Q_arc[:, 1] - cy) - R)
+    if float(np.percentile(arc_errs, 95)) > 0.22 * S or float(arc_errs.max()) > 0.38 * S:
+        return None
+    rem_errs = np.abs(np.hypot(Q_rem[:, 0] - cx, Q_rem[:, 1] - cy) - R)
+    if float(rem_errs.max()) < 1.5 * S:
+        return None
+
+    rad_arc = Q_arc - cen
+    angs = np.arctan2(rad_arc[:, 1], rad_arc[:, 0])
+    da = (np.diff(angs) + math.pi) % (2.0 * math.pi) - math.pi
+    tot_ang = float(da.sum())
+    span = abs(tot_ang)
+    if not (math.radians(180.0) <= span <= math.radians(352.0)):
+        return None
+    sgn = 1.0 if tot_ang > 0.0 else -1.0
+    if float((-sgn * da).max()) > 0.22:
+        return None
+
+    # Verify tangent alignment along the circular arc
+    tan_errs = []
+    step_t = max(4, min(int(round(4.0 * S)), len(Q_arc) // 4))
+    for idx_s in range(0, len(Q_arc) - step_t, max(2, len(Q_arc) // 16)):
+        dv = Q_arc[idx_s + step_t] - Q_arc[idx_s]
+        nv = float(np.hypot(dv[0], dv[1]))
+        if nv > 1e-6:
+            pm = 0.5 * (Q_arc[idx_s] + Q_arc[idx_s + step_t]) - cen
+            nm = max(float(np.hypot(pm[0], pm[1])), 1e-9)
+            tc = np.array([-sgn * pm[1] / nm, sgn * pm[0] / nm])
+            tan_errs.append(math.degrees(math.acos(max(-1.0, min(1.0, float((dv / nv) @ tc))))))
+    if tan_errs and float(np.percentile(tan_errs, 90)) > 16.0:
+        return None
+
+    v0 = Q_arc[0] - cen
+    v1 = Q_arc[-1] - cen
+    p_arc0 = cen + R * (v0 / max(float(np.hypot(v0[0], v0[1])), 1e-9))
+    p_arc1 = cen + R * (v1 / max(float(np.hypot(v1[0], v1[1])), 1e-9))
+    a_s = math.atan2(float(p_arc0[1] - cy), float(p_arc0[0] - cx))
+    a_e = math.atan2(float(p_arc1[1] - cy), float(p_arc1[0] - cx))
+    span_proj = (sgn * (a_e - a_s)) % (2.0 * math.pi)
+    if span_proj < math.radians(175.0):
+        return None
+    arc_segs = _circle_arc_to_cubics(p_arc0, p_arc1, cen, R, sgn, span_proj)
+    Q_rem[0] = p_arc1
+    Q_rem[-1] = p_arc0
+    return arc_segs, Q_rem
+
+
+def split_partial_circular_arc_open(pts: np.ndarray, S: float = 4.0):
+    """Detect a dominant (>=180 deg) circular arc span inside an open exterior polyline,
+    preserving both endpoints 100% FIXED and returning `(prefix_pts, arc_segs, suffix_pts)` or None."""
+    if S < 2.0:
+        return None
+    P = np.asarray(pts, dtype=np.float64)
+    N = len(P)
+    if N < 30:
+        return None
+    per = float(np.hypot(*np.diff(P, axis=0).T).sum())
+    if per < 55.0 * S:
+        return None
+
+    seeded = _seed_circle_ransac(P, closed=False, S=S, tol_r=0.55)
+    if seeded is None:
+        return None
+    cx, cy, R = seeded
+    cen = np.array([cx, cy], dtype=np.float64)
+    errs = np.abs(np.hypot(P[:, 0] - cx, P[:, 1] - cy) - R)
+    inl = errs <= 0.38 * S
+
+    best_len = 0
+    best_start = 0
+    cur_len = 0
+    for idx in range(N):
+        if inl[idx]:
+            cur_len += 1
+            if cur_len > best_len:
+                best_len = cur_len
+                best_start = idx - cur_len + 1
+        else:
+            cur_len = 0
+    if best_len < max(18, int(0.45 * N)):
+        return None
+
+    # Keep endpoints of the open chain strictly untouched when they don't already sit right on the circle
+    a_idx = best_start + (1 if best_len >= 24 else 0)
+    b_idx = best_start + best_len - 1 - (1 if best_len >= 24 else 0)
+    if a_idx == 0 and float(errs[0]) > 0.12 * S:
+        a_idx = 1
+    if b_idx == N - 1 and float(errs[-1]) > 0.12 * S:
+        b_idx = N - 2
+    if b_idx - a_idx + 1 < 16:
+        return None
+
+    Q_arc = P[a_idx:b_idx + 1]
+    arc_errs = np.abs(np.hypot(Q_arc[:, 0] - cx, Q_arc[:, 1] - cy) - R)
+    if float(np.percentile(arc_errs, 95)) > 0.22 * S or float(arc_errs.max()) > 0.38 * S:
+        return None
+
+    rad_arc = Q_arc - cen
+    angs = np.arctan2(rad_arc[:, 1], rad_arc[:, 0])
+    da = (np.diff(angs) + math.pi) % (2.0 * math.pi) - math.pi
+    tot_ang = float(da.sum())
+    span = abs(tot_ang)
+    if not (math.radians(180.0) <= span <= math.radians(352.0)):
+        return None
+    sgn = 1.0 if tot_ang > 0.0 else -1.0
+    if float((-sgn * da).max()) > 0.22:
+        return None
+
+    tan_errs = []
+    step_t = max(4, min(int(round(4.0 * S)), len(Q_arc) // 4))
+    for idx_s in range(0, len(Q_arc) - step_t, max(2, len(Q_arc) // 16)):
+        dv = Q_arc[idx_s + step_t] - Q_arc[idx_s]
+        nv = float(np.hypot(dv[0], dv[1]))
+        if nv > 1e-6:
+            pm = 0.5 * (Q_arc[idx_s] + Q_arc[idx_s + step_t]) - cen
+            nm = max(float(np.hypot(pm[0], pm[1])), 1e-9)
+            tc = np.array([-sgn * pm[1] / nm, sgn * pm[0] / nm])
+            tan_errs.append(math.degrees(math.acos(max(-1.0, min(1.0, float((dv / nv) @ tc))))))
+    if tan_errs and float(np.percentile(tan_errs, 90)) > 16.0:
+        return None
+
+    p_arc0 = P[0].copy() if a_idx == 0 else (cen + R * ((Q_arc[0] - cen) / max(float(np.hypot(*(Q_arc[0] - cen))), 1e-9)))
+    p_arc1 = P[-1].copy() if b_idx == N - 1 else (cen + R * ((Q_arc[-1] - cen) / max(float(np.hypot(*(Q_arc[-1] - cen))), 1e-9)))
+    a_s = math.atan2(float(p_arc0[1] - cy), float(p_arc0[0] - cx))
+    a_e = math.atan2(float(p_arc1[1] - cy), float(p_arc1[0] - cx))
+    span_proj = (sgn * (a_e - a_s)) % (2.0 * math.pi)
+    if span_proj < math.radians(175.0):
+        return None
+
+    arc_segs = _circle_arc_to_cubics(p_arc0, p_arc1, cen, R, sgn, span_proj)
+    pref = None
+    if a_idx > 0:
+        pref = P[:a_idx + 1].copy()
+        pref[-1] = p_arc0
+    suff = None
+    if b_idx < N - 1:
+        suff = P[b_idx:].copy()
+        suff[0] = p_arc1
+    return pref, arc_segs, suff

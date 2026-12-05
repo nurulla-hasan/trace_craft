@@ -127,11 +127,72 @@ def region_colors(Lc, parent, den, pal_bgr, r=3, snap_tol=0.0, thin_mean=False):
         cols[cid] = bgr[::-1]
     return cols
 
+def _min_hull_dist_rgb(c_rgb, nbr_rgbs):
+    """Exact minimum sRGB distance from `c_rgb` to all 2-way segments and 3-way triangles
+    formed by `nbr_rgbs` evaluated in both sRGB and linear light (gamma 2.2).
+    Returns `(min_dist_srgb, max_barycentric_weight_at_best)`."""
+    if len(nbr_rgbs) < 2:
+        return 999.0, 1.0
+    c = np.asarray(c_rgb, dtype=np.float64)
+    C = [np.asarray(x, dtype=np.float64) for x in nbr_rgbs[:6]]
+    k = len(C)
+    best_d = 1e9
+    best_mw = 1.0
+
+    def _to_lin(v):
+        return (np.clip(v, 0.0, 255.0) / 255.0) ** 2.2
+
+    def _to_srgb(v):
+        return (np.clip(v, 0.0, 1.0) ** (1.0 / 2.2)) * 255.0
+
+    for use_lin in (False, True):
+        pt = _to_lin(c) if use_lin else c
+        cs = [_to_lin(x) if use_lin else x for x in C]
+        for i in range(k):
+            ai = cs[i]
+            for j in range(i + 1, k):
+                aj = cs[j]
+                v = aj - ai
+                vv = float(v @ v)
+                t = float(np.clip(((pt - ai) @ v) / vv, 0.0, 1.0)) if vv > 1e-12 else 0.0
+                q = ai + t * v
+                qs = _to_srgb(q) if use_lin else q
+                d = float(np.linalg.norm(c - qs))
+                if d < best_d:
+                    best_d = d
+                    best_mw = max(t, 1.0 - t)
+                for m in range(j + 1, k):
+                    am = cs[m]
+                    e1 = aj - ai
+                    e2 = am - ai
+                    m00 = float(e1 @ e1)
+                    m01 = float(e1 @ e2)
+                    m11 = float(e2 @ e2)
+                    det = m00 * m11 - m01 * m01
+                    if abs(det) <= 1e-12:
+                        continue
+                    dp = pt - ai
+                    r0 = float(dp @ e1)
+                    r1 = float(dp @ e2)
+                    u = (r0 * m11 - r1 * m01) / det
+                    w_ = (m00 * r1 - m01 * r0) / det
+                    w0 = 1.0 - u - w_
+                    if u >= 0.0 and w_ >= 0.0 and w0 >= 0.0:
+                        q = w0 * ai + u * aj + w_ * am
+                        qs = _to_srgb(q) if use_lin else q
+                        d = float(np.linalg.norm(c - qs))
+                        if d < best_d:
+                            best_d = d
+                            best_mw = max(w0, u, w_)
+    return best_d, best_mw
+
+
 def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.2, blend_tol=24.0, topology_safe=True):
     """Topology-safe cleanup for residual thin AA slivers, exterior-rim AI sharpening crusts, and double-ring dark eyes.
     When `topology_safe=True` (default for segment.py v2):
     - NEVER merges an internal thin region flanked by only ONE fill colour (protects pumpkin ribs, leaf veins, shadows!).
     - (1) Splits genuine residual AA slivers (< blend_thick 1x-px) sitting strictly between TWO DIFFERENT neighbours (a != c).
+    - (1e) Dissolves multi-neighbor thin AA-junction pinwheel webs into their flanking fills via sRGB/linear-light hull check.
     - (2) Absorbs ultra-thin (< 0.90 1x-px) disconnected exterior-rim crusts touching transparent bg (-1) with only ONE
           foreground neighbour of similar hue (removes anime-upscaler dark-green fringes on un-outlined vines/tails).
     - (3) Unifies thin dark-black rings (< 1.2 1x-px, area < 40 1x-px) wrapping a small dark-brown eye island into one solid eye."""
@@ -139,7 +200,7 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
         return L, cols
     L = L.copy()
     cols = dict(cols)
-    for _pass in range(2 if not topology_safe else 1):
+    for _pass in range(2):
         ids = [i for i in cols if i >= 0]
         if len(ids) < 2:
             break
@@ -193,6 +254,7 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                 lum_map[k_id] = 0.299 * c_rgb[0] + 0.587 * c_rgb[1] + 0.114 * c_rgb[2]
 
         changed = False
+        changed_1e = False
         for b in sorted(col, key=lambda i: (thick1[i], area4[i])):
             if area4[b] <= 0 or b not in adj or not adj[b]:
                 continue
@@ -355,6 +417,97 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                 if absorbed_1d:
                     continue
 
+            # (1e) Multi-neighbor thin AA-junction web dissolution (e.g. swirl/pinwheel center hubs):
+            # A strictly internal, sub-1px-thick blob caught between >= 3 contrasting bright fill colors
+            # whose `den` pixels lack a solid flat core and lie inside the linear-light convex hull
+            # of those flanking fills splits cleanly along spatially nearest matching neighbour boundaries.
+            if (bg_border4[b] == 0 and lum_map[b] >= 45.0 and thick1[b] < 0.65
+                    and area1[b] < 60.0 and fg_border > 0 and len(nbrs) >= 3):
+                big_fill_nbrs = [
+                    (n, cnt) for n, cnt in nbrs
+                    if n in col and area4[n] > area4[b] * 1.5 and lum_map[n] >= 45.0
+                ]
+                len_ok_1e = (
+                    (thick1[b] < 0.65 and area1[b] < 60.0)
+                    if len(big_fill_nbrs) >= 4
+                    else (thick1[b] < 0.50 and area1[b] < 36.0)
+                )
+                if len_ok_1e and len(big_fill_nbrs) >= 3 and sum(cnt for _, cnt in big_fill_nbrs) >= 0.68 * fg_border:
+                    col_clusters: list[tuple[np.ndarray, list[int]]] = []
+                    for n_id, _ in big_fill_nbrs:
+                        cn = col[n_id]
+                        placed = False
+                        for rep_c, mems in col_clusters:
+                            if float(np.linalg.norm(cn - rep_c)) < 38.0:
+                                mems.append(n_id)
+                                placed = True
+                                break
+                        if not placed:
+                            col_clusters.append((cn, [n_id]))
+                    top_clusters = col_clusters[:6]
+                    distinct_cols = [rep_c for rep_c, _ in top_clusters]
+                    if len(distinct_cols) >= 3:
+                        max_pair = 0.0
+                        for i1 in range(len(distinct_cols)):
+                            for i2 in range(i1 + 1, len(distinct_cols)):
+                                dp_c = float(np.linalg.norm(distinct_cols[i1] - distinct_cols[i2]))
+                                if dp_c > max_pair:
+                                    max_pair = dp_c
+                        if max_pair >= 65.0:
+                            m_b = (L == b)
+                            pix_rgb = den[m_b][:, ::-1].astype(float)
+                            den_mean = pix_rgb.mean(axis=0)
+                            den_iqr = float((np.percentile(pix_rgb, 75, axis=0) - np.percentile(pix_rgb, 25, axis=0)).max())
+                            if den_iqr >= 18.0 or area1[b] < 8.0:
+                                hd_col, mw_col = _min_hull_dist_rgb(col[b], distinct_cols)
+                                hd_den, mw_den = _min_hull_dist_rgb(den_mean, distinct_cols)
+                                d_cd = float(np.linalg.norm(col[b] - den_mean))
+                                hull_ok = (
+                                    (hd_den <= 30.0 and hd_col <= 42.0)
+                                    or (hd_den <= 28.0 and d_cd >= 22.0)
+                                )
+                                if hull_ok and min(mw_col, mw_den) <= 0.86:
+                                    c_mat = np.array(distinct_cols, dtype=np.float64)
+                                    d2 = ((pix_rgb[:, None, :] - c_mat[None, :, :]) ** 2).sum(axis=2)
+                                    best_c = d2.argmin(axis=1)
+                                    ys_b, xs_b = np.where(m_b)
+                                    H_l, W_l = L.shape
+                                    y0 = max(0, int(ys_b.min()) - 4)
+                                    y1 = min(H_l, int(ys_b.max()) + 5)
+                                    x0 = max(0, int(xs_b.min()) - 4)
+                                    x1 = min(W_l, int(xs_b.max()) + 5)
+                                    L_sub = L[y0:y1, x0:x1]
+                                    ly_b = ys_b - y0
+                                    lx_b = xs_b - x0
+                                    n_dist_map: dict[int, np.ndarray] = {}
+                                    for n_id, _ in big_fill_nbrs:
+                                        m_n = (L_sub == n_id)
+                                        if np.any(m_n):
+                                            n_dist_map[n_id] = _edt(~m_n)[ly_b, lx_b]
+                                    pick = np.empty(len(ys_b), dtype=np.int32)
+                                    for c_idx, c_rep in enumerate(distinct_cols):
+                                        sel = (best_c == c_idx)
+                                        if not np.any(sel):
+                                            continue
+                                        cand_ids = [
+                                            n_id for n_id, _ in big_fill_nbrs
+                                            if n_id in n_dist_map and float(np.linalg.norm(col[n_id] - c_rep)) < 38.0
+                                        ]
+                                        if not cand_ids:
+                                            cand_ids = top_clusters[c_idx][1]
+                                        if len(cand_ids) == 1:
+                                            pick[sel] = cand_ids[0]
+                                        else:
+                                            d_stack = np.stack([n_dist_map[n_id][sel] for n_id in cand_ids], axis=0)
+                                            pick[sel] = np.array(cand_ids, dtype=np.int32)[d_stack.argmin(axis=0)]
+                                    L[m_b] = pick
+                                    for n_p in np.unique(pick):
+                                        area4[int(n_p)] += float((pick == n_p).sum())
+                                    area4[b] = 0
+                                    changed = True
+                                    changed_1e = True
+                                    continue
+
             # (2) Exterior-rim crust: ultra-thin small sliver touching transparent background (-1) whose foreground
             # border is dominated (>=72%) by a single neighbour `a` of similar hue or linear white AA. Never absorbs jet-black outlines.
             if (thick1[b] < 1.15 and area1[b] < 24.0 and lum_map[b] >= 25.0
@@ -511,7 +664,7 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                     a = best_a[1]
                     L[L == b] = a
                     area4[a] += area4[b]; area4[b] = 0; changed = True
-        if not changed:
+        if not changed or (topology_safe and not changed_1e):
             break
     uniq = sorted(int(u) for u in np.unique(L) if u >= 0)
     remap = {u: k for k, u in enumerate(uniq)}

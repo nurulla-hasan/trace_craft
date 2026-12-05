@@ -23,6 +23,8 @@ from .topology import (
     refine_chains_1x_coverage, smooth_parallel_ribbon_chains,
     straighten_collinear_tjunctions, subpixel_refine_chains,
     inset_ink_chains, snap_icon_bilateral_symmetry,
+    align_cocircular_tjunctions, split_partial_circular_arc_loop,
+    split_partial_circular_arc_open,
 )
 from .primitives import (
     _signed_area, fit_primitive, prim_loop_d, prim_element,
@@ -247,7 +249,7 @@ def _select_corners(n, ang, ang_m, lk_set, corner_deg, win=3, closed=False, min_
         kept.append(int(i))
     return sorted(kept)
 
-def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev=None, S=4, fair=False, mdl_solver=False, line_tol=None, arc_tol=None):
+def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev=None, S=4, fair=False, mdl_solver=False, line_tol=None, arc_tol=None, _allow_open_circ=True):
     lt_eff = LINE_TOL if line_tol is None else line_tol
     at_eff = ARC_TOL if arc_tol is None else arc_tol
     P = np.asarray(pts, float)
@@ -255,6 +257,33 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
     if len(R) < 4 or tot < 6:
         d = P[-1] - P[0]
         return [np.array([P[0], P[0] + d / 3, P[0] + 2 * d / 3, P[-1]])]
+    if _allow_open_circ and mdl_solver and fair and S >= 2.0 and tot >= 55.0 * S and len(R) >= 30:
+        ps_c = (round(float(R[0, 0]), 5), round(float(R[0, 1]), 5))
+        pe_c = (round(float(R[-1, 0]), 5), round(float(R[-1, 1]), 5))
+        flip_c = pe_c < ps_c
+        R_circ = R[::-1].copy() if flip_c else R
+        split_o = split_partial_circular_arc_open(R_circ, S=S)
+        if split_o is not None:
+            pref, arc_segs, suff = split_o
+            segs_o = []
+            if pref is not None:
+                segs_o.extend(fit_chain(
+                    pref, err=err, smooth=smooth, step=step, corner_deg=corner_deg,
+                    win=win, max_dev=max_dev, S=S, fair=True, mdl_solver=True,
+                    line_tol=line_tol, arc_tol=arc_tol, _allow_open_circ=False,
+                ))
+            segs_o.extend(arc_segs)
+            if suff is not None:
+                segs_o.extend(fit_chain(
+                    suff, err=err, smooth=smooth, step=step, corner_deg=corner_deg,
+                    win=win, max_dev=max_dev, S=S, fair=True, mdl_solver=True,
+                    line_tol=line_tol, arc_tol=arc_tol, _allow_open_circ=False,
+                ))
+            if flip_c:
+                segs_o = [c[::-1].copy() for c in segs_o[::-1]]
+            if len(segs_o) >= 2:
+                segs_o = CS.GO.polish_chain_g1_and_coalesce(segs_o, S=S, closed=False, err=err)
+            return segs_o
     n = len(R)
     smooth = int(min(smooth, (n / 6.0) ** 2))
     if smooth > 0 and n >= 12:
@@ -382,6 +411,21 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
         P = BF.resample_closed(np.asarray(pts[:-1], float), step)
         if P is not None and len(P) >= 10:
             use_fair = (not small) and (not thin_stroke)
+            if fair and S >= 2.0 and use_fair and per >= 55.0 * S:
+                split_res = split_partial_circular_arc_loop(P, S=S)
+                if split_res is not None:
+                    arc_segs, q_rem = split_res
+                    rem_segs = fit_chain(
+                        q_rem, err=err_fit, smooth=smooth, step=step, corner_deg=cdeg,
+                        max_dev=md_fit, S=S, fair=True, mdl_solver=True,
+                        line_tol=line_tol, arc_tol=arc_tol,
+                    )
+                    out = arc_segs + rem_segs
+                    if out:
+                        out = CS.snap_hv_closed_segs(out, S=S, angle_deg=1.8, min_len=3.5, line_tol=max(lt_eff, 0.16))
+                        if len(out) >= 2:
+                            out = CS.GO.polish_chain_g1_and_coalesce(out, S=S, closed=True, err=err)
+                        return out
             if use_fair and sm_eff > 0:
                 P = BF.de_notch(P, closed=True, iters=2 if fair else 1)
             lk_loop = set()
@@ -579,14 +623,20 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
         smooth_parallel_ribbon_chains(chains, L, S=S, max_shift=0.14)
         for ci, p_orig in saved_prim_pts.items():
             chains[ci]['pts'] = p_orig
+    circ_overrides = {}
     if subpixel:
         straighten_collinear_tjunctions(chains, S=S, skip_chains=set(prims))
         if S >= 2.0 and pal_rgb is not None:
             snap_icon_bilateral_symmetry(chains, pal_rgb, S=S)
+        circ_overrides = align_cocircular_tjunctions(
+            chains, starts, bg_starts, ends, S=S, skip_chains=set(prims)
+        )
     fits = []
     for ci, c in enumerate(chains):
         if ci in prims:
             fits.append(None)
+        elif ci in circ_overrides:
+            fits.append(circ_overrides[ci])
         else:
             is_ext = (c['left'] < 0 or c['right'] < 0)
             if c['closed']:
