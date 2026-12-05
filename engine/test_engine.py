@@ -5181,6 +5181,79 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         runs_box = CS._scan_locked_straight_runs(Q_box, S=S, closed_loop=False)
         self.assertEqual(len(runs_box), 1, f"Expected 10*S box wall with 2.5*S corners to stay locked, got {runs_box}")
 
+    def test_phase40_near_identical_seam_unifies_while_real_shading_stays_separate(self) -> None:
+        from . import build_planar as BP
+
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'
+            '<g id="icon-01"><path fill="#c2e6ed" d="M0 0"/><path fill="#beeaec" d="M1 0"/>'
+            '<path stroke="SEAM:#beeaec:#c2e6ed" fill="none" d="M0 0L1 0"/></g>'
+            '<g id="icon-02"><path fill="#e8a86a" d="M0 0"/><path fill="#de9b5c" d="M1 0"/>'
+            '<path stroke="SEAM:#de9b5c:#e8a86a" fill="none" d="M0 0L1 0"/></g>'
+            '<g id="icon-03"><path fill="#c2e6ed" d="M0 0"/><path fill="#e8a86a" d="M1 0"/></g>'
+            '<g id="icon-04"><path fill="#e8a86a" d="M0 0"/></g>'
+            '<g id="icon-05"><path fill="#e8a86a" d="M0 0"/></g>'
+            '</svg>'
+        )
+        regions = [
+            ("#e8a86a", 219760),
+            ("#c2e6ed", 78288),
+            ("#de9b5c", 14912),
+            ("#beeaec", 12448),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#beeaec"], "#c2e6ed", f"Near-identical seam pair should unify: {cmap}")
+        self.assertEqual(cmap["#de9b5c"], "#de9b5c", f"Real cel-shading seam pair must stay separate: {cmap}")
+
+    def test_phase40_disjoint_cross_icon_near_dups_unify_without_collapsing_chroma_distinct_robe(self) -> None:
+        from . import build_planar as BP
+
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="500" height="200">'
+            '<g id="icon-01"><path fill="#403545" d="M0 0"/></g>'
+            '<g id="icon-02"><path fill="#f15709" d="M0 0"/><path fill="#463751" d="M1 0"/></g>'
+            '<g id="icon-03"><path fill="#da580d" d="M0 0"/><path fill="#533b4f" d="M1 0"/></g>'
+            '<g id="icon-04"><path fill="#da580d" d="M0 0"/><path fill="#533b4f" d="M1 0"/></g>'
+            '<g id="icon-05"><path fill="#533b4f" d="M0 0"/></g>'
+            '<g id="icon-06"><path fill="#533b4f" d="M0 0"/></g>'
+            '</svg>'
+        )
+        regions = [
+            ("#403545", 100000),
+            ("#f15709", 73000),
+            ("#463751", 73000),
+            ("#da580d", 22000),
+            ("#533b4f", 21000),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#da580d"], "#f15709", f"Disjoint orange near-dup should unify: {cmap}")
+        self.assertEqual(cmap["#533b4f"], "#463751", f"Disjoint 4-icon purple near-dup should unify: {cmap}")
+        self.assertEqual(cmap["#463751"], "#463751", f"Chroma-distinct #463751 must not collapse into #403545: {cmap}")
+
+    def test_phase40_single_icon_isolum_low_chroma_seam_smudge_merges(self) -> None:
+        from . import build_planar as BP
+
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="500" height="200">'
+            '<g id="icon-01"><path fill="#695265" d="M0 0"/><path fill="#784b5d" d="M1 0"/>'
+            '<path fill="#8e7189" d="M2 0"/>'
+            '<path stroke="SEAM:#695265:#784b5d" fill="none" d="M0 0L1 0"/>'
+            '<path stroke="SEAM:#695265:#8e7189" fill="none" d="M0 0L2 0"/></g>'
+            '<g id="icon-02"><path fill="#695265" d="M0 0"/></g>'
+            '<g id="icon-03"><path fill="#695265" d="M0 0"/></g>'
+            '<g id="icon-04"><path fill="#695265" d="M0 0"/></g>'
+            '<g id="icon-05"><path fill="#695265" d="M0 0"/></g>'
+            '</svg>'
+        )
+        regions = [
+            ("#695265", 320000),
+            ("#784b5d", 6900),   # ic=1, dL=0.3, dRGB=18.4, d94=6.71 -> merges
+            ("#8e7189", 6900),   # ic=1, dL~12.6 > 1.8, dRGB~47 -> stays separate
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#784b5d"], "#695265", f"Single-icon iso-lum seam smudge should merge: {cmap}")
+        self.assertEqual(cmap["#8e7189"], "#8e7189", f"Higher-contrast shade must stay separate: {cmap}")
+
 
 if __name__ == "__main__":
     unittest.main()
