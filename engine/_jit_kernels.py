@@ -776,10 +776,28 @@ def jit_fit_mdl_dp(
             lt = lt_long if chL >= 5.0 * S else lt_short
             if max_eL <= lt:
                 tan_ok = True
-                if ia > 0 and (ux * T[ia, 0] + uy * T[ia, 1]) < 0.988:
+                tan_thr = (0.996 if chL >= 3.5 * S else 0.992) if S >= 2.0 else 0.988
+                if ia > 0 and (ux * T[ia, 0] + uy * T[ia, 1]) < tan_thr:
                     tan_ok = False
-                if ib < m - 1 and (ux * T[ib, 0] + uy * T[ib, 1]) < 0.988:
+                if ib < m - 1 and (ux * T[ib, 0] + uy * T[ib, 1]) < tan_thr:
                     tan_ok = False
+                if S >= 2.0 and tan_ok and chL >= 5.0 * S and (ib - ia) >= 4:
+                    mid = (ia + ib) // 2
+                    if ib - ia >= 6:
+                        d0 = (Q[mid - 1, 0] - p0x) * nx + (Q[mid - 1, 1] - p0y) * ny
+                        d1 = (Q[mid, 0] - p0x) * nx + (Q[mid, 1] - p0y) * ny
+                        d2 = (Q[mid + 1, 0] - p0x) * nx + (Q[mid + 1, 1] - p0y) * ny
+                        s_mid = (d0 + d1 + d2) / 3.0
+                    else:
+                        s_mid = (Q[mid, 0] - p0x) * nx + (Q[mid, 1] - p0y) * ny
+                    if abs(s_mid) > 0.085 * S:
+                        same_sign = 0
+                        for k in range(ia + 1, ib):
+                            pe = (Q[k, 0] - p0x) * nx + (Q[k, 1] - p0y) * ny
+                            if pe * s_mid > 0.0:
+                                same_sign += 1
+                        if same_sign * 4 >= 3 * (ib - ia - 1):
+                            tan_ok = False
                 if tan_ok:
                     ang_hv = min(abs(ux), abs(uy))
                     hv_bonus = -0.35 if (ang_hv < 0.03 and chL >= 2.5 * S) else 0.0
@@ -795,6 +813,8 @@ def jit_fit_mdl_dp(
                     best_ctrl[2, 1] = p0y + 2.0 * chy / 3.0
                     best_ctrl[3, 0] = p3x
                     best_ctrl[3, 1] = p3y
+
+            short_pen = (5.5 if chL < 1.2 * S else (2.8 if chL < 2.0 * S else 0.0)) if S >= 2.0 else 0.0
 
             # 2) Test Circular Arc 'A'
             n_sub = ib - ia + 1
@@ -823,7 +843,7 @@ def jit_fit_mdl_dp(
                     Q, ia, ib, T[ia, 0], T[ia, 1], T[ib, 0], T[ib, 1], u_buf, ctrl_c
                 )
                 if ok_q and max_eQ <= err:
-                    cost_Q = BIC_Q + sse_Q / sigma2
+                    cost_Q = BIC_Q + sse_Q / sigma2 + short_pen
                     if (not has_best) or cost_Q < best_cost:
                         has_best = True
                         best_cost = cost_Q
@@ -842,7 +862,7 @@ def jit_fit_mdl_dp(
                     h2 = math.hypot(ctrl_c[3, 0] - ctrl_c[2, 0], ctrl_c[3, 1] - ctrl_c[2, 1])
                     if h1 <= 1.05 * chL + 1e-6 and h2 <= 1.05 * chL + 1e-6:
                         rough = _jit_cubic_curv_roughness(ctrl_c, S)
-                        cost_C = BIC_C + sse_C / sigma2 + 0.15 * rough
+                        cost_C = BIC_C + sse_C / sigma2 + 0.15 * rough + short_pen
                         if (not has_best) or cost_C < best_cost:
                             has_best = True
                             best_cost = cost_C

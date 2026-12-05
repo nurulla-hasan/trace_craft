@@ -3366,6 +3366,225 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         self.assertEqual(cmap["#2a9d8f"], "#2a9d8f", f"Distinct accent #2a9d8f collapsed: {cmap}")
         self.assertEqual(cmap["#f9ebc4"], "#f9ebc4", f"Bright highlight #f9ebc4 collapsed: {cmap}")
 
+    def test_phase20_fit_mdl_dp_no_polygonal_chopping_and_rust_parity(self) -> None:
+        from . import _jit_kernels as JK
+
+        S = 4.0
+        # Gentle smooth curve of two 8*S spans where each half has peak sagitta 0.14*S
+        # (< lt_long=0.19*S, > 0.085*S) and interior tangent at node 8 turns 5.8 deg.
+        m_half = 9
+        ta_ang = np.radians(5.8)
+        ta = np.array([np.cos(ta_ang), np.sin(ta_ang)], dtype=np.float64)
+        tb = np.array([-np.cos(ta_ang), np.sin(ta_ang)], dtype=np.float64)
+        ts_u = np.linspace(0.0, 1.0, m_half)
+        P0 = np.array([0.0, 0.0])
+        P3 = np.array([8.0 * S, 0.0])
+        h = 1.85 * S
+        P1 = P0 + h * ta
+        P2 = P3 + h * tb
+        mt = (1.0 - ts_u)[:, None]
+        t1 = ts_u[:, None]
+        Q1h = (mt ** 3) * P0 + 3.0 * (mt ** 2) * t1 * P1 + 3.0 * mt * (t1 ** 2) * P2 + (t1 ** 3) * P3
+        Q2h = Q1h[1:].copy()
+        Q2h[:, 0] += 8.0 * S
+        Q = np.vstack([Q1h, Q2h]).astype(np.float64)
+        dQ1 = 3.0 * (mt ** 2) * (P1 - P0) + 6.0 * mt * t1 * (P2 - P1) + 3.0 * (t1 ** 2) * (P3 - P2)
+        T1h = dQ1 / np.maximum(np.hypot(dQ1[:, 0], dQ1[:, 1])[:, None], 1e-12)
+        T = np.vstack([T1h, T1h[1:]]).astype(np.float64)
+        nodes = np.array([0, m_half - 1, len(Q) - 1], dtype=np.int32)
+        dp_rs, pa_rs, pk_rs, pc_rs = JK.jit_fit_mdl_dp(Q, T, nodes, 0.95, S, True, 0.14, 0.18)
+        dp_py, pa_py, pk_py, pc_py = JK._numba_fit_mdl_dp(Q, T, nodes, 0.95, S, True, 0.14, 0.18)
+        self.assertLess(float(np.max(np.abs(dp_rs - dp_py))), 1e-9)
+        self.assertTrue(np.array_equal(pa_rs, pa_py))
+        self.assertTrue(np.array_equal(pk_rs, pk_py))
+        self.assertLess(float(np.max(np.abs(pc_rs - pc_py))), 1e-9)
+        # Backtrack chosen kinds
+        kinds = []
+        k = len(nodes) - 1
+        while k > 0:
+            kinds.append(int(pk_rs[k]))
+            k = int(pa_rs[k])
+        self.assertNotIn(1, kinds, f"Gentle smooth curve should not be chopped into straight 'L' polygons: {kinds}")
+        # Also verify S=1.0 parity is untouched
+        Q1 = Q / 4.0
+        dp_rs1, pa_rs1, pk_rs1, pc_rs1 = JK.jit_fit_mdl_dp(Q1, T, nodes, 0.95, 1.0, True, 0.14, 0.18)
+        dp_py1, pa_py1, pk_py1, pc_py1 = JK._numba_fit_mdl_dp(Q1, T, nodes, 0.95, 1.0, True, 0.14, 0.18)
+        self.assertLess(float(np.max(np.abs(dp_rs1 - dp_py1))), 1e-9)
+        self.assertTrue(np.array_equal(pa_rs1, pa_py1))
+        self.assertTrue(np.array_equal(pk_rs1, pk_py1))
+
+    def test_phase20_fit_mdl_dp_penalizes_micro_cubic_over_clean_span(self) -> None:
+        from . import _jit_kernels as JK
+
+        S = 4.0
+        # Build a circular arc 0..25 + slightly curved 1.0*S tail 25..28 where whole 0..28 fits one cubic
+        # within err=0.95 (sse/sigma2 ~ 4.8 -> cost ~ 15.2) while splitting at 25 gives A (6.8) + Q (7.6) = 14.4.
+        # With Phase 20 micro-segment penalty on Q/C (ch_l < 1.2*S -> +5.5), whole 0..28 wins without a <1.5*S stub!
+        R = 16.0 * S
+        th = np.linspace(0.0, np.pi / 4.0, 26)
+        pts_a = np.column_stack([R * np.cos(th), R * np.sin(th)])
+        t_a = np.column_stack([-np.sin(th), np.cos(th)])
+        # Append 3 points curving gently off the circle over 1.0*S (=4px) so tangent turns ~14 deg (fails L)
+        p_end = pts_a[-1]
+        u0 = t_a[-1]
+        n0 = np.array([-u0[1], u0[0]])
+        tail_s = np.array([0.5 * S, 1.0 * S])
+        tail_pts = np.array([p_end + ds * u0 + (0.20 * S) * ((ds / S) ** 2) * n0 for ds in tail_s])
+        Q = np.vstack([pts_a, tail_pts]).astype(np.float64)
+        # Recompute exact discrete tangents via smoothed central diff at tail
+        dQ = np.zeros_like(Q)
+        dQ[0] = u0
+        dQ[-1] = tail_pts[-1] - tail_pts[-2]
+        dQ[1:-1] = Q[2:] - Q[:-2]
+        dQ[:26] = t_a
+        T = dQ / np.maximum(np.hypot(dQ[:, 0], dQ[:, 1])[:, None], 1e-12)
+        nodes = np.array([0, 25, len(Q) - 1], dtype=np.int32)
+        dp_rs, pa_rs, pk_rs, _ = JK.jit_fit_mdl_dp(Q, T, nodes, 0.95, S, True, 0.14, 0.18)
+        dp_py, pa_py, pk_py, _ = JK._numba_fit_mdl_dp(Q, T, nodes, 0.95, S, True, 0.14, 0.18)
+        self.assertLess(float(np.max(np.abs(dp_rs - dp_py))), 1e-9)
+        self.assertTrue(np.array_equal(pa_rs, pa_py))
+        self.assertEqual(int(pa_rs[-1]), 0, f"DP emitted a <1.5*S micro-stub instead of one clean span: prev_a={pa_rs}, kinds={pk_rs}")
+
+    def test_phase20_polish_coalesces_long_ll_facets_and_absorbs_one_smooth_micro_cubic(self) -> None:
+        import math
+        from . import global_optimizer as GO
+
+        S = 4.0
+        # Part 1: 3 consecutive long non-H/V straight facets (chord 10.0*S each) tilted 20, 24, 28 deg (4 deg kinks)
+        pts_v = [np.array([0.0, 0.0], dtype=np.float64)]
+        for ang_deg in (20.0, 24.0, 28.0):
+            r = math.radians(ang_deg)
+            pts_v.append(pts_v[-1] + 10.0 * S * np.array([math.cos(r), math.sin(r)]))
+        segs_ll = [
+            np.array([p0, p0 + (p1 - p0) / 3.0, p0 + 2.0 * (p1 - p0) / 3.0, p1], dtype=np.float64)
+            for p0, p1 in zip(pts_v[:-1], pts_v[1:])
+        ]
+        out_fwd = GO.polish_chain_g1_and_coalesce(segs_ll, S=S, closed=False, err=0.95)
+        segs_ll_rev = [c[::-1].copy() for c in segs_ll[::-1]]
+        out_rev = GO.polish_chain_g1_and_coalesce(segs_ll_rev, S=S, closed=False, err=0.95)
+        self.assertEqual(len(out_fwd), 1, f"Long 4-deg L-L facets failed to coalesce into 1 smooth cubic: len={len(out_fwd)}")
+        self.assertEqual(len(out_rev), 1)
+        np.testing.assert_allclose(out_fwd[0], out_rev[0][::-1], atol=1e-6)
+
+        # Verify true 90-deg H/V corner stays 2 straight lines
+        hv = [
+            np.array([[0.0, 0.0], [16.0, 0.0], [32.0, 0.0], [48.0, 0.0]], dtype=np.float64),
+            np.array([[48.0, 0.0], [48.0, 16.0], [48.0, 32.0], [48.0, 48.0]], dtype=np.float64),
+        ]
+        out_hv = GO.polish_chain_g1_and_coalesce(hv, S=S, closed=False, err=0.95)
+        self.assertEqual(len(out_hv), 2)
+
+        # Part 2: one_smooth micro-cubic: 45 deg sharp corner -> 1.4*S micro-cubic -> 2 deg smooth join to 12*S arc
+        r1 = math.radians(45.0)
+        r2 = math.radians(47.0)
+        r3 = math.radians(82.0)
+        p0 = np.array([0.0, 0.0])
+        p1 = np.array([8.0 * S, 0.0])
+        p2 = p1 + 1.4 * S * np.array([math.cos(r1), math.sin(r1)])
+        p3 = p2 + 12.0 * S * np.array([math.cos(0.5 * (r2 + r3)), math.sin(0.5 * (r2 + r3))])
+        u1s = np.array([math.cos(r1), math.sin(r1)])
+        u1e = np.array([math.cos(r2), math.sin(r2)])
+        u3 = np.array([math.cos(r3), math.sin(r3)])
+        d1 = p1 - p0
+        seg_pre = np.array([p0, p0 + d1 / 3.0, p0 + 2.0 * d1 / 3.0, p1], dtype=np.float64)
+        seg_mic = np.array([p1, p1 + 0.46 * S * u1s, p2 - 0.46 * S * u1e, p2], dtype=np.float64)
+        ch3 = float(np.hypot(*(p3 - p2)))
+        seg_big = np.array([p2, p2 + 0.35 * ch3 * u1e, p3 - 0.35 * ch3 * u3, p3], dtype=np.float64)
+        chain_m = [seg_pre, seg_mic, seg_big]
+        out_m_f = GO.polish_chain_g1_and_coalesce(chain_m, S=S, closed=False, err=0.95)
+        out_m_r = GO.polish_chain_g1_and_coalesce([c[::-1].copy() for c in chain_m[::-1]], S=S, closed=False, err=0.95)
+        self.assertEqual(len(out_m_f), 2, f"one_smooth 1.4*S micro-cubic was not absorbed: len={len(out_m_f)}")
+        self.assertEqual(len(out_m_r), 2)
+        np.testing.assert_allclose(np.array(out_m_f), np.array([c[::-1] for c in out_m_r[::-1]]), atol=1e-6)
+
+    def test_phase20_polish_snaps_lal_rounded_corner_fillet_to_exact_arc(self) -> None:
+        import math
+        from . import global_optimizer as GO
+        from . import svg_emit as SE
+
+        S = 4.0
+        r = 3.0 * S
+        k = (4.0 / 3.0) * math.tan(math.pi / 8.0) * r
+        p_a = np.array([11.85 * S, 0.0])
+        p_b = np.array([15.0 * S, 2.85 * S])
+        seg1 = np.array([[0.0, 0.0], [3.95 * S, 0.0], [7.90 * S, 0.0], p_a], dtype=np.float64)
+        # Slightly asymmetric corner fillet (s=3.15*S, t=2.85*S, tilted handles) -> fails 'a' without Pass D
+        seg2 = np.array([
+            p_a,
+            p_a + np.array([0.92 * k, 0.07 * k]),
+            p_b - np.array([0.07 * k, 1.08 * k]),
+            p_b,
+        ], dtype=np.float64)
+        seg3 = np.array([p_b, [15.0 * S, 7.0 * S], [15.0 * S, 11.0 * S], [15.0 * S, 15.0 * S]], dtype=np.float64)
+        segs = [seg1, seg2, seg3]
+        out_f = GO.polish_chain_g1_and_coalesce(segs, S=S, closed=False, err=0.95)
+        out_r = GO.polish_chain_g1_and_coalesce([c[::-1].copy() for c in segs[::-1]], S=S, closed=False, err=0.95)
+        self.assertEqual(len(out_f), 3)
+        self.assertEqual(len(out_r), 3)
+        np.testing.assert_allclose(np.array(out_f), np.array([c[::-1] for c in out_r[::-1]]), atol=1e-6)
+        d_str, _ = SE.chain_d(out_f, S=S, ox=0.0, oy=0.0, move=True)
+        self.assertIn("a", d_str, f"Snapped L-A-L fillet did not emit circular 'a': {d_str}")
+        # Verify <0.5 deg G1 error at both L-A and A-L joins
+        u1 = (out_f[0][3] - out_f[0][0])
+        t_ms = (out_f[1][1] - out_f[1][0])
+        t_me = (out_f[1][3] - out_f[1][2])
+        u2 = (out_f[2][3] - out_f[2][0])
+        dot1 = float((u1 @ t_ms) / (np.hypot(*u1) * np.hypot(*t_ms)))
+        dot2 = float((t_me @ u2) / (np.hypot(*t_me) * np.hypot(*u2)))
+        self.assertLess(math.degrees(math.acos(max(-1.0, min(1.0, dot1)))), 0.5)
+        self.assertLess(math.degrees(math.acos(max(-1.0, min(1.0, dot2)))), 0.5)
+
+    def test_phase20_color_consolidate_unifies_warm_dark_ink_and_cleans_micro_strays(self) -> None:
+        from . import build_planar as BP
+
+        # Part 1: Non-seam JPEG-tinted outline ink (#291715, #150909) must unify into #130709,
+        # while seamed chromatic dark plum (#29161d) stays separate.
+        svg_dark = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">'
+            '<g id="icon-01">'
+            '<path stroke="SEAM:#130709:#29161d" fill="none" d="M0 0L10 0"/>'
+            '<path fill="#130709" d="M0 0"/><path fill="#150909" d="M1 0"/></g>'
+            '<g id="icon-02"><path fill="#291715" d="M0 0"/><path fill="#29161d" d="M1 0"/></g>'
+            '</svg>'
+        )
+        regions_dark = [
+            ("#130709", 50000),
+            ("#150909", 6000),
+            ("#291715", 6000),
+            ("#29161d", 4000),
+        ]
+        _, cmap_dark = BP.consolidate_colors_lab(svg_dark, regions_dark, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap_dark["#150909"], "#130709", f"Near-black ink duplicate did not unify: {cmap_dark}")
+        self.assertEqual(cmap_dark["#291715"], "#130709", f"JPEG-tinted outline ink #291715 split from #130709: {cmap_dark}")
+        self.assertEqual(cmap_dark["#29161d"], "#29161d", f"Seamed chromatic dark plum #29161d swallowed: {cmap_dark}")
+
+        # Part 2: 6-icon synthetic sheet with 4 micro-strays matching characters/candy failure modes
+        svg_strays = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'
+            '<g id="icon-01"><path fill="#e57e80" d="M0 0"/><path fill="#c9958e" d="M1 0"/></g>'
+            '<g id="icon-02"><path fill="#735452" d="M0 0"/><path fill="#b2d169" d="M1 0"/><path fill="#cce396" d="M2 0"/></g>'
+            '<g id="icon-03"><path fill="#a95a2a" d="M0 0"/><path fill="#e57e80" d="M1 0"/></g>'
+            '<g id="icon-04"><path fill="#71665d" d="M0 0"/><path fill="#b2d169" d="M1 0"/></g>'
+            '<g id="icon-05"><path fill="#71665d" d="M0 0"/><path fill="#a9684d" d="M1 0"/></g>'
+            '<g id="icon-06"><path fill="#735452" d="M0 0"/><path fill="#a95a2a" d="M1 0"/></g>'
+            '</svg>'
+        )
+        regions_strays = [
+            ("#e57e80", 30000),
+            ("#b2d169", 24000),
+            ("#a95a2a", 18000),
+            ("#735452", 12000),
+            ("#a9684d", 1300),
+            ("#cce396", 670),
+            ("#71665d", 430),
+            ("#c9958e", 120),
+        ]
+        _, cmap_strays = BP.consolidate_colors_lab(svg_strays, regions_strays, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap_strays["#c9958e"], "#e57e80", f"Pink micro-stray #c9958e survived: {cmap_strays}")
+        self.assertEqual(cmap_strays["#71665d"], "#735452", f"Neutral-taupe micro-stray #71665d survived: {cmap_strays}")
+        self.assertEqual(cmap_strays["#cce396"], "#b2d169", f"Light-green micro-stray #cce396 survived: {cmap_strays}")
+        self.assertEqual(cmap_strays["#a9684d"], "#a95a2a", f"Brown micro-stray #a9684d survived: {cmap_strays}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -374,7 +374,13 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                         continue
                     is_cream_s2 = (min(L_r, float(rl[0])) >= 86.0) and (max(ch_r, rch) < 19.0)
                     is_grey_s2 = (max(ch_r, rch) < 12.0)
-                    if (not is_cream_s2) and (not is_grey_s2) and (ch_r < 9.0) != (rch < 9.0) and max(ch_r, rch) > 13.0:
+                    tiny_neutral_micro = (
+                        a_r < 850
+                        and ic_r <= 2
+                        and (rh not in seam_mapped)
+                        and float(np.linalg.norm(rgb_i - r_rgb)) < 26.0
+                    )
+                    if (not is_cream_s2) and (not is_grey_s2) and (not tiny_neutral_micro) and (ch_r < 9.0) != (rch < 9.0) and max(ch_r, rch) > 13.0:
                         continue
                     shares_s = (rh in seam_mapped)
                     co = any(rep_map.get(nb, nb) == rh for nb in rep_same_icon_adj.get(r, ()))
@@ -416,6 +422,30 @@ def _consolidate_sheet_strays(agg, cmap, seam_adj, icon_sets, same_icon_adj):
                         matched = (d94 < max_d94_m and d_rgb < max_drgb_m and dL <= 9.5 and hue_ok_med and ch_ok)
                     if (not matched) and (not co) and a_r >= 8000 and ic_r <= 3:
                         matched = (a_m >= 6.0 * a_r and d94 < 5.65 and d_rgb < 42.0 and dL <= 4.5 and dh <= 5.5 and ch_ok)
+                    if (not matched) and a_r < 650 and ic_r <= 2:
+                        matched = (
+                            d94 < 10.5
+                            and d_rgb < 42.0
+                            and dL <= 8.0
+                            and (min(ch_r, rch) < 14.0 or dh <= 14.0)
+                            and ch_ratio >= 0.45
+                        )
+                    if (not matched) and a_r < 1000 and ic_r <= 2:
+                        matched = (
+                            d94 < 9.2
+                            and d_rgb < 56.0
+                            and dL <= 8.0
+                            and dh <= 3.0
+                            and ch_ratio >= 0.70
+                        )
+                    if (not matched) and (not co) and a_r < 2200 and ic_r <= 2 and a_m >= max(2.5 * a_r, 3000):
+                        matched = (
+                            d94 < 8.5
+                            and d_rgb < 42.0
+                            and dL <= 6.5
+                            and (min(ch_r, rch) < 14.0 or dh <= 12.0)
+                            and ch_ratio >= 0.66
+                        )
                     if matched and (best is None or d94 < best[0]):
                         best = (d94, rh)
         if best is None:

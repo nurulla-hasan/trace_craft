@@ -744,11 +744,39 @@ pub fn fit_mdl_dp(
             let lt = if ch_l >= 5.0 * s { lt_long } else { lt_short };
             if max_e_l <= lt {
                 let mut tan_ok = true;
-                if ia > 0 && (ux * t_arr[ia * 2] + uy * t_arr[ia * 2 + 1]) < 0.988 {
+                let tan_thr = if s >= 2.0 {
+                    if ch_l >= 3.5 * s { 0.996 } else { 0.992 }
+                } else {
+                    0.988
+                };
+                if ia > 0 && (ux * t_arr[ia * 2] + uy * t_arr[ia * 2 + 1]) < tan_thr {
                     tan_ok = false;
                 }
-                if ib + 1 < m && (ux * t_arr[ib * 2] + uy * t_arr[ib * 2 + 1]) < 0.988 {
+                if ib + 1 < m && (ux * t_arr[ib * 2] + uy * t_arr[ib * 2 + 1]) < tan_thr {
                     tan_ok = false;
+                }
+                if s >= 2.0 && tan_ok && ch_l >= 5.0 * s && (ib - ia) >= 4 {
+                    let mid = (ia + ib) / 2;
+                    let s_mid = if ib - ia >= 6 {
+                        let d0 = (q[(mid - 1) * 2] - p0x) * nx + (q[(mid - 1) * 2 + 1] - p0y) * ny;
+                        let d1 = (q[mid * 2] - p0x) * nx + (q[mid * 2 + 1] - p0y) * ny;
+                        let d2 = (q[(mid + 1) * 2] - p0x) * nx + (q[(mid + 1) * 2 + 1] - p0y) * ny;
+                        (d0 + d1 + d2) / 3.0
+                    } else {
+                        (q[mid * 2] - p0x) * nx + (q[mid * 2 + 1] - p0y) * ny
+                    };
+                    if s_mid.abs() > 0.085 * s {
+                        let mut same_sign = 0usize;
+                        for k in (ia + 1)..ib {
+                            let pe = (q[k * 2] - p0x) * nx + (q[k * 2 + 1] - p0y) * ny;
+                            if pe * s_mid > 0.0 {
+                                same_sign += 1;
+                            }
+                        }
+                        if same_sign * 4 >= 3 * (ib - ia - 1) {
+                            tan_ok = false;
+                        }
+                    }
                 }
                 if tan_ok {
                     let ang_hv = ux.abs().min(uy.abs());
@@ -762,6 +790,18 @@ pub fn fit_mdl_dp(
                     best_ctrl[3] = [p3x, p3y];
                 }
             }
+
+            let short_pen = if s >= 2.0 {
+                if ch_l < 1.2 * s {
+                    5.5
+                } else if ch_l < 2.0 * s {
+                    2.8
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
 
             // 2) Circular Arc 'A'
             let n_sub = ib - ia + 1;
@@ -798,7 +838,7 @@ pub fn fit_mdl_dp(
                     &mut u_buf, &mut ctrl_c,
                 );
                 if ok_q && max_e_q <= err {
-                    let cost_q = bic_q + sse_q / sigma2;
+                    let cost_q = bic_q + sse_q / sigma2 + short_pen;
                     if !has_best || cost_q < best_cost {
                         has_best = true;
                         best_cost = cost_q;
@@ -821,7 +861,7 @@ pub fn fit_mdl_dp(
                     let h2 = hypot2(ctrl_c[3][0] - ctrl_c[2][0], ctrl_c[3][1] - ctrl_c[2][1]);
                     if h1 <= 1.05 * ch_l + 1e-6 && h2 <= 1.05 * ch_l + 1e-6 {
                         let rough = cubic_curv_roughness(&ctrl_c, s);
-                        let cost_c = bic_c + sse_c / sigma2 + 0.15 * rough;
+                        let cost_c = bic_c + sse_c / sigma2 + 0.15 * rough + short_pen;
                         if !has_best || cost_c < best_cost {
                             has_best = true;
                             best_cost = cost_c;

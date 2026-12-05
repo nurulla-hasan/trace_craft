@@ -1042,15 +1042,15 @@ def polish_chain_g1_and_coalesce(
     n_w = len(work)
     i = 0
     while i < n_w:
-        if not is_st[i] or lens[i] >= 8.0 * S:
+        if not is_st[i] or lens[i] >= 24.0 * S:
             out_a.append(work[i])
             i += 1
             continue
         j = i
         cum_turn = 0.0
-        while j + 1 < n_w and is_st[j + 1] and lens[j + 1] < 8.0 * S:
+        while j + 1 < n_w and is_st[j + 1] and lens[j + 1] < 24.0 * S:
             dot = float(dirs[j] @ dirs[j + 1])
-            if not (0.980 <= dot <= 0.99996):
+            if not (0.966 <= dot <= 0.99996):
                 break
             ang_step = math.acos(max(-1.0, min(1.0, dot)))
             if cum_turn + ang_step > math.radians(110.0):
@@ -1066,24 +1066,25 @@ def polish_chain_g1_and_coalesce(
                 pts_list.append(0.5 * (c_r[0] + c_r[3]))
             pts_list.append(run[-1][3])
             pts = np.asarray(pts_list, dtype=np.float64)
+            verts = np.asarray([c_r[0] for c_r in run] + [run[-1][3]], dtype=np.float64)
             ch = pts[-1] - pts[0]
             chL = float(np.hypot(ch[0], ch[1]))
             if chL > 1e-6:
                 arc_l = float(np.hypot(*np.diff(pts, axis=0).T).sum())
                 if arc_l <= 1.9 * chL:
-                    ta = _parabolic_start_tan(pts)
+                    ta = _parabolic_start_tan(verts)
                     if i > 0 or closed:
                         prev_c = work[(i - 1) % n_w]
                         t_prev = _unit(prev_c[3] - prev_c[2])
                         if float(t_prev @ dirs[i]) >= 0.9659:
                             ta = t_prev
-                    tb_in = _parabolic_start_tan(pts[::-1])
+                    tb_in = _parabolic_start_tan(verts[::-1])
                     if j + 1 < n_w or closed:
                         nxt_c = work[(j + 1) % n_w]
                         t_nxt = _unit(nxt_c[1] - nxt_c[0])
                         if float(dirs[j] @ t_nxt) >= 0.9659:
                             tb_in = -t_nxt
-                    err_lim = (0.085 * S) if chL >= 6.0 * S else (0.11 * S)
+                    err_lim = (0.095 * S) if chL >= 6.0 * S else (0.115 * S)
                     c_fit, max_e, _ = _fit_cubic_span(pts, ta, tb_in, err_lim)
                     h1 = float(np.hypot(*(c_fit[1] - c_fit[0])))
                     h2 = float(np.hypot(*(c_fit[3] - c_fit[2])))
@@ -1097,15 +1098,68 @@ def polish_chain_g1_and_coalesce(
             out_a.append(work[i])
             i += 1
 
-    # Pass B: Absorb smooth <1.8*S micro-segments into neighbor cubics
+    # Pass B: Absorb smooth <2.1*S micro-segments (including one_smooth corner stubs & closed wrap-around)
     ts9 = np.linspace(0.0, 1.0, 9)[:, None]
     mt9 = 1.0 - ts9
     def _eval9(c: np.ndarray) -> np.ndarray:
         return (mt9 ** 3) * c[0] + 3.0 * (mt9 ** 2) * ts9 * c[1] + 3.0 * mt9 * (ts9 ** 2) * c[2] + (ts9 ** 3) * c[3]
 
+    def _try_absorb_pair(
+        c1: np.ndarray, c2: np.ndarray,
+        prev_seg: np.ndarray | None, next_seg: np.ndarray | None,
+        is_first_open: bool, is_last_open: bool,
+    ) -> np.ndarray | None:
+        L1 = float(np.hypot(*(c1[3] - c1[0])))
+        L2 = float(np.hypot(*(c2[3] - c2[0])))
+        if min(L1, L2) >= 2.1 * S or _is_locked_hv(c1) or _is_locked_hv(c2):
+            return None
+        t1_e = _unit(c1[3] - c1[2])
+        t2_s = _unit(c2[1] - c2[0])
+        if float(t1_e @ t2_s) < 0.966:
+            return None
+        t_s = _unit(c1[1] - c1[0])
+        t_e = _unit(c2[3] - c2[2])
+        if float(t_s @ t_e) <= -0.45:
+            return None
+        ch = c2[3] - c1[0]
+        chL = float(np.hypot(ch[0], ch[1]))
+        if chL < 1e-6:
+            return None
+        pts17 = np.vstack([_eval9(c1), _eval9(c2)[1:]])
+        arc_l = float(np.hypot(*np.diff(pts17, axis=0).T).sum())
+        if arc_l > 1.9 * chL:
+            return None
+        err_b_pair = (0.105 * S) if min(L1, L2) < 1.2 * S else (0.095 * S)
+        r1 = _cubic_curv_roughness(c1, S=S)
+        r2 = _cubic_curv_roughness(c2, S=S)
+
+        def _accept_merge(cm: np.ndarray, me: float) -> bool:
+            if me > err_b_pair:
+                return False
+            h1 = float(np.hypot(*(cm[1] - cm[0])))
+            h2 = float(np.hypot(*(cm[3] - cm[2])))
+            return (
+                h1 <= 1.15 * chL
+                and h2 <= 1.15 * chL
+                and _cubic_curv_roughness(cm, S=S) <= 1.30 * (r1 + r2 + 0.30)
+            )
+
+        c_m, max_e, _ = _fit_cubic_span(pts17, t_s, -t_e, err_b_pair)
+        if _accept_merge(c_m, max_e):
+            return c_m
+        if min(L1, L2) < 1.6 * S:
+            if L1 < 1.6 * S <= L2 and (is_first_open or (prev_seg is not None and float(_unit(prev_seg[3] - prev_seg[2]) @ t_s) < 0.966)):
+                c_m, max_e, _ = _fit_cubic_span(pts17, _parabolic_start_tan(pts17), -t_e, err_b_pair)
+                if _accept_merge(c_m, max_e):
+                    return c_m
+            elif L2 < 1.6 * S <= L1 and (is_last_open or (next_seg is not None and float(t_e @ _unit(next_seg[1] - next_seg[0])) < 0.966)):
+                c_m, max_e, _ = _fit_cubic_span(pts17, t_s, _parabolic_start_tan(pts17[::-1]), err_b_pair)
+                if _accept_merge(c_m, max_e):
+                    return c_m
+        return None
+
     cur = out_a
-    err_b = 0.095 * S
-    for _ in range(2):
+    for _ in range(3):
         if len(cur) < 2 or (closed and len(cur) <= 3):
             break
         nxt_list: list[np.ndarray] = []
@@ -1117,56 +1171,102 @@ def polish_chain_g1_and_coalesce(
                 nxt_list.append(cur[k])
                 k += 1
                 continue
-            c1, c2 = cur[k], cur[k + 1]
-            L1 = float(np.hypot(*(c1[3] - c1[0])))
-            L2 = float(np.hypot(*(c2[3] - c2[0])))
-            if min(L1, L2) >= 1.5 * S or _is_locked_hv(c1) or _is_locked_hv(c2):
-                nxt_list.append(c1)
-                k += 1
+            prev_s = cur[(k - 1) % nc] if (closed or k > 0) else None
+            next_s = cur[(k + 2) % nc] if (closed or k + 2 < nc) else None
+            c_m = _try_absorb_pair(
+                cur[k], cur[k + 1], prev_s, next_s,
+                is_first_open=(not closed and k == 0),
+                is_last_open=(not closed and k + 1 == nc - 1),
+            )
+            if c_m is not None:
+                nxt_list.append(c_m)
+                k += 2
+                changed = True
                 continue
-            t1_e = _unit(c1[3] - c1[2])
-            t2_s = _unit(c2[1] - c2[0])
-            if float(t1_e @ t2_s) < 0.980:
-                nxt_list.append(c1)
-                k += 1
-                continue
-            t_s = _unit(c1[1] - c1[0])
-            t_e = _unit(c2[3] - c2[2])
-            if float(t_s @ t_e) <= -0.45:
-                nxt_list.append(c1)
-                k += 1
-                continue
-            ch = c2[3] - c1[0]
-            chL = float(np.hypot(ch[0], ch[1]))
-            if chL < 1e-6:
-                nxt_list.append(c1)
-                k += 1
-                continue
-            pts17 = np.vstack([_eval9(c1), _eval9(c2)[1:]])
-            arc_l = float(np.hypot(*np.diff(pts17, axis=0).T).sum())
-            if arc_l > 1.9 * chL:
-                nxt_list.append(c1)
-                k += 1
-                continue
-            c_m, max_e, _ = _fit_cubic_span(pts17, t_s, -t_e, err_b)
-            h1 = float(np.hypot(*(c_m[1] - c_m[0])))
-            h2 = float(np.hypot(*(c_m[3] - c_m[2])))
-            if max_e <= err_b and h1 <= 1.15 * chL and h2 <= 1.15 * chL:
-                r1 = _cubic_curv_roughness(c1, S=S)
-                r2 = _cubic_curv_roughness(c2, S=S)
-                if _cubic_curv_roughness(c_m, S=S) <= 1.25 * (r1 + r2 + 0.30):
-                    nxt_list.append(c_m)
-                    k += 2
-                    changed = True
-                    continue
-            nxt_list.append(c1)
+            nxt_list.append(cur[k])
             k += 1
+        if closed and len(nxt_list) >= 4:
+            c_wrap = _try_absorb_pair(
+                nxt_list[-1], nxt_list[0], nxt_list[-2], nxt_list[1],
+                is_first_open=False, is_last_open=False,
+            )
+            if c_wrap is not None:
+                nxt_list[-1] = c_wrap
+                nxt_list.pop(0)
+                changed = True
         cur = nxt_list
         if not changed:
             break
 
     # Pass C: Lock all residual smooth joins to <0.5 deg G1
     _align_mild_g1(cur, None, closed=closed, S=S)
+
+    # Pass D: Snap L - C/Q - L rounded corner fillets to exact tangent-continuous circular arcs
+    n_d = len(cur)
+    if (n_d >= 4 if closed else n_d >= 3):
+        max_triples = n_d if closed else (n_d - 2)
+        idx_d = 0
+        while idx_d < max_triples:
+            i_p = idx_d
+            i_m = (idx_d + 1) % n_d
+            i_n = (idx_d + 2) % n_d
+            seg_p, seg_m, seg_n = cur[i_p], cur[i_m], cur[i_n]
+            Lp = float(np.hypot(*(seg_p[3] - seg_p[0])))
+            Lm = float(np.hypot(*(seg_m[3] - seg_m[0])))
+            Ln = float(np.hypot(*(seg_n[3] - seg_n[0])))
+            if (
+                Lp >= 2.0 * S
+                and Ln >= 2.0 * S
+                and Lm >= 0.8 * S
+                and _is_straight_cubic(seg_p, S=S, tol=0.09)
+                and _is_straight_cubic(seg_n, S=S, tol=0.09)
+                and not _is_straight_cubic(seg_m, S=S, tol=0.09)
+            ):
+                u1 = _unit(seg_p[3] - seg_p[0])
+                u2 = _unit(seg_n[3] - seg_n[0])
+                dot12 = float(u1 @ u2)
+                if -0.766 <= dot12 <= 0.766:
+                    theta = math.acos(max(-1.0, min(1.0, dot12)))
+                    t_ms = _unit(seg_m[1] - seg_m[0])
+                    t_me = _unit(seg_m[3] - seg_m[2])
+                    if float(u1 @ t_ms) >= 0.966 and float(t_me @ u2) >= 0.966:
+                        det = float(u1[0] * u2[1] - u1[1] * u2[0])
+                        if abs(det) > 1e-5:
+                            dp_v = seg_m[3] - seg_m[0]
+                            s_f = float(dp_v[0] * u2[1] - dp_v[1] * u2[0]) / det
+                            t_f = float(u1[0] * dp_v[1] - u1[1] * dp_v[0]) / det
+                            d_f = 0.5 * (s_f + t_f)
+                            if (
+                                s_f > 0.3 * S
+                                and t_f > 0.3 * S
+                                and abs(s_f - t_f) <= 0.70 * S
+                                and abs(s_f - d_f) <= 0.35 * S
+                                and abs(t_f - d_f) <= 0.35 * S
+                            ):
+                                V_f = 0.5 * ((seg_m[0] + s_f * u1) + (seg_m[3] - t_f * u2))
+                                Pa = V_f - d_f * u1
+                                Pb = V_f + d_f * u2
+                                rem_p = float((Pa - seg_p[0]) @ u1)
+                                rem_n = float((seg_n[3] - Pb) @ u2)
+                                if rem_p >= 1.0 * S and rem_n >= 1.0 * S:
+                                    r_f = d_f / math.tan(0.5 * theta)
+                                    if 0.55 * S <= r_f <= 80.0 * S:
+                                        n1 = np.array([-u1[1], u1[0]], dtype=np.float64)
+                                        if float(u2 @ n1) < 0.0:
+                                            n1 = -n1
+                                        cen_f = Pa + r_f * n1
+                                        pts_m = _eval9(seg_m)
+                                        max_rad_err = float(np.max(np.abs(np.hypot(pts_m[:, 0] - cen_f[0], pts_m[:, 1] - cen_f[1]) - r_f)))
+                                        if max_rad_err <= 0.085 * S:
+                                            k_h = (4.0 / 3.0) * math.tan(0.25 * theta) * r_f
+                                            dp_new = Pa - seg_p[0]
+                                            dn_new = seg_n[3] - Pb
+                                            cur[i_p] = np.array([seg_p[0], seg_p[0] + dp_new / 3.0, seg_p[0] + 2.0 * dp_new / 3.0, Pa], dtype=np.float64)
+                                            cur[i_m] = np.array([Pa, Pa + k_h * u1, Pb - k_h * u2, Pb], dtype=np.float64)
+                                            cur[i_n] = np.array([Pb, Pb + dn_new / 3.0, Pb + 2.0 * dn_new / 3.0, seg_n[3]], dtype=np.float64)
+                                            idx_d += 2
+                                            continue
+            idx_d += 1
 
     if flip:
         cur = [c[::-1].copy() for c in cur[::-1]]
