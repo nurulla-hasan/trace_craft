@@ -1115,7 +1115,8 @@ def polish_chain_g1_and_coalesce(
             return None
         t1_e = _unit(c1[3] - c1[2])
         t2_s = _unit(c2[1] - c2[0])
-        if float(t1_e @ t2_s) < 0.966:
+        min_dot = 0.883 if min(L1, L2) < 1.35 * S else 0.966
+        if float(t1_e @ t2_s) < min_dot:
             return None
         t_s = _unit(c1[1] - c1[0])
         t_e = _unit(c2[3] - c2[2])
@@ -1138,10 +1139,11 @@ def polish_chain_g1_and_coalesce(
                 return False
             h1 = float(np.hypot(*(cm[1] - cm[0])))
             h2 = float(np.hypot(*(cm[3] - cm[2])))
+            r_slack = 0.95 if min(L1, L2) < 1.35 * S else 0.30
             return (
                 h1 <= 1.15 * chL
                 and h2 <= 1.15 * chL
-                and _cubic_curv_roughness(cm, S=S) <= 1.30 * (r1 + r2 + 0.30)
+                and _cubic_curv_roughness(cm, S=S) <= 1.30 * (r1 + r2 + r_slack)
             )
 
         c_m, max_e, _ = _fit_cubic_span(pts17, t_s, -t_e, err_b_pair)

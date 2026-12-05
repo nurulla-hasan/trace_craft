@@ -3707,6 +3707,57 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         drift_crisp = float(np.abs(c_crisp[0]["pts"][:, 0] - x_crisp).max()) / S
         self.assertLess(drift_crisp, 0.05, f"Unshifted crisp ink drifted {drift_crisp:.4f} px")
 
+    def test_phase23_compact_micro_cubics_corner_suppression_and_short_q_emit(self) -> None:
+        import math
+        from . import global_optimizer as GO
+        from . import svg_emit as SE
+
+        S = 4.0
+        # Test A: 0.95*S micro-cubic joined at ~19 deg (dot=0.9455, < 0.966) to a 10*S smooth curve
+        # with <= 0.105*S deviation -> Phase 23 Pass B absorbs it into 1 cubic!
+        ang_k = math.radians(19.0)
+        p0 = np.array([0.0, 0.0])
+        p1 = np.array([0.95 * S, 0.0])
+        u2s = np.array([math.cos(ang_k), math.sin(ang_k)])
+        p2 = p1 + 10.0 * S * np.array([math.cos(math.radians(29.0)), math.sin(math.radians(29.0))])
+        u2e = np.array([math.cos(math.radians(39.0)), math.sin(math.radians(39.0))])
+        # Sharp corner before micro-cubic (-40 deg) so releasing start tangent allows smooth fit within 0.105*S
+        pre = np.array([[-8.0 * S * math.cos(math.radians(40.0)), 8.0 * S * math.sin(math.radians(40.0))],
+                        [-4.0 * S * math.cos(math.radians(40.0)), 4.0 * S * math.sin(math.radians(40.0))],
+                        [-2.0 * S * math.cos(math.radians(40.0)), 2.0 * S * math.sin(math.radians(40.0))],
+                        p0], dtype=np.float64)
+        c_mic = np.array([p0, p0 + 0.36 * S * np.array([1.0, 0.0]), p1 - 0.36 * S * np.array([1.0, 0.0]), p1], dtype=np.float64)
+        ch2 = float(np.hypot(*(p2 - p1)))
+        c_big = np.array([p1, p1 + 0.34 * ch2 * u2s, p2 - 0.34 * ch2 * u2e, p2], dtype=np.float64)
+        chain_f = [pre, c_mic, c_big]
+        out_f = GO.polish_chain_g1_and_coalesce(chain_f, S=S, closed=False, err=0.95)
+        out_r = GO.polish_chain_g1_and_coalesce([c[::-1].copy() for c in chain_f[::-1]], S=S, closed=False, err=0.95)
+        self.assertEqual(len(out_f), 2, f"1.1*S micro-cubic with 21-deg join failed Pass B absorption: len={len(out_f)}")
+        self.assertEqual(len(out_r), 2)
+        np.testing.assert_allclose(np.array(out_f), np.array([c[::-1] for c in out_r[::-1]]), atol=1e-6)
+
+        # Test B: Short 1.8*S cubic with ~0.072*S quad error emits 'q' (and S=4.0 1.5*S 0.032*S bow emits 'l')
+        q0 = np.array([0.0, 0.0])
+        q1 = np.array([0.9 * S, 1.0 * S])
+        q2 = np.array([1.8 * S, 0.0])
+        cub_q = np.array([
+            q0,
+            q0 + 0.57 * (q1 - q0),
+            q2 + 0.57 * (q1 - q2),
+            q2,
+        ], dtype=np.float64)
+        d_q, _ = SE.seg_rel(cub_q, S, 0.0, 0.0, (0, 0), line_tol=0.12, arc_tol=0.18, quad_tol=0.22)
+        self.assertTrue(d_q.startswith("q"), f"Short 1.8*S cubic with ~0.072*S quad dev did not emit 'q': {d_q}")
+
+        cub_l = np.array([
+            [0.0, 0.0],
+            [0.5 * S, 0.032 * S],
+            [1.0 * S, 0.032 * S],
+            [1.5 * S, 0.0],
+        ], dtype=np.float64)
+        d_l, _ = SE.seg_rel(cub_l, S, 0.0, 0.0, (0, 0), line_tol=0.12, arc_tol=0.18, quad_tol=0.22)
+        self.assertTrue(d_l.startswith("l"), f"Short 1.5*S micro-bow (0.032*S) did not emit 'l': {d_l}")
+
 
 if __name__ == "__main__":
     unittest.main()

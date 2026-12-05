@@ -57,7 +57,7 @@ def seg_rel(c, S, ox, oy, cur, line_tol=None, arc_tol=None, quad_tol=None):
     dev2 = abs((p2x - p0x) * nx + (p2y - p0y) * ny)
     dev_max = dev1 if dev1 > dev2 else dev2
     if dev_max < line_tol * S:
-        if S <= 1.5 or L < 0.45 * S or dev_max < 0.025 * S:
+        if S <= 1.5 or L < 0.45 * S or dev_max < 0.025 * S or (L < 2.0 * S and dev_max < 0.040 * S):
             return 'l' + _join([fnum(d0), fnum(d1)]), e
         u_chx = chx / L
         u_chy = chy / L
@@ -156,7 +156,7 @@ def seg_rel(c, S, ox, oy, cur, line_tol=None, arc_tol=None, quad_tol=None):
                         qiy = int(round((q1y_1 * inv_s + oy) * 100.0))
                         return 'q' + _join([fnum(qix - cur[0]), fnum(qiy - cur[1]), fnum(d0), fnum(d1)]), e
         else:
-            q_lim = min(quad_tol, 0.06) * S
+            q_lim = min(quad_tol, 0.085 if L < 2.0 * S else 0.06) * S
             if has_ray:
                 max_q_err = 0.0
                 for idx_t, (b0, b1, b2, b3) in enumerate(_ARC_BASIS):
