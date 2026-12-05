@@ -4964,6 +4964,223 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         runs_wall = CS._scan_locked_straight_runs(Q_wall, S=S, closed_loop=False)
         self.assertEqual(len(runs_wall), 1, f"Expected 1 locked straight wall between tight corners, got {runs_wall}")
 
+    def test_phase39_align_mild_g1_weighted_long_arcs_symmetric(self) -> None:
+        import math
+        from . import global_optimizer as GO
+
+        S = 4.0
+        # Asymmetric curved cubics (4*S and 24*S) meeting at a 10 deg kink:
+        # length-weighted alignment absorbs more angle in the short handle so both shifts stay bounded.
+        ang = math.radians(10.0)
+        p0 = np.array([0.0, 0.0])
+        pm = np.array([4.0 * S, 0.0])
+        u2 = np.array([math.cos(ang), math.sin(ang)])
+        p3 = pm + 24.0 * S * u2
+        # Give c1 and c2 slight curvature perpendicular to their chords so neither is classified straight
+        c1 = np.array([p0, p0 + np.array([1.33 * S, -0.45 * S]), pm - np.array([1.33 * S, 0.0]), pm], dtype=np.float64)
+        n2_perp = np.array([-u2[1], u2[0]])
+        c2 = np.array([pm, pm + 8.0 * S * u2, p3 - 8.0 * S * u2 + 1.2 * S * n2_perp, p3], dtype=np.float64)
+
+        fwd = [c1.copy(), c2.copy()]
+        GO._align_mild_g1(fwd, ["C", "C"], closed=False, S=S)
+        t1 = (fwd[0][3] - fwd[0][2]) / np.hypot(*(fwd[0][3] - fwd[0][2]))
+        t2 = (fwd[1][1] - fwd[1][0]) / np.hypot(*(fwd[1][1] - fwd[1][0]))
+        join_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(t1 @ t2)))))
+        self.assertLess(join_deg, 0.5, f"Expected weighted G1 alignment < 0.5 deg, got {join_deg:.3f} deg")
+
+        rev = [c2[::-1].copy(), c1[::-1].copy()]
+        GO._align_mild_g1(rev, ["C", "C"], closed=False, S=S)
+        rev_back = [c[::-1].copy() for c in rev[::-1]]
+        self.assertTrue(np.allclose(fwd[0], rev_back[0], atol=1e-12) and np.allclose(fwd[1], rev_back[1], atol=1e-12))
+
+    def test_phase39_polish_ll_20deg_bend_and_lc_g1(self) -> None:
+        import math
+        from . import global_optimizer as GO
+
+        S = 4.0
+        # 1. Non-HV 20 deg L-L bend -> smoothed to < 0.5 deg G1
+        a1 = math.radians(15.0)
+        a2 = math.radians(35.0)
+        u1 = np.array([math.cos(a1), math.sin(a1)])
+        u2 = np.array([math.cos(a2), math.sin(a2)])
+        p0 = np.array([0.0, 0.0])
+        pm = p0 + 10.0 * S * u1
+        p2 = pm + 10.0 * S * u2
+        c1 = np.array([p0, p0 + (pm - p0) / 3.0, p0 + 2.0 * (pm - p0) / 3.0, pm], dtype=np.float64)
+        c2 = np.array([pm, pm + (p2 - pm) / 3.0, pm + 2.0 * (p2 - pm) / 3.0, p2], dtype=np.float64)
+        sm = GO.polish_chain_g1_and_coalesce([c1, c2], S=S, closed=False)
+        t_out = (sm[0][3] - sm[0][2]) / np.hypot(*(sm[0][3] - sm[0][2]))
+        t_in = (sm[1][1] - sm[1][0]) / np.hypot(*(sm[1][1] - sm[1][0]))
+        deg_ll = math.degrees(math.acos(max(-1.0, min(1.0, float(t_out @ t_in)))))
+        self.assertLess(deg_ll, 0.5, f"Expected 20 deg L-L bend smoothed to < 0.5 deg, got {deg_ll:.3f}")
+
+        # 2. 90 deg HV box corner stays sharp (~90 deg)
+        h0 = np.array([0.0, 0.0]); h1 = np.array([12.0 * S, 0.0]); h2 = np.array([12.0 * S, 12.0 * S])
+        ch = np.array([h0, h0 + (h1 - h0) / 3.0, h0 + 2.0 * (h1 - h0) / 3.0, h1], dtype=np.float64)
+        cv = np.array([h1, h1 + (h2 - h1) / 3.0, h1 + 2.0 * (h2 - h1) / 3.0, h2], dtype=np.float64)
+        box = GO.polish_chain_g1_and_coalesce([ch, cv], S=S, closed=False)
+        tb1 = (box[0][3] - box[0][2]) / np.hypot(*(box[0][3] - box[0][2]))
+        tb2 = (box[1][1] - box[1][0]) / np.hypot(*(box[1][1] - box[1][0]))
+        deg_box = math.degrees(math.acos(max(-1.0, min(1.0, float(tb1 @ tb2)))))
+        self.assertGreater(deg_box, 85.0, f"Expected 90 deg HV box corner preserved, got {deg_box:.2f}")
+
+        # 3. 15 deg L-C join -> aligned to < 0.5 deg G1
+        p_l0 = np.array([0.0, 0.0]); p_lm = np.array([3.0 * S, 0.0])
+        ang_c = math.radians(15.0)
+        uc = np.array([math.cos(ang_c), math.sin(ang_c)])
+        nc = np.array([-uc[1], uc[0]])
+        p_ce = p_lm + 6.0 * S * uc + 1.0 * S * nc
+        cl = np.array([p_l0, p_l0 + (p_lm - p_l0) / 3.0, p_l0 + 2.0 * (p_lm - p_l0) / 3.0, p_lm], dtype=np.float64)
+        cc = np.array([p_lm, p_lm + 2.0 * S * uc, p_ce - 2.0 * S * uc + 0.5 * S * nc, p_ce], dtype=np.float64)
+        lc = GO.polish_chain_g1_and_coalesce([cl, cc], S=S, closed=False)
+        tl = (lc[0][3] - lc[0][2]) / np.hypot(*(lc[0][3] - lc[0][2]))
+        tc = (lc[1][1] - lc[1][0]) / np.hypot(*(lc[1][1] - lc[1][0]))
+        deg_lc = math.degrees(math.acos(max(-1.0, min(1.0, float(tl @ tc)))))
+        self.assertLess(deg_lc, 0.5, f"Expected 15 deg L-C join aligned to < 0.5 deg, got {deg_lc:.3f}")
+
+    def test_phase39_pass_d_micro_fillet_snaps_to_circular_arc(self) -> None:
+        import math
+        from . import global_optimizer as GO
+        from . import svg_emit as SE
+
+        S = 4.0
+        # 90 deg corner fillet with chord Lm ~ 0.735*S (< 0.8*S old floor, r_f ~ 0.52*S > 0.5*S svg_emit floor)
+        r = 0.52 * S
+        k = (4.0 / 3.0) * math.tan(math.pi / 8.0) * r
+        p0 = np.array([0.0, 0.0])
+        pa = np.array([5.0 * S, 0.0])
+        pb = np.array([5.0 * S + r, r])
+        p3 = np.array([5.0 * S + r, 5.0 * S])
+        seg_p = np.array([p0, p0 + (pa - p0) / 3.0, p0 + 2.0 * (pa - p0) / 3.0, pa], dtype=np.float64)
+        # Perturb middle fillet tangents ~10 deg so Pass D aligns & snaps to exact circular arc
+        ang_p = math.radians(10.0)
+        seg_m = np.array([
+            pa,
+            pa + k * np.array([math.cos(ang_p), math.sin(ang_p)]),
+            pb - k * np.array([math.sin(ang_p), math.cos(ang_p)]),
+            pb,
+        ], dtype=np.float64)
+        seg_n = np.array([pb, pb + (p3 - pb) / 3.0, pb + 2.0 * (p3 - pb) / 3.0, p3], dtype=np.float64)
+        out = GO.polish_chain_g1_and_coalesce([seg_p, seg_m, seg_n], S=S, closed=False)
+        self.assertEqual(len(out), 3)
+        cmd_m, _ = SE.seg_rel(out[1], S=S, ox=0.0, oy=0.0, cur=(int(round(pa[0] / S * 100.0)), int(round(pa[1] / S * 100.0))))
+        self.assertTrue(cmd_m.startswith("a"), f"Expected micro-fillet to snap to circular arc 'a', got {cmd_m}")
+
+    def test_phase39b_prim_loop_d_circle_and_ellipse_zero_pole_kink(self) -> None:
+        import math
+        import re
+        from . import primitives as PR
+
+        S = 4.0
+
+        def _check_loop(pr):
+            d_fwd = PR.prim_loop_d(pr, S=S, ox=0.0, oy=0.0, rev=False)
+            d_rev = PR.prim_loop_d(pr, S=S, ox=0.0, oy=0.0, rev=True)
+            pat = re.compile(
+                r"^M(-?[\d.]+) (-?[\d.]+)"
+                r"A(-?[\d.]+) (-?[\d.]+) (-?[\d.]+) 0 ([01]) (-?[\d.]+) (-?[\d.]+)"
+                r"A(-?[\d.]+) (-?[\d.]+) (-?[\d.]+) 0 ([01]) (-?[\d.]+) (-?[\d.]+)z$"
+            )
+            mf = pat.match(d_fwd)
+            mr = pat.match(d_rev)
+            self.assertIsNotNone(mf, f"Unexpected prim_loop_d format: {d_fwd}")
+            self.assertIsNotNone(mr, f"Unexpected rev prim_loop_d format: {d_rev}")
+            x0, y0 = float(mf.group(1)), float(mf.group(2))
+            rx_e, ry_e, rot_e = float(mf.group(3)), float(mf.group(4)), float(mf.group(5))
+            sweep_e = int(mf.group(6))
+            x1, y1 = float(mf.group(7)), float(mf.group(8))
+            x2, y2 = float(mf.group(13)), float(mf.group(14))
+            self.assertEqual((x0, y0), (x2, y2))
+            # Shared boundary endpoints remain identical on rev=True
+            self.assertEqual((x0, y0), (float(mr.group(1)), float(mr.group(2))))
+            self.assertEqual((x1, y1), (float(mr.group(7)), float(mr.group(8))))
+            self.assertNotEqual(mf.group(6), mr.group(6))
+            chord = math.hypot(x1 - x0, y1 - y0)
+            self.assertLessEqual(2.0 * rx_e, chord + 1e-9, f"2*rx ({2*rx_e}) > chord ({chord}) causes pole kink in {d_fwd}")
+
+            # Verify exact W3C SVG arc pole tangent kink < 0.1 deg between arc 1 end and arc 2 start at (x1, y1)
+            rad = math.radians(rot_e)
+            cr, sr = math.cos(rad), math.sin(rad)
+            dx2, dy2 = 0.5 * (x0 - x1), 0.5 * (y0 - y1)
+            x1p = cr * dx2 + sr * dy2
+            y1p = -sr * dx2 + cr * dy2
+            rx_s, ry_s = rx_e, ry_e
+            lam = (x1p * x1p) / (rx_s * rx_s) + (y1p * y1p) / (ry_s * ry_s)
+            if lam > 1.0:
+                s = math.sqrt(lam)
+                rx_s *= s
+                ry_s *= s
+            denom = rx_s * rx_s * y1p * y1p + ry_s * ry_s * x1p * x1p
+            num = max(0.0, rx_s * rx_s * ry_s * ry_s - denom)
+            coef = math.sqrt(num / denom) * (1.0 if sweep_e == 1 else -1.0)
+            cxp = coef * rx_s * y1p / ry_s
+            cyp = coef * (-ry_s) * x1p / rx_s
+            sgn = 1.0 if sweep_e == 1 else -1.0
+            # At pole p1 = (-x1p, -y1p): arc1 ends with center (cxp, cyp); arc2 starts with center (-cxp, -cyp)
+            v1 = (-sgn * rx_s * (-y1p - cyp) / ry_s, sgn * ry_s * (-x1p - cxp) / rx_s)
+            v2 = (-sgn * rx_s * (-y1p + cyp) / ry_s, sgn * ry_s * (-x1p + cxp) / rx_s)
+            n1, n2 = math.hypot(*v1), math.hypot(*v2)
+            dot_p = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)))
+            pole_kink_deg = math.degrees(math.acos(dot_p))
+            self.assertLess(pole_kink_deg, 0.1, f"Pole kink {pole_kink_deg:.3f} deg in {d_fwd}")
+
+        _check_loop({"kind": "circle", "cx": 77.285 * S, "cy": 52.69 * S, "rx": 0.896 * S, "ry": 0.896 * S, "rot": 0.0, "cw": True})
+        _check_loop({"kind": "ellipse", "cx": 42.13 * S, "cy": 88.47 * S, "rx": 6.43 * S, "ry": 3.17 * S, "rot": 33.7, "cw": False})
+
+    def test_phase39b_pass_b3_smooths_15deg_kink_next_to_hv_wall(self) -> None:
+        import math
+        from . import global_optimizer as GO
+
+        S = 4.0
+        # 1. 7.0*S tilted line meeting a 9.3*S vertical HV wall at 15 deg -> smoothed to < 0.5 deg G1
+        p0 = np.array([120.35 * S, 504.80 * S])
+        pm = np.array([122.15 * S, 511.53 * S])
+        p2 = np.array([122.15 * S, 520.84 * S])
+        c1 = np.array([p0, p0 + (pm - p0) / 3.0, p0 + 2.0 * (pm - p0) / 3.0, pm], dtype=np.float64)
+        c2 = np.array([pm, pm + (p2 - pm) / 3.0, pm + 2.0 * (p2 - pm) / 3.0, p2], dtype=np.float64)
+        sm = GO.polish_chain_g1_and_coalesce([c1, c2], S=S, closed=False)
+        t_out = (sm[0][3] - sm[0][2]) / np.hypot(*(sm[0][3] - sm[0][2]))
+        t_in = (sm[1][1] - sm[1][0]) / np.hypot(*(sm[1][1] - sm[1][0]))
+        deg_15 = math.degrees(math.acos(max(-1.0, min(1.0, float(t_out @ t_in)))))
+        self.assertLess(deg_15, 0.5, f"Expected 15 deg L-L kink next to vertical wall smoothed < 0.5 deg, got {deg_15:.3f}")
+
+        # 2. 90 deg HV box corner stays sharp (> 85 deg)
+        b0 = np.array([0.0, 0.0]); b1 = np.array([18.0 * S, 0.0]); b2 = np.array([18.0 * S, 18.0 * S])
+        bh = np.array([b0, b0 + (b1 - b0) / 3.0, b0 + 2.0 * (b1 - b0) / 3.0, b1], dtype=np.float64)
+        bv = np.array([b1, b1 + (b2 - b1) / 3.0, b1 + 2.0 * (b2 - b1) / 3.0, b2], dtype=np.float64)
+        box = GO.polish_chain_g1_and_coalesce([bh, bv], S=S, closed=False)
+        tb1 = (box[0][3] - box[0][2]) / np.hypot(*(box[0][3] - box[0][2]))
+        tb2 = (box[1][1] - box[1][0]) / np.hypot(*(box[1][1] - box[1][0]))
+        deg_box = math.degrees(math.acos(max(-1.0, min(1.0, float(tb1 @ tb2)))))
+        self.assertGreater(deg_box, 85.0, f"Expected 90 deg HV box corner preserved, got {deg_box:.2f}")
+
+    def test_phase39c_scan_locked_straight_runs_unlocks_organic_egg_shoulder_keeps_box_walls(self) -> None:
+        import math
+        from . import curve_solver as CS
+
+        S = 4.0
+        # 1. Organic egg/pumpkin shoulder: 9.3*S near-vertical tangent transitioning into an R=40*S arc -> unlocked!
+        r_arc = 40.0 * S
+        th_e = np.linspace(-math.radians(30.0), 0.0, 24, endpoint=False)
+        arc_part = np.stack([r_arc * (np.cos(th_e) - 1.0), r_arc * np.sin(th_e)], axis=1)
+        ys_v = np.linspace(0.0, 9.3 * S, int(round(9.3 * S / 2.0)) + 1)
+        vert_part = np.stack([np.zeros_like(ys_v), ys_v], axis=1)
+        Q_egg = np.vstack([arc_part, vert_part])
+        runs_egg = CS._scan_locked_straight_runs(Q_egg, S=S, closed_loop=False)
+        self.assertEqual(runs_egg, [], f"Organic shoulder should not lock straight vertical run, got {runs_egg}")
+
+        # 2. Genuine 10*S straight wall flanked by 2.5*S 90-deg rounded-rect corners -> MUST keep 1 locked run!
+        r_c = 2.5 * S
+        th_l = np.linspace(math.pi, math.pi / 2.0, 10, endpoint=False)
+        c_l = np.stack([-5.0 * S + r_c * np.cos(th_l), -r_c + r_c * np.sin(th_l)], axis=1)
+        xs_w = np.linspace(-5.0 * S, 5.0 * S, int(round(10.0 * S / 2.0)) + 1)
+        wall = np.stack([xs_w, np.zeros_like(xs_w)], axis=1)
+        th_r = np.linspace(math.pi / 2.0, 0.0, 10)[1:]
+        c_r = np.stack([5.0 * S + r_c * np.cos(th_r), -r_c + r_c * np.sin(th_r)], axis=1)
+        Q_box = np.vstack([c_l, wall, c_r])
+        runs_box = CS._scan_locked_straight_runs(Q_box, S=S, closed_loop=False)
+        self.assertEqual(len(runs_box), 1, f"Expected 10*S box wall with 2.5*S corners to stay locked, got {runs_box}")
+
 
 if __name__ == "__main__":
     unittest.main()

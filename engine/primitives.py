@@ -1,4 +1,5 @@
 """Geometric SVG primitive detection (<circle>, <ellipse>, <rect rx>) and 1x radius de-hallucination."""
+import math
 import numpy as np
 import cv2
 from .svg_emit import _fmt
@@ -240,10 +241,35 @@ def prim_loop_d(pr, S, ox, oy, rev=False):
                     f'L{_fmt(p[2][0])} {_fmt(p[2][1])}A{rs} {rs} 0 0 0 {_fmt(p[1][0])} {_fmt(p[1][1])}'
                     f'L{_fmt(p[0][0])} {_fmt(p[0][1])}z')
     rx = pr['rx'] / S; ry = pr['ry'] / S
+    sweep = (0 if pr['cw'] else 1) if rev else (1 if pr['cw'] else 0)
+    if S > 1.5:
+        if pr['kind'] != 'ellipse':
+            cx_q = round(float(cx), 2)
+            cy_q = round(float(cy), 2)
+            rx_q = round(float(rx), 2)
+            if rx_q >= 0.01:
+                p0x_q, p0y_q = cx_q + rx_q, cy_q
+                p1x_q, p1y_q = cx_q - rx_q, cy_q
+                r_str = _fmt(rx_q)
+                return (f'M{_fmt(p0x_q)} {_fmt(p0y_q)}'
+                        f'A{r_str} {r_str} 0 0 {sweep} {_fmt(p1x_q)} {_fmt(p1y_q)}'
+                        f'A{r_str} {r_str} 0 0 {sweep} {_fmt(p0x_q)} {_fmt(p0y_q)}z')
+        else:
+            p0x_q = round(float(cx + rx * ca), 2)
+            p0y_q = round(float(cy + rx * sa), 2)
+            p1x_q = round(float(cx - rx * ca), 2)
+            p1y_q = round(float(cy - rx * sa), 2)
+            half_ch = 0.5 * math.hypot(p0x_q - p1x_q, p0y_q - p1y_q)
+            rx_q = min(round(float(rx), 2), math.floor(half_ch * 100.0 + 1e-9) / 100.0)
+            ry_q = round(float(ry), 2)
+            if rx_q >= 0.01 and ry_q >= 0.01:
+                rot_q = math.degrees(math.atan2(p0y_q - p1y_q, p0x_q - p1x_q))
+                return (f'M{_fmt(p0x_q)} {_fmt(p0y_q)}'
+                        f'A{_fmt(rx_q)} {_fmt(ry_q)} {_fmt(rot_q)} 0 {sweep} {_fmt(p1x_q)} {_fmt(p1y_q)}'
+                        f'A{_fmt(rx_q)} {_fmt(ry_q)} {_fmt(rot_q)} 0 {sweep} {_fmt(p0x_q)} {_fmt(p0y_q)}z')
     dx, dy = rx * ca, rx * sa
     p0x, p0y = cx + dx, cy + dy
     p1x, p1y = cx - dx, cy - dy
-    sweep = (0 if pr['cw'] else 1) if rev else (1 if pr['cw'] else 0)
     r_str = _fmt(rot) if pr['kind'] == 'ellipse' else '0'
     return (f'M{_fmt(p0x)} {_fmt(p0y)}'
             f'A{_fmt(rx)} {_fmt(ry)} {r_str} 0 {sweep} {_fmt(p1x)} {_fmt(p1y)}'

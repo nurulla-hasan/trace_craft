@@ -1066,6 +1066,18 @@ def _scan_locked_straight_runs(Q_scan, S=4.0, closed_loop=False):
                         if qf is not None and qf[1] <= 0.16 * S:
                             is_smooth_curve = True
                             break
+                        if (
+                            S >= 2.0
+                            and chL_t <= 14.0 * S
+                            and arc_e is not None
+                            and arc_e[1] >= 18.0 * S
+                            and arc_e[2] <= 0.36 * S
+                            and arc_e[7] <= 0.65 * np.pi
+                        ):
+                            _, ce_e, _ = _fit_cubic_span(sub_e, ta, -tb, 0.28 * S)
+                            if ce_e <= 0.28 * S:
+                                is_smooth_curve = True
+                                break
                     if not is_smooth_curve:
                         runs.append((t0, t1, c_t, u_t))
                         i = t1 + 1
