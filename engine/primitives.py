@@ -272,7 +272,7 @@ def dehallucinate_rect_radius_1x(pr, L, pal_rgb, raw_crop, pad=8, S=4):
     if min(abs(pr['rot'] - a) for a in (-90.0, 0.0, 90.0)) > 3.0:
         return pr
     min_dim = min(pr['w'], pr['h'])
-    if min_dim > 30.0 * S or not (0.75 * S < pr['r'] < 0.68 * min_dim / 2.0):
+    if min_dim > 30.0 * S or not (0.75 * S < pr['r'] <= 0.5 * min_dim + 0.05 * S):
         return pr
 
     rad = np.radians(pr['rot'])
@@ -310,50 +310,69 @@ def dehallucinate_rect_radius_1x(pr, L, pal_rgb, raw_crop, pad=8, S=4):
     hw_1x = hw / S
     hh_1x = hh / S
     r_cur_1x = pr['r'] / S
+    offs = np.array([0.125, 0.375, 0.625, 0.875], dtype=np.float64)
+    ox_g, oy_g = np.meshgrid(offs, offs)
+    sub_dx = ox_g.ravel()[None, :]
+    sub_dy = oy_g.ravel()[None, :]
+    grid = (0.35, 0.50, 0.70, 0.95, 1.25, 1.50, 1.85, 2.25, 2.75, 3.30, 3.90)
+    cands = [r_c for r_c in grid if r_c < r_cur_1x] + [r_cur_1x]
 
-    px_set = set()
-    for sx in (-1.0, 1.0):
-        for sy in (-1.0, 1.0):
+    def _best_r_for_corners(corner_signs):
+        px_set = set()
+        for sx, sy in corner_signs:
             u_c = sx * hw_1x
             v_c = sy * hh_1x
             xc = cx_1x + u_c * ca - v_c * sa
             yc = cy_1x + u_c * sa + v_c * ca
             if not (0.0 <= xc < W_raw and 0.0 <= yc < H_raw):
-                return pr
+                return None
             px0, py0 = int(round(xc)), int(round(yc))
             for dx in (-1, 0, 1):
                 for dy in (-1, 0, 1):
                     px, py = px0 + dx, py0 + dy
                     if 0 <= px < W_raw and 0 <= py < H_raw:
                         px_set.add((px, py))
-    if not px_set:
+        if not px_set:
+            return None
+        pts_s = sorted(px_set)
+        pxs = np.array([p[0] for p in pts_s], dtype=np.int32)
+        pys = np.array([p[1] for p in pts_s], dtype=np.int32)
+        raw_obs = raw_crop[pys, pxs, ::-1].astype(np.float64)
+        xs_sub = pxs[:, None] + sub_dx - cx_1x
+        ys_sub = pys[:, None] + sub_dy - cy_1x
+        au_s = np.abs(xs_sub * ca + ys_sub * sa)
+        av_s = np.abs(-xs_sub * sa + ys_sub * ca)
+        best_sc = None
+        best_r = r_cur_1x
+        for r_1x in cands:
+            qx = au_s - (hw_1x - r_1x)
+            qy = av_s - (hh_1x - r_1x)
+            sdf = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r_1x
+            cov = (sdf <= 0.0).mean(axis=1)
+            pred = cov[:, None] * c_in[None, :] + (1.0 - cov[:, None]) * c_out[None, :]
+            rms = float(np.sqrt(np.mean(np.sum((pred - raw_obs) ** 2, axis=1))))
+            sc = rms + 0.22 * r_1x
+            if best_sc is None or sc < best_sc:
+                best_sc = sc
+                best_r = r_1x
+        return best_r
+
+    if max(pr['w'], pr['h']) >= 2.0 * min_dim and r_cur_1x >= 0.45 * (min_dim / S):
+        if pr['w'] >= pr['h']:
+            end0 = ((-1.0, -1.0), (-1.0, 1.0))
+            end1 = ((1.0, -1.0), (1.0, 1.0))
+        else:
+            end0 = ((-1.0, -1.0), (1.0, -1.0))
+            end1 = ((-1.0, 1.0), (1.0, 1.0))
+        r0 = _best_r_for_corners(end0)
+        r1 = _best_r_for_corners(end1)
+        if r0 is not None and r1 is not None:
+            if abs(r0 - r1) >= 1.1 and min(r0, r1) <= 1.0 and max(r0, r1) >= 2.0:
+                return None
         return pr
 
-    pxs = np.array([p[0] for p in sorted(px_set)], dtype=np.int32)
-    pys = np.array([p[1] for p in sorted(px_set)], dtype=np.int32)
-    raw_obs = raw_crop[pys, pxs, ::-1].astype(np.float64)
-    offs = np.array([0.125, 0.375, 0.625, 0.875], dtype=np.float64)
-    ox_g, oy_g = np.meshgrid(offs, offs)
-    sub_dx = ox_g.ravel()[None, :]
-    sub_dy = oy_g.ravel()[None, :]
-    xs_sub = pxs[:, None] + sub_dx - cx_1x
-    ys_sub = pys[:, None] + sub_dy - cy_1x
-    au_s = np.abs(xs_sub * ca + ys_sub * sa)
-    av_s = np.abs(-xs_sub * sa + ys_sub * ca)
-
-    grid = (0.35, 0.50, 0.70, 0.95, 1.25, 1.50, 1.85, 2.25, 2.75, 3.30, 3.90)
-    cands = [r_c for r_c in grid if r_c < r_cur_1x] + [r_cur_1x]
-    best_sc = None
-    best_r = r_cur_1x
-    for r_1x in cands:
-        qx = au_s - (hw_1x - r_1x)
-        qy = av_s - (hh_1x - r_1x)
-        sdf = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r_1x
-        cov = (sdf <= 0.0).mean(axis=1)
-        pred = cov[:, None] * c_in[None, :] + (1.0 - cov[:, None]) * c_out[None, :]
-        rms = float(np.sqrt(np.mean(np.sum((pred - raw_obs) ** 2, axis=1))))
-        sc = rms + 0.22 * r_1x
-        if best_sc is None or sc < best_sc:
-            best_sc = sc
-            best_r = r_1x
+    all_corners = ((-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0))
+    best_r = _best_r_for_corners(all_corners)
+    if best_r is None:
+        return pr
     return dict(pr, r=float(best_r * S))

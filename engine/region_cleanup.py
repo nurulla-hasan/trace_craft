@@ -200,7 +200,8 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
         return L, cols
     L = L.copy()
     cols = dict(cols)
-    for _pass in range(2):
+    only_1e = False
+    for _pass in range(3):
         ids = [i for i in cols if i >= 0]
         if len(ids) < 2:
             break
@@ -264,7 +265,7 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
             # (1) Residual AA blend sliver strictly between TWO DIFFERENT neighbours (a != c):
             # A genuine 2-sided AA ribbon has BOTH neighbours covering a full flank (>=22% of fg_border each,
             # >=74% combined) and thin cross-section (< 0.85, or small corner wedge < 1.15 & area1 < 18).
-            if ((thick1[b] < min(blend_thick, 0.85)) or (thick1[b] < 1.15 and area1[b] < 18.0)) and len(nbrs) >= 2 and fg_border > 0:
+            if (not only_1e) and ((thick1[b] < min(blend_thick, 0.85)) or (thick1[b] < 1.15 and area1[b] < 18.0)) and len(nbrs) >= 2 and fg_border > 0:
                 best = None
                 top_n = [n for n, cnt in nbrs[:4] if n in col and area4[n] > area4[b] * 0.7]
                 for i1 in range(len(top_n)):
@@ -308,7 +309,7 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
             # (1b) Chroma-bled dark-ink edge smudge (JPEG 4:2:0 / AI warm-hue darkening at concave V-corners):
             # A tiny thin dark sliver (area < 14 1x-px, thick < 1.05, lum < 65) wedged between jet-black (lum < 25)
             # and a brighter same-hue fill (lum > lum_b + 30, hue diff < 32 deg) -> split cleanly between fill & black.
-            if thick1[b] < 1.05 and area1[b] < 14.0 and lum_map[b] < 65.0 and len(nbrs) >= 2:
+            if (not only_1e) and thick1[b] < 1.05 and area1[b] < 14.0 and lum_map[b] < 65.0 and len(nbrs) >= 2:
                 blk_n = [n for n, cnt in nbrs if n in col and lum_map[n] < 25.0 and cnt >= 0.20 * perim4[b]]
                 if blk_n:
                     a_blk = blk_n[0]
@@ -336,7 +337,7 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
             # (1c) Misassigned-color AA / faded dark-rib fragment rescue:
             # Small thin region whose region colour `col[b]` strongly disagrees (>42 RGB) with its actual `den` pixels,
             # while actual `den` sits cleanly between two flanking neighbours (a, c) -> dissolve and reconnect dark ribs.
-            if thick1[b] < 1.35 and area1[b] < 16.0 and len(nbrs) >= 2 and fg_border > 0:
+            if (not only_1e) and thick1[b] < 1.35 and area1[b] < 16.0 and len(nbrs) >= 2 and fg_border > 0:
                 m_b = (L == b)
                 pix_rgb = den[m_b][:, ::-1].astype(float)
                 den_mean = pix_rgb.mean(axis=0)
@@ -383,7 +384,7 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                         continue
 
             # (1d) Misassigned tiny isolated AA dot or anomalous high-chroma leak inside interior fills:
-            if area1[b] < 9.0 and bg_border4[b] == 0 and len(nbrs) >= 1 and fg_border > 0:
+            if (not only_1e) and area1[b] < 9.0 and bg_border4[b] == 0 and len(nbrs) >= 1 and fg_border > 0:
                 a_dom, cnt_dom = nbrs[0]
                 m_b = (L == b)
                 den_mean = den[m_b][:, ::-1].astype(float).mean(axis=0)
@@ -467,8 +468,11 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                                     or (hd_den <= 28.0 and d_cd >= 22.0)
                                 )
                                 if hull_ok and min(mw_col, mw_den) <= 0.86:
-                                    c_mat = np.array(distinct_cols, dtype=np.float64)
-                                    d2 = ((pix_rgb[:, None, :] - c_mat[None, :, :]) ** 2).sum(axis=2)
+                                    c_mat = np.clip(np.array(distinct_cols, dtype=np.float32), 0.0, 255.0) / 255.0
+                                    c_lab = cv2.cvtColor(c_mat.reshape(-1, 1, 3), cv2.COLOR_RGB2Lab).reshape(-1, 3)
+                                    p_mat = np.clip(pix_rgb.astype(np.float32), 0.0, 255.0) / 255.0
+                                    p_lab = cv2.cvtColor(p_mat.reshape(-1, 1, 3), cv2.COLOR_RGB2Lab).reshape(-1, 3)
+                                    d2 = ((p_lab[:, None, :] - c_lab[None, :, :]) ** 2).sum(axis=2)
                                     best_c = d2.argmin(axis=1)
                                     ys_b, xs_b = np.where(m_b)
                                     H_l, W_l = L.shape
@@ -507,6 +511,9 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                                     changed = True
                                     changed_1e = True
                                     continue
+
+            if only_1e:
+                continue
 
             # (2) Exterior-rim crust: ultra-thin small sliver touching transparent background (-1) whose foreground
             # border is dominated (>=72%) by a single neighbour `a` of similar hue or linear white AA. Never absorbs jet-black outlines.
@@ -664,8 +671,12 @@ def absorb_halos(L, cols, den, S=4, halo_thick=2.4, halo_dc=42.0, blend_thick=1.
                     a = best_a[1]
                     L[L == b] = a
                     area4[a] += area4[b]; area4[b] = 0; changed = True
-        if not changed or (topology_safe and not changed_1e):
+        if not changed:
             break
+        if topology_safe and (_pass >= 1 or not changed_1e):
+            if only_1e:
+                break
+            only_1e = True
     uniq = sorted(int(u) for u in np.unique(L) if u >= 0)
     remap = {u: k for k, u in enumerate(uniq)}
     lut = np.full(max(uniq) + 1 if uniq else 1, -1, np.int32)
@@ -929,21 +940,33 @@ def merge_blur_transitions_mdl(L, cols, den, S=4):
         N = max(ids) + 1
         area4 = np.bincount(L[L >= 0].ravel(), minlength=N).astype(float)
         area1 = area4 / (S * S)
+        perim4 = np.zeros(N, float)
         adj = defaultdict(lambda: defaultdict(int))
         touches_bg = np.zeros(N, dtype=bool)
         for a_s, b_s in ((L[:, :-1], L[:, 1:]), (L[:-1, :], L[1:, :])):
-            m = (a_s != b_s) & (a_s >= 0) & (b_s >= 0)
-            if m.any():
-                codes, cnt = np.unique(a_s[m].astype(np.int64) * N + b_s[m], return_counts=True)
-                for cd, c in zip(codes.tolist(), cnt.tolist()):
-                    x, y = cd // N, cd % N
-                    adj[x][y] += c; adj[y][x] += c
-            m_abg = (a_s >= 0) & (b_s < 0)
-            if m_abg.any():
-                touches_bg[np.unique(a_s[m_abg])] = True
-            m_bbg = (b_s >= 0) & (a_s < 0)
-            if m_bbg.any():
-                touches_bg[np.unique(b_s[m_bbg])] = True
+            m_diff = a_s != b_s
+            if m_diff.any():
+                aa, bb = a_s[m_diff], b_s[m_diff]
+                ma = aa >= 0; mb = bb >= 0
+                if ma.any():
+                    u, c = np.unique(aa[ma], return_counts=True)
+                    perim4[u] += c
+                if mb.any():
+                    u, c = np.unique(bb[mb], return_counts=True)
+                    perim4[u] += c
+                mab = ma & mb
+                if mab.any():
+                    codes, cnt = np.unique(aa[mab].astype(np.int64) * N + bb[mab], return_counts=True)
+                    for cd, c in zip(codes.tolist(), cnt.tolist()):
+                        x, y = cd // N, cd % N
+                        adj[x][y] += c; adj[y][x] += c
+                m_abg = ma & ~mb
+                if m_abg.any():
+                    touches_bg[np.unique(aa[m_abg])] = True
+                m_bbg = mb & ~ma
+                if m_bbg.any():
+                    touches_bg[np.unique(bb[m_bbg])] = True
+        thick1 = (area4 / np.maximum(perim4, 1.0)) / S
         g_med_map = _compute_crack_sharpness(L, N, den)
         col = {i: np.asarray(cols[i], float) for i in ids if area4[i] > 0}
         keys = list(col.keys())
@@ -983,8 +1006,12 @@ def merge_blur_transitions_mdl(L, cols, den, S=4):
             dh = min(abs(ha - hb), 180.0 - abs(ha - hb)) * 2.0
 
             case1 = (
-                dc < 46.0 and d_de < 18.5
-                and area1[b] < 220.0 and area1[b] <= 0.26 * area1[a]
+                dc < 46.0
+                and area1[b] < 220.0
+                and (
+                    (d_de < 18.5 and area1[b] <= 0.26 * area1[a])
+                    or (d_de < 22.0 and sharp < 0.30 and g_med < 12.0 and dh <= 12.0 and area1[b] < 80.0 and area1[b] <= 0.46 * area1[a])
+                )
                 and ((sa > 30.0 and sb > 30.0 and dh <= 20.0) or max(sa, sb) <= 32.0)
                 and sharp < 0.46 and g_med < 16.5
             )
@@ -994,10 +1021,25 @@ def merge_blur_transitions_mdl(L, cols, den, S=4):
                 and (lum_m[a] - 50.0) < lum_m[b] < (lum_m[a] - 6.0)
                 and dc < 48.0 and sharp < 0.62
             )
-            if not (case1 or case2):
+            case3 = (
+                dc < 72.0 and d_de < 30.0
+                and area1[b] < 36.0 and thick1[b] < 0.95 and area1[b] <= 0.65 * area1[a]
+                and min(lum_m[a], lum_m[b]) >= 170.0
+                and sa > 30.0 and sb > 30.0 and dh <= 10.0
+                and sharp < 0.25 and g_med < 14.0
+            )
+            shared_ab = float(adj[b].get(a, 0))
+            case4 = (
+                len(adj[b]) >= 2
+                and shared_ab >= 0.25 * max(perim4[b], 1.0)
+                and area1[b] < 125.0 and thick1[b] < 1.38 and area1[b] <= 0.12 * area1[a]
+                and sa > 30.0 and sb > 30.0 and dh <= 10.0
+                and d_de < 10.5 and dc < 44.0
+            )
+            if not (case1 or case2 or case3 or case4):
                 continue
             wa, wb = area4[a], area4[b]
-            if not case2 and wa < 2.5 * wb:
+            if case1 and (not case2) and (not case3) and (not case4) and wa < 2.5 * wb:
                 col[a] = (col[a] * wa + col[b] * wb) / max(wa + wb, 1.0)
                 lum_m[a] = 0.299 * col[a][0] + 0.587 * col[a][1] + 0.114 * col[a][2]
             area4[a] = wa + wb; area4[b] = 0.0; parent[b] = a; changed = True

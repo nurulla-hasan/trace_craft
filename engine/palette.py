@@ -575,7 +575,9 @@ def _prune_thin_aa_ribbons(lab, pure_seeds, ys, xs, seed_lbl, C_arr_kept, mask, 
         adj_ids: set[int] = set()
         if ring.any():
             u_a, c_a = np.unique(sub_lbl[ring], return_counts=True)
-            adj_ids = {int(u) for u, cnt in zip(u_a, c_a) if int(u) in active and cnt >= 4}
+            tot_r = max(1, int(c_a.sum()))
+            min_cnt = max(4, int(round(0.05 * tot_r)))
+            adj_ids = {int(u) for u, cnt in zip(u_a, c_a) if int(u) in active and cnt >= min_cnt}
 
         cands = sorted(a for a in active if a != k and counts_k[a] > counts_k[k])
         has_non_dark_adj = any(not is_dark_k[a] for a in adj_ids)

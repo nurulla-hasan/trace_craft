@@ -1039,9 +1039,37 @@ def _scan_locked_straight_runs(Q_scan, S=4.0, closed_loop=False):
                 sin_hv_t = min(abs(float(u_t[0])), abs(float(u_t[1])))
                 min_trim = (6.5 * S) if sin_hv_t < sin_2deg else (7.5 * S)
                 if chL_t >= min_trim and err_t <= max_err and rms_t <= max_rms:
-                    runs.append((t0, t1, c_t, u_t))
-                    i = t1 + 1
-                    continue
+                    # Smooth-curve continuity guard: skip locking short straight chords inside gentle arcs/quads
+                    ext = max(8, int(round(4.0 * S)))
+                    ext_windows = []
+                    if t0 >= 4:
+                        ext_windows.append((max(0, t0 - ext), t1))
+                    if m - 1 - t1 >= 4:
+                        ext_windows.append((t0, min(m - 1, t1 + ext)))
+                    if t0 >= 3 and m - 1 - t1 >= 3:
+                        ext_windows.append((max(0, t0 - ext), min(m - 1, t1 + ext)))
+                    is_smooth_curve = False
+                    for e0, e1 in ext_windows:
+                        if e1 - e0 < 8:
+                            continue
+                        sub_e = Q_scan[e0:e1 + 1]
+                        if float(np.abs((sub_e - c_t) @ n_t).max()) < 0.40 * S:
+                            continue
+                        arc_e = _fit_arc_endpoints(sub_e)
+                        if arc_e is not None and arc_e[2] <= 0.16 * S and arc_e[7] <= 0.85 * np.pi:
+                            is_smooth_curve = True
+                            break
+                        k_t = max(1, min(4, len(sub_e) // 4))
+                        ta = _unit(sub_e[k_t] - sub_e[0])
+                        tb = _unit(sub_e[-1] - sub_e[-1 - k_t])
+                        qf = _fit_quad_span(sub_e, ta, tb)
+                        if qf is not None and qf[1] <= 0.16 * S:
+                            is_smooth_curve = True
+                            break
+                    if not is_smooth_curve:
+                        runs.append((t0, t1, c_t, u_t))
+                        i = t1 + 1
+                        continue
         i += 1
     return runs
 

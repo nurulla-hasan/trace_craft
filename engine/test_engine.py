@@ -4548,6 +4548,422 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
         self.assertEqual(cmap["#ffda84"], "#ffda84", f"Bright eye iris #ffda84 wrongly collapsed: {cmap}")
 
+    def test_phase33_local_sliver_merge_and_shadow_preservation(self) -> None:
+        import cv2
+        from . import region_cleanup as RC
+
+        S = 4
+        # (a) case1 ultra-diffuse (dE~19, ratio~0.29) + (b) case3 diffuse bright tip + (c) case4 thin sliver + thick shadow preserved
+        L = np.full((160, 240), 0, dtype=np.int32)  # Region 0: main purple #8b44ad (dominant fill)
+        L[10:20, 10:90] = 1     # Region 1: thin purple rim sliver (#703196, thick~1.11 < 1.38, area1=50 < 125) -> case4 merges into 0
+        L[10:20, 90:130] = 2    # Region 2: orange neighbor (#ff780e) so Region 1 has >= 2 neighbors
+        L[40:100, 10:60] = 3    # Region 3: thick purple cel-shadow (#703196, thick~3.41, area1=187.5) -> MUST preserve!
+        L[40:100, 60:110] = 4   # Region 4: main yellow (#ffc82a, area1=187.5)
+        L[40:76, 110:134] = 5   # Region 5: ultra-diffuse dark-yellow sliver (#ffa719, area1=54, ratio=0.29) -> case1 merges into 4
+        L[118:150, 110:158] = 6 # Region 6: bright highlight (#ffdc7a, area1=96)
+        L[110:118, 110:158] = 7 # Region 7: diffuse bright tip (#ffdd3b, area1=24 < 36, thick~0.86 < 0.95) -> case3 merges into 6
+
+        cols = {
+            0: np.array([139.0, 68.0, 173.0]),   # #8b44ad
+            1: np.array([112.0, 49.0, 150.0]),   # #703196 (thin sliver)
+            2: np.array([255.0, 120.0, 14.0]),   # #ff780e
+            3: np.array([112.0, 49.0, 150.0]),   # #703196 (thick shadow)
+            4: np.array([255.0, 200.0, 42.0]),   # #ffc82a
+            5: np.array([255.0, 167.0, 25.0]),   # #ffa719
+            6: np.array([255.0, 220.0, 122.0]),  # #ffdc7a
+            7: np.array([255.0, 221.0, 59.0]),   # #ffdd3b
+        }
+        den = np.zeros((160, 240, 3), dtype=np.uint8)
+        for rid, rgb in cols.items():
+            den[L == rid] = np.clip(np.round(rgb[::-1]), 0, 255).astype(np.uint8)
+        # Create diffuse transitions across 5<->4 and 7<->6 without blurring nearby purple Region 0
+        den54 = np.where((L == 5)[..., None], cols[5][::-1], cols[4][::-1]).astype(np.uint8)
+        den54 = cv2.GaussianBlur(den54, (17, 17), 5.0)
+        m_diff54 = np.zeros(L.shape, dtype=bool)
+        m_diff54[40:76, 102:118] = True
+        den[m_diff54] = den54[m_diff54]
+
+        den76 = np.where((L == 7)[..., None], cols[7][::-1], cols[6][::-1]).astype(np.uint8)
+        den76 = cv2.GaussianBlur(den76, (21, 21), 6.0)
+        m_diff76 = np.zeros(L.shape, dtype=bool)
+        m_diff76[112:124, 110:158] = True
+        den[m_diff76] = den76[m_diff76]
+
+        L_out, cols_out = RC.merge_blur_transitions_mdl(L, cols, den, S=S)
+        # Keep main purple (0), orange (2), thick shadow (3), main yellow (4), highlight (6) -> 5 regions left
+        self.assertEqual(len(cols_out), 5, f"Expected regions 1, 5, 7 merged and 3 preserved (5 left), got {len(cols_out)}: {cols_out}")
+        # Thick shadow pixels (row 70, col 35) must keep their own distinct region vs Region 0 (row 70, col 5)
+        self.assertNotEqual(int(L_out[70, 35]), int(L_out[70, 5]), "Thick deliberate cel-shadow was wrongly swallowed!")
+        # Thin rim sliver (row 15, col 50) must merge into main purple (row 70, col 5)
+        self.assertEqual(int(L_out[15, 50]), int(L_out[70, 5]), "Thin low-saliency rim sliver failed to merge via case4!")
+        # Ultra-diffuse yellow sliver (row 58, col 120) must merge into main yellow (row 70, col 80)
+        self.assertEqual(int(L_out[58, 120]), int(L_out[70, 80]), "Ultra-diffuse yellow sliver failed to merge via case1!")
+        # Diffuse bright tip (row 114, col 130) must merge into highlight (row 130, col 130)
+        self.assertEqual(int(L_out[114, 130]), int(L_out[130, 130]), "Diffuse bright highlight tip failed to merge via case3!")
+
+    def test_phase34_cocircular_tjunction_indented_and_hooked_spokes(self) -> None:
+        import math
+        from collections import defaultdict
+        from . import topology as TOP
+
+        S = 4.0
+        cx, cy, R = 200.0, 200.0, 38.0 * S
+        n_segs = 12
+        n_pts = 32
+        chains = []
+        v_coords = []
+        for k in range(n_segs):
+            th = (2.0 * math.pi * k) / n_segs
+            r_v = R - (0.65 * S if k in (0, 3, 6, 9) else 0.0)
+            th_v = th + (0.04 if k == 1 else 0.0)  # ~1.5*S azimuthal shift on k=1
+            v_coords.append(np.array([cx + r_v * math.cos(th_v), cy + r_v * math.sin(th_v)], dtype=np.float64))
+
+        for k in range(n_segs):
+            th0 = (2.0 * math.pi * k) / n_segs
+            th1 = (2.0 * math.pi * ((k + 1) % n_segs)) / n_segs
+            if th1 < th0:
+                th1 += 2.0 * math.pi
+            ts = np.linspace(th0, th1, n_pts)
+            pts = np.column_stack([cx + R * np.cos(ts), cy + R * np.sin(ts)])
+            pts[0] = v_coords[k].copy()
+            pts[-1] = v_coords[(k + 1) % n_segs].copy()
+            # Smoothly blend 3 samples near indented vertices without moving m_trim..end-m_trim
+            if k in (0, 1, 3, 6, 9):
+                d0 = pts[0] - np.array([cx + R * math.cos(th0), cy + R * math.sin(th0)])
+                pts[1] += 0.6 * d0
+                pts[2] += 0.3 * d0
+            kn = (k + 1) % n_segs
+            if kn in (0, 1, 3, 6, 9):
+                d1 = pts[-1] - np.array([cx + R * math.cos(th1), cy + R * math.sin(th1)])
+                pts[-2] += 0.6 * d1
+                pts[-3] += 0.3 * d1
+            chains.append({"pts": pts, "closed": False, "v": (k, kn), "left": 0, "right": 1})
+
+        # Add hooked radial spoke at k=1: body along true radius at th=2*pi/12, tip hooked over last 2.5*S
+        th_sp = (2.0 * math.pi * 1) / n_segs
+        u_rad = np.array([math.cos(th_sp), math.sin(th_sp)], dtype=np.float64)
+        cen = np.array([cx, cy], dtype=np.float64)
+        n_sp = 60
+        i1 = int(round(2.5 * S))
+        rs = R - np.arange(n_sp, dtype=np.float64) * 1.0
+        sp_pts = cen[None, :] + rs[:, None] * u_rad[None, :]
+        p_anc = sp_pts[i1].copy()
+        for j in range(i1):
+            t_j = j / float(i1)
+            sp_pts[j] = (1.0 - t_j) * v_coords[1] + t_j * p_anc
+        chains.append({"pts": sp_pts, "closed": False, "v": (1, 100), "left": 2, "right": 3})
+
+        # Add clean spoke at k=0 to test spoke tapering
+        u_r0 = np.array([1.0, 0.0], dtype=np.float64)
+        sp0 = cen[None, :] + rs[:, None] * u_r0[None, :]
+        sp0[0] = v_coords[0].copy()
+        chains.append({"pts": sp0, "closed": False, "v": (0, 101), "left": 3, "right": 4})
+
+        starts = {0: defaultdict(list)}
+        ends = {}
+        for k in range(n_segs):
+            e_t = (k, False)
+            starts[0][k].append(e_t)
+            ends[e_t] = (k + 1) % n_segs
+
+        ov = TOP.align_cocircular_tjunctions(chains, starts, None, ends, S=S)
+        self.assertEqual(len(ov), n_segs, f"Expected all {n_segs} loop chains overridden, got {len(ov)}")
+        for k in range(n_segs):
+            p_end = np.asarray(chains[k]["pts"][0], dtype=np.float64)
+            self.assertAlmostEqual(float(np.hypot(*(p_end - cen))), R, delta=1e-2)
+        # Watertight at k=1 and k=0, and hooked spoke ci=12 straightened near true radius
+        self.assertLess(float(np.hypot(*(chains[12]["pts"][0] - chains[1]["pts"][0]))), 1e-6)
+        self.assertLess(float(np.hypot(*(chains[13]["pts"][0] - chains[0]["pts"][0]))), 1e-6)
+        v_tip = chains[12]["pts"][i1] - chains[12]["pts"][0]
+        v_body = chains[12]["pts"][min(n_sp - 1, int(round(8.5 * S)))] - chains[12]["pts"][i1]
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, float((v_tip @ v_body) / (np.hypot(*v_tip) * np.hypot(*v_body)))))))
+        self.assertLess(ang, 10.0, f"Hooked spoke failed to straighten: remaining angle={ang:.2f}deg")
+
+    def test_phase34_post_cleanup_1e_cascading_aa_bridge(self) -> None:
+        from . import region_cleanup as RC
+
+        S = 4
+        L = np.full((120, 120), 1, dtype=np.int32)  # Region 1: #8b44ad (left/top)
+        L[:, 60:] = 2                              # Region 2: #ff780e (right)
+        L[72:, :] = 3                              # Region 3: #ffc82a (bottom)
+        # Central 3-way AA-bridge tan sliver (#e9b074): 3x40 = 120 px4 = 7.5 px^2, thick1 ~ 0.35 < 0.50
+        L[32:72, 58:61] = 4
+        # Shielding sliver 5 (#703196, 2x38 = 76 px4 = 4.75 px^2, thick1 ~ 0.24) covering >35% of Region 4's border
+        # so Pass 0 absorbs 5 into Region 1 (3a) while Region 4 dissolves via (1e) once exposed on the next pass.
+        L[32:70, 56:58] = 5
+        # Secondary tiny 3-way pinwheel hub 6 elsewhere that triggers changed_1e=True on Pass 0
+        # so the cascading dissolution of Region 4 exercises the Pass 2 only_1e cleanup loop.
+        L[70:73, 20:32] = 6
+        L[70:73, 32:40] = 2
+
+        cols = {
+            1: np.array([139.0, 68.0, 173.0]),   # #8b44ad
+            2: np.array([255.0, 120.0, 14.0]),   # #ff780e
+            3: np.array([255.0, 200.0, 42.0]),   # #ffc82a
+            4: np.array([233.0, 176.0, 116.0]),  # #e9b074 (3-way AA bridge)
+            5: np.array([128.0, 62.0, 162.0]),   # #803ea2 (within dc<24 of #8b44ad -> absorbed by (3a) into 1)
+            6: np.array([233.0, 176.0, 116.0]),  # #e9b074 tiny 3-way hub on Pass 0
+        }
+        den = np.zeros((120, 120, 3), dtype=np.uint8)
+        for rid, rgb in cols.items():
+            den[L == rid] = np.clip(np.round(rgb[::-1]), 0, 255).astype(np.uint8)
+        # Give region 4 and region 6 multi-fill mixed gradients (den_iqr >= 25) so (1e) recognizes them as AA webs
+        den[32:72, 58:60] = cols[1][::-1].astype(np.uint8)
+        den[32:72, 60:61] = cols[2][::-1].astype(np.uint8)
+        den[64:72, 58:61] = cols[3][::-1].astype(np.uint8)
+        den[70:72, 20:26] = cols[1][::-1].astype(np.uint8)
+        den[70:72, 26:32] = cols[2][::-1].astype(np.uint8)
+        den[72:73, 20:32] = cols[3][::-1].astype(np.uint8)
+
+        L_out, cols_out = RC.absorb_halos(L, cols, den, S=S)
+        # Center coordinates [32:72, 58:61] should no longer contain any #e9b074 region
+        center_rids = set(int(u) for u in np.unique(L_out[32:72, 58:61]))
+        tan_remaining = [
+            rid for rid in center_rids
+            if rid in cols_out and float(np.linalg.norm(cols_out[rid] - cols[4])) < 5.0
+        ]
+        self.assertEqual(tan_remaining, [], f"3-way AA bridge #e9b074 failed to dissolve after shielding sliver cleared: {cols_out}")
+
+    def test_phase35_dehallucinate_rejects_asymmetric_u_capsule(self) -> None:
+        import cv2
+        from . import primitives as PR
+
+        S = 4
+        pad = 8
+        H, W = 60, 40
+        bg_rgb = np.array([32, 4, 6], dtype=np.uint8)
+        fg_rgb = np.array([233, 176, 116], dtype=np.uint8)
+
+        def _make_raw(round_top: bool):
+            hi = np.full((H * S, W * S, 3), bg_rgb[::-1], dtype=np.uint8)
+            x0, x1 = 17 * S, 23 * S  # width = 6 * S
+            y0, y1 = 8 * S, 50 * S   # height = 42 * S
+            r = 3 * S
+            hi[y0 + (r if round_top else 0) : y1 - r, x0:x1] = fg_rgb[::-1]
+            # Round bottom corners (y in y1-r..y1)
+            cv2.circle(hi, (x0 + r, y1 - r), r, fg_rgb[::-1].tolist(), -1)
+            if round_top:
+                cv2.circle(hi, (x0 + r, y0 + r), r, fg_rgb[::-1].tolist(), -1)
+            return cv2.resize(hi, (W, H), interpolation=cv2.INTER_AREA)
+
+        L = np.zeros(((H + 2 * pad) * S, (W + 2 * pad) * S), dtype=np.int32)
+        L[(8 + pad) * S : (50 + pad) * S, (17 + pad) * S : (23 + pad) * S] = 1
+        pal_rgb = [tuple(int(v) for v in bg_rgb), tuple(int(v) for v in fg_rgb)]
+        pr = {
+            "kind": "rect",
+            "cx": float((20 + pad) * S),
+            "cy": float((29 + pad) * S),
+            "w": float(42 * S),
+            "h": float(6 * S),
+            "r": float(3 * S),
+            "rot": 90.0,
+        }
+        res_u = PR.dehallucinate_rect_radius_1x(pr, L, pal_rgb, _make_raw(round_top=False), pad=pad, S=S)
+        self.assertIsNone(res_u, f"Asymmetric flat-top/round-bottom U-stick should reject capsule prim, got {res_u}")
+        res_sym = PR.dehallucinate_rect_radius_1x(pr, L, pal_rgb, _make_raw(round_top=True), pad=pad, S=S)
+        self.assertIsNotNone(res_sym)
+        self.assertEqual(res_sym["kind"], "rect")
+
+    def test_phase35_1e_lab_assigns_warm_pinwheel_center_to_orange(self) -> None:
+        from . import region_cleanup as RC
+
+        S = 4
+        L = np.full((120, 120), 1, dtype=np.int32)  # Region 1: #8b44ad (purple)
+        L[:, 60:] = 2                              # Region 2: #ff780e (orange)
+        L[56:, :60] = 3                            # Region 3: #ffc82a (yellow, balanced 3-way border 10:13:15)
+        L[60:, 60:] = 3
+        L[48:64, 58:61] = 4                        # Region 4: small 3-way warm AA bridge touching 1, 2, 3
+
+        cols = {
+            1: np.array([139.0, 68.0, 173.0]),   # #8b44ad
+            2: np.array([255.0, 120.0, 14.0]),   # #ff780e
+            3: np.array([255.0, 200.0, 42.0]),   # #ffc82a
+            4: np.array([212.0, 138.0, 118.0]),  # warm AA bridge within hull(1,2,3) & <42 RGB of den_mean
+        }
+        den = np.zeros((120, 120, 3), dtype=np.uint8)
+        for rid, rgb in cols.items():
+            den[L == rid] = np.clip(np.round(rgb[::-1]), 0, 255).astype(np.uint8)
+        # Warm 1x center pixel RGB (205, 125, 116): closer in sRGB to purple (104.2 vs 113.7), closer in Lab to orange (55.6 vs 67.1)
+        den[48:50, 58:61] = cols[1][::-1].astype(np.uint8)
+        den[50:54, 58:61] = cols[3][::-1].astype(np.uint8)
+        den[54:64, 58:61] = np.array([116, 125, 205], dtype=np.uint8)
+
+        L_out, cols_out = RC.absorb_halos(L, cols, den, S=S)
+        # Identify orange region at (row=30, col=90) and check warm center pixel (row=58, col=59) went to orange
+        orange_id = int(L_out[30, 90])
+        self.assertEqual(int(L_out[58, 59]), orange_id, f"Expected warm center pixel assigned to orange ({orange_id}), got {L_out[58, 59]} in {cols_out}")
+
+    def test_phase36_prune_thin_aa_ribbons_preserves_outlined_thin_fill(self) -> None:
+        from . import palette as PAL
+
+        # Body (#685165), Outline (#000000), Thin Leg Fill (#482b40), Genuine AA Ribbon (#503848)
+        pal_bgr = np.array(
+            [
+                [101, 81, 104],  # 0: body (anchor)
+                [0, 0, 0],       # 1: outline (dark anchor)
+                [64, 43, 72],    # 2: thin leg fill surrounded >90% by outline with 6px touch to body
+                [72, 56, 80],    # 3: genuine AA ribbon sandwiched ~50/50 between body and outline
+            ],
+            dtype=np.uint8,
+        )
+        C_arr = PAL.bgr_to_lab_f32(pal_bgr.reshape(1, -1, 3)).reshape(-1, 3).astype(np.float32)
+
+        H, W = 90, 90
+        mask = np.ones((H, W), dtype=bool)
+        seed_lbl = np.full((H, W), 1, dtype=np.int32)  # dark outline background
+        seed_lbl[:35, :] = 0                           # body anchor (>15% seeds)
+
+        # Outlined thin leg fill (label 2): 3px tall x 60px wide -> p90 < 4.2, ring mostly outline (1),
+        # touching body (0) for only a 6px strip on top-left corner (< 5% of ring)
+        seed_lbl[50:54, 15:75] = 2
+        seed_lbl[46:50, 15:21] = 0  # 6px incidental touch between label 2 and body 0
+
+        # Genuine thin AA ribbon (label 3): 2px tall x 30px wide right along the 0/1 border -> ~50/50 contact
+        seed_lbl[34:36, 45:75] = 3
+
+        pure_seeds = seed_lbl >= 0
+        lab = PAL.bgr_to_lab_f32(pal_bgr[seed_lbl].astype(np.uint8))
+        ys, xs = np.where(pure_seeds)
+        out_lbl, K_out = PAL._prune_thin_aa_ribbons(lab, pure_seeds, ys, xs, seed_lbl.copy(), C_arr.copy(), mask, is_ai=True)
+
+        self.assertEqual(K_out, 3, f"Expected 3 kept labels (ribbon 3 pruned, thin leg fill 2 kept), got {K_out}")
+        # Leg fill interior pixels must retain their distinct label (not merged into body or outline)
+        leg_lbl = int(out_lbl[51, 50])
+        self.assertNotIn(leg_lbl, (int(out_lbl[10, 10]), int(out_lbl[70, 70])), "Outlined thin leg fill should not be pruned!")
+
+    def test_phase36_unmix_rescues_noncollinear_gap_and_blocks_sharp_edge_halo(self) -> None:
+        from . import unmix as UNM
+
+        # 1. Non-collinear 3-way gap: body, eye, cheek (BGR)
+        pal_bgr = np.array([[101, 82, 105], [34, 19, 36], [65, 117, 240]], dtype=np.uint8)
+        mask = np.ones((24, 24), dtype=bool)
+        seed = np.full((24, 24), -1, dtype=np.int32)
+        seed[2:6, 8:16] = 0     # body (d=6 from gap)
+        seed[9:15, 4:8] = 1     # eye (d=3)
+        seed[10:16, 12:18] = 2  # cheek (d=2)
+        den = np.zeros((24, 24, 3), dtype=np.uint8)
+        for k in range(3):
+            den[seed == k] = pal_bgr[k]
+        den[seed < 0] = pal_bgr[0]
+        den[11, 10] = np.array([73, 63, 137], dtype=np.uint8)
+        L = UNM.unmix_edges(den, mask, seed, pal_bgr, smooth_sigma=0.5)
+        self.assertEqual(int(L[11, 10]), 0, f"Expected gap pixel rescued back to body (0), got {L[11, 10]}")
+
+        # 2. Sharp 2-color edge: black vs yellow with nearby olive seed must not get olive halo
+        pal_bgr2 = np.array([[0, 0, 0], [0, 220, 255], [20, 100, 115]], dtype=np.uint8)
+        mask2 = np.ones((20, 20), dtype=bool)
+        seed2 = np.full((20, 20), -1, dtype=np.int32)
+        seed2[:, :8] = 0
+        seed2[:, 11:] = 1
+        seed2[:5, 8:11] = 2
+        den2 = np.zeros((20, 20, 3), dtype=np.uint8)
+        for k in range(3):
+            den2[seed2 == k] = pal_bgr2[k]
+        den2[9, 9] = np.array([0, 110, 128], dtype=np.uint8)
+        L2 = UNM.unmix_edges(den2, mask2, seed2, pal_bgr2, smooth_sigma=0.5)
+        self.assertIn(int(L2[9, 9]), (0, 1), f"Sharp 2-color edge should pick black/yellow, not olive (2), got {L2[9, 9]}")
+
+    def test_phase37_short_leg_ll_kink_coalesce_after_deloop(self) -> None:
+        import math
+        from . import global_optimizer as GO
+
+        S = 4.0
+        ang = math.radians(6.0)
+        p0 = np.array([0.0, 0.0])
+        p1 = np.array([6.0 * S, 0.0])
+        p2 = p1 + np.array([1.3 * S * math.cos(ang), 1.3 * S * math.sin(ang)])
+        p3 = p2 + np.array([6.0 * S * math.cos(ang), 6.0 * S * math.sin(ang)])
+        c0 = np.array([p0, p0 + (p1 - p0) / 3.0, p0 + 2.0 * (p1 - p0) / 3.0, p1])
+        u_mid = (p2 - p1) / math.hypot(*(p2 - p1))
+        # Short 1.3*S micro-cubic with backward handles: _deloop_short_cubics flattens it to L -> 6 deg LL kink
+        c1 = np.array([p1, p1 - 0.3 * S * u_mid, p2 + 0.3 * S * u_mid, p2])
+        c2 = np.array([p2, p2 + (p3 - p2) / 3.0, p2 + 2.0 * (p3 - p2) / 3.0, p3])
+
+        out = GO.polish_chain_g1_and_coalesce([c0, c1, c2], S=S, closed=False, err=0.95)
+        # No short-leg 1..15 deg L-L kinks may survive
+        for k in range(len(out) - 1):
+            s_a, s_b = out[k], out[k + 1]
+            t1 = GO._unit(s_a[3] - s_a[2])
+            t2 = GO._unit(s_b[1] - s_b[0])
+            join_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(t1 @ t2)))))
+            if GO._is_straight_cubic(s_a, S=S) and GO._is_straight_cubic(s_b, S=S):
+                self.assertFalse(1.0 < join_deg < 15.0, f"Residual LL kink ({join_deg:.2f} deg) after Pass B3a")
+            else:
+                self.assertLess(join_deg, 1.0, f"Expected G1 smooth join (<1 deg), got {join_deg:.2f} deg")
+
+    def test_phase37_svg_emit_promotes_clean_circular_and_elliptical_arcs_color(self) -> None:
+        import math
+        from . import svg_emit as SE
+
+        S = 4.0
+        # 1. Circular arc (tan_err = 0.012 < 0.016, radial error between 0.09*S and 0.12*S)
+        R = 40.0 * S
+        th = math.radians(90.0)
+        p0a = np.array([R, 0.0])
+        p3a = np.array([R * math.cos(th), R * math.sin(th)])
+        k_c = (4.0 / 3.0) * math.tan(0.25 * th) * R
+        t0a = np.array([-math.sin(0.012), math.cos(0.012)])
+        t1a = np.array([math.sin(th - 0.012), -math.cos(th - 0.012)])
+        c_circ = np.array([p0a, p0a + 1.15 * k_c * t0a, p3a + 0.85 * k_c * t1a, p3a])
+        cmd_c_strict, _ = SE.seg_rel(c_circ, S=S, ox=0.0, oy=0.0, cur=(0, 0), arc_tol=0.089)
+        cmd_c, _ = SE.seg_rel(c_circ, S=S, ox=0.0, oy=0.0, cur=(0, 0), arc_tol=0.12)
+        self.assertFalse(cmd_c_strict.startswith("a"), f"Expected old 0.09*S cap to reject arc, got {cmd_c_strict}")
+        self.assertTrue(cmd_c.startswith("a"), f"Expected circular 'a' emission at S=4 with c_arc_lim=0.125*S, got {cmd_c}")
+
+        # 2. Rotated elliptical arc with G1-safe tangents (cos > 0.9997) and radial error in (0.065*S, 0.095*S)
+        phi = math.radians(30.0)
+        rx, ry = 30.0 * S, 14.0 * S
+        def _rot(vx, vy):
+            return np.array([math.cos(phi) * vx - math.sin(phi) * vy, math.sin(phi) * vx + math.cos(phi) * vy])
+        a1 = math.radians(60.0)
+        p0e = _rot(rx, 0.0)
+        p3e = _rot(rx * math.cos(a1), ry * math.sin(a1))
+        t0e = _rot(0.0, ry); t0eu = t0e / math.hypot(*t0e)
+        t1e = _rot(rx * math.sin(a1), -ry * math.cos(a1)); t1eu = t1e / math.hypot(*t1e)
+        dth_err = 0.015
+        t0ep = np.array([math.cos(dth_err) * t0eu[0] - math.sin(dth_err) * t0eu[1], math.sin(dth_err) * t0eu[0] + math.cos(dth_err) * t0eu[1]])
+        t1ep = np.array([math.cos(-dth_err) * t1eu[0] - math.sin(-dth_err) * t1eu[1], math.sin(-dth_err) * t1eu[0] + math.cos(-dth_err) * t1eu[1]])
+        det_p = t0ep[0] * (-t1ep[1]) - t0ep[1] * (-t1ep[0])
+        dp = p3e - p0e
+        s_p = (dp[0] * (-t1ep[1]) - dp[1] * (-t1ep[0])) / det_p
+        q1p = p0e + s_p * t0ep
+        w_con = math.cos(0.5 * a1)
+        f_c = (4.0 / 3.0) * (w_con / (1.0 + w_con))
+        c_ell = np.array([p0e, p0e + 1.025 * f_c * (q1p - p0e), p3e + 0.985 * f_c * (q1p - p3e), p3e])
+        cmd_e_strict, _ = SE.seg_rel(c_ell, S=S, ox=0.0, oy=0.0, cur=(0, 0), arc_tol=0.064)
+        cmd_e, _ = SE.seg_rel(c_ell, S=S, ox=0.0, oy=0.0, cur=(0, 0), arc_tol=0.12)
+        self.assertFalse(cmd_e_strict.startswith("a"), f"Expected old 0.065*S cap to reject ellipse, got {cmd_e_strict}")
+        self.assertTrue(cmd_e.startswith("a"), f"Expected elliptical 'a' emission at S=4 with el_lim=0.095*S, got {cmd_e}")
+
+        # 3. Monochrome path (S=1.0) leaves rotated elliptical promotion disabled and obeys arc_tol=0.12 cap
+        cmd_m, _ = SE.seg_rel(c_ell / S, S=1.0, ox=0.0, oy=0.0, cur=(0, 0), arc_tol=0.12)
+        self.assertFalse(cmd_m.startswith("a"), f"Expected monochrome S=1.0 to keep S<=1.5 behavior without rotated ellipse 'a', got {cmd_m}")
+
+    def test_phase38_scan_locked_straight_runs_rejects_gentle_arc_plateau_keeps_box_wall(self) -> None:
+        import math
+        from . import curve_solver as CS
+
+        S = 4.0
+        # 1. Gentle circular arc (R = 70*S, span = 36 deg, ~44px) must NOT lock a flat interior chord
+        R = 70.0 * S
+        n_arc = max(12, int(round((R * math.radians(36.0)) / 2.0)) + 1)
+        th = np.linspace(-math.radians(18.0), math.radians(18.0), n_arc)
+        Q_arc = np.stack([R * np.cos(th), R * np.sin(th)], axis=1)
+        runs_arc = CS._scan_locked_straight_runs(Q_arc, S=S, closed_loop=False)
+        self.assertEqual(runs_arc, [], f"Gentle smooth arc should not produce locked flat runs, got {runs_arc}")
+
+        # 2. Genuine 20*S straight wall flanked by tight 3*S-radius 90deg corners MUST still lock
+        r_c = 3.0 * S
+        th_l = np.linspace(math.pi, math.pi / 2.0, 10, endpoint=False)
+        c_l = np.stack([-10.0 * S + r_c * np.cos(th_l), -r_c + r_c * np.sin(th_l)], axis=1)
+        xs_w = np.linspace(-10.0 * S, 10.0 * S, int(round(20.0 * S / 2.0)) + 1)
+        wall = np.stack([xs_w, np.zeros_like(xs_w)], axis=1)
+        th_r = np.linspace(math.pi / 2.0, 0.0, 10)[1:]
+        c_r = np.stack([10.0 * S + r_c * np.cos(th_r), -r_c + r_c * np.sin(th_r)], axis=1)
+        Q_wall = np.vstack([c_l, wall, c_r])
+        runs_wall = CS._scan_locked_straight_runs(Q_wall, S=S, closed_loop=False)
+        self.assertEqual(len(runs_wall), 1, f"Expected 1 locked straight wall between tight corners, got {runs_wall}")
+
 
 if __name__ == "__main__":
     unittest.main()

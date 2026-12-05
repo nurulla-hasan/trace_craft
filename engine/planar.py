@@ -355,13 +355,18 @@ def fit_chain(pts, err=0.6, smooth=14, step=2.0, corner_deg=54.0, win=3, max_dev
             md_q = min(max_dev, 1.35) if max_dev is not None else 1.35
             err_q = max(err, 1.18) if m_q >= 14 else err
         else:
-            # Keep interior boundaries crisp so subtle sharp corners & narrow features never melt
-            sm_q = min(smooth, 12) if (smooth > 0 and m_q >= 12) else smooth
-            md_q = min(max_dev, 0.85) if max_dev is not None else 0.85
-            err_q = err
+            # Interior color boundaries (`S >= 2.0`): tame 0.2px AI ripples while preserving corners
+            if S >= 2.0:
+                sm_q = min(22, max(min(smooth, 18), int(m_q * 0.75))) if (smooth > 0 and m_q >= 14) else min(smooth, 12)
+                md_q = min(max_dev, 1.10) if max_dev is not None else 1.10
+                err_q = max(err, 1.08) if m_q >= 18 else err
+            else:
+                sm_q = min(smooth, 12) if (smooth > 0 and m_q >= 12) else smooth
+                md_q = min(max_dev, 0.85) if max_dev is not None else 0.85
+                err_q = err
         if mdl_solver and m_q >= 14:
-            fw = 0.16 if fair else 0.08
-            mns = 0.36 if fair else 0.24
+            fw = 0.16 if fair else (0.13 if S >= 2.0 else 0.08)
+            mns = 0.36 if fair else (0.30 if S >= 2.0 else 0.24)
             segs += CS.fit_span_locking_straight_runs(
                 Q, sm_q, md_q, err_q, S=S, lt_eff=lt_eff, at_eff=at_eff,
                 fair_weight=fw, max_node_shift=mns, closed_loop=False,
@@ -458,13 +463,17 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                     sm_c = min(sm_eff, 4)
                     md_c = md_fit
                     err_c = err_fit
+                elif use_fair and S >= 2.0:
+                    sm_c = min(22, max(min(sm_eff, 18), int(n * 0.75))) if (n >= 14 and sm_eff > 0) else min(sm_eff, 14)
+                    md_c = min(md_fit, 1.10) if md_fit is not None else 1.10
+                    err_c = max(err_fit, 1.08) if n >= 18 else err_fit
                 else:
                     sm_c = min(sm_eff, 14) if (use_fair and n >= 12 and sm_eff > 0) else sm_eff
                     md_c = min(md_fit, 0.90) if md_fit is not None else 0.90
                     err_c = err_fit
                 Pr_raw = np.roll(P, -s, axis=0)
-                fw = 0.16 if (use_fair and fair) else (0.04 if thin_stroke else 0.08)
-                mns = 0.36 if (use_fair and fair) else (0.14 if thin_stroke else 0.24)
+                fw = 0.16 if (use_fair and fair) else (0.04 if thin_stroke else (0.13 if (use_fair and S >= 2.0) else 0.08))
+                mns = 0.36 if (use_fair and fair) else (0.14 if thin_stroke else (0.30 if (use_fair and S >= 2.0) else 0.24))
                 if use_fair and n >= 14:
                     out = CS.fit_span_locking_straight_runs(
                         Pr_raw, sm_c, md_c, err_c, S=S, lt_eff=lt_eff, at_eff=at_eff,
@@ -507,13 +516,17 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                         sm_c = min(sm_eff, 4)
                         md_c = md_fit
                         err_c = err_fit
+                    elif use_fair and S >= 2.0:
+                        sm_c = min(22, max(min(sm_eff, 18), int(m * 0.75))) if (m >= 14 and sm_eff > 0) else min(sm_eff, 14)
+                        md_c = min(md_fit, 1.10) if md_fit is not None else 1.10
+                        err_c = max(err_fit, 1.08) if m >= 18 else err_fit
                     else:
                         sm_c = min(sm_eff, 14) if (use_fair and m >= 12 and sm_eff > 0) else sm_eff
                         md_c = min(md_fit, 0.90) if md_fit is not None else 0.90
                         err_c = err_fit
                     if use_fair and m >= 14:
-                        fw = 0.16 if fair else 0.08
-                        mns = 0.36 if fair else 0.24
+                        fw = 0.16 if fair else (0.13 if S >= 2.0 else 0.08)
+                        mns = 0.36 if fair else (0.30 if S >= 2.0 else 0.24)
                         out += CS.fit_span_locking_straight_runs(
                             Q_raw, sm_c, md_c, err_c, S=S, lt_eff=lt_eff, at_eff=at_eff,
                             fair_weight=fw, max_node_shift=mns, closed_loop=False,
@@ -525,8 +538,8 @@ def fit_loop(pts, err, smooth, max_dev=None, fair=False, S=4, mdl_solver=False, 
                         k_t = min(3, len(Q) - 1)
                         ta = BF._unit(Q[k_t] - Q[0]); tb = BF._unit(Q[-1 - k_t] - Q[-1])
                         if len(Q) >= 8:
-                            fw = 0.16 if (use_fair and fair) else (0.04 if thin_stroke else 0.08)
-                            mns = 0.36 if (use_fair and fair) else (0.14 if thin_stroke else 0.24)
+                            fw = 0.16 if (use_fair and fair) else (0.04 if thin_stroke else (0.13 if (use_fair and S >= 2.0) else 0.08))
+                            mns = 0.36 if (use_fair and fair) else (0.14 if thin_stroke else (0.30 if (use_fair and S >= 2.0) else 0.24))
                             out += CS.solve_smooth_span(Q, ta, tb, err=err_c, S=S, allow_arcs=True, line_tol=max(lt_eff, 0.18), arc_tol=max(at_eff, 0.20), polish_g2=True, fair_weight=fw, max_node_shift=mns)
                         else:
                             out += BF.fit_cubic(Q, ta, tb, err_c)
@@ -617,7 +630,8 @@ def planar_group(L, pal_rgb, ox=0.0, oy=0.0, S=4, err=0.6, smooth=14, min_area=1
             if pr is not None:
                 if raw_crop is not None and den is not None:
                     pr = dehallucinate_rect_radius_1x(pr, L, pal_rgb, raw_crop, pad=pad, S=S)
-                prims[ci] = pr
+                if pr is not None:
+                    prims[ci] = pr
     if subpixel and den is not None:
         saved_prim_pts = {ci: chains[ci]['pts'].copy() for ci in prims}
         smooth_parallel_ribbon_chains(chains, L, S=S, max_shift=0.14)

@@ -116,7 +116,7 @@ def seg_rel(c, S, ox, oy, cur, line_tol=None, arc_tol=None, quad_tol=None):
             r = math.hypot(p0x - cx, p0y - cy)
             if 0.5 * S < r < 400.0 * S:
                 arc_err = max(abs(math.hypot(px - cx, py - cy) - r) for px, py in pts)
-                c_arc_lim = arc_tol * S if S <= 1.5 else min(arc_tol, 0.09) * S
+                c_arc_lim = arc_tol * S if S <= 1.5 else min(arc_tol, 0.125) * S
                 if arc_err < c_arc_lim:
                     # Verify endpoint tangents match the circular arc within ~0.9 deg (S>1.5) or ~2.5 deg (S<=1.5)
                     t0x = p1x - p0x; t0y = p1y - p0y
@@ -316,7 +316,7 @@ def seg_rel(c, S, ox, oy, cur, line_tol=None, arc_tol=None, quad_tol=None):
                                 xm_l = rx_q * math.cos(th_mid); ym_l = ry_q * math.sin(th_mid)
                                 xm_q = cr_e * xm_l - sr_e * ym_l + cx_q
                                 ym_q = sr_e * xm_l + cr_e * ym_l + cy_q
-                                el_lim = min(arc_tol, 0.065) * S
+                                el_lim = min(arc_tol, 0.095) * S
                                 if math.hypot(xm_q - mx_c, ym_q - my_c) < el_lim:
                                     sgn_t = 1.0 if dth >= 0.0 else -1.0
                                     def _el_tan(th):

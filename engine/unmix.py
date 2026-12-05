@@ -174,6 +174,52 @@ def unmix_edges(den, mask, seed_lbl, pal_bgr, smooth_sigma=0.65, max_pair_dist=2
                 rescued = np.where(best_dir_lbl >= 0, best_dir_lbl, np.where(best_aa_lbl >= 0, best_aa_lbl, la_b))
                 L[by, bx] = rescued
 
+            # Phase 36: Local non-collinear 3-way gap rescue for narrow gaps whose chord
+            # [A, B] passes near a 3rd adjacent region C (e.g., eye-cheek body gap on spider).
+            res_g = ((ip_u - pal_f[L[ys_u, xs_u]]) ** 2).sum(axis=1)
+            gap_bad = res_g > np.float32(70.0 ** 2)
+            if gap_bad.any():
+                gy = ys_u[gap_bad]
+                gx = xs_u[gap_bad]
+                ip_g = ip_u[gap_bad]
+                la_g = L[gy, gx]
+                res_g_bad = res_g[gap_bad]
+                D_gap = {}
+                for k in range(K):
+                    seed_k = clean_seed == k
+                    if seed_k.any():
+                        D_gap[k] = _edt(~seed_k)[gy, gx]
+                best_gap_k = np.full(len(gy), -1, dtype=np.int32)
+                best_gap_d2 = np.minimum(res_g_bad * np.float32(0.38), np.float32(62.0 ** 2))
+                for k, dk in D_gap.items():
+                    idx_n = np.where((dk <= 6.0) & (la_g != k))[0]
+                    if not len(idx_n):
+                        continue
+                    d2_k = ((ip_g[idx_n] - pal_f[k]) ** 2).sum(axis=1)
+                    hit = d2_k < best_gap_d2[idx_n]
+                    if hit.any():
+                        upd = idx_n[hit]
+                        best_gap_k[upd] = k
+                        best_gap_d2[upd] = d2_k[hit]
+                ok = best_gap_k >= 0
+                if ok.any():
+                    idx_hit = np.where(ok)[0]
+                    for m, dm in D_gap.items():
+                        cand_p = idx_hit[(la_g[idx_hit] != m) & (best_gap_k[idx_hit] != m) & (dm[idx_hit] <= 6.0)]
+                        if not len(cand_p):
+                            continue
+                        a_col = pal_f[la_g[cand_p]]
+                        v_am = pal_f[m][None, :] - a_col
+                        vv_am = (v_am * v_am).sum(axis=1) + np.float32(1e-6)
+                        ip_c = ip_g[cand_p]
+                        al_am = np.clip(((ip_c - a_col) * v_am).sum(axis=1) / vv_am, 0.0, 1.0)
+                        perp2 = ((ip_c - (a_col + al_am[:, None] * v_am)) ** 2).sum(axis=1)
+                        blocked = (al_am > 0.08) & (al_am < 0.92) & (perp2 < np.float32(16.0 ** 2))
+                        if blocked.any():
+                            ok[cand_p[blocked]] = False
+                    if ok.any():
+                        L[gy[ok], gx[ok]] = best_gap_k[ok]
+
         # Dark-outline pinch rescue: keep thin dark-ink gaps between non-ink fills on the dark outline
         pal_f_dk = pal_bgr.astype(np.float32)
         PY_dk = 0.114 * pal_f_dk[:, 0] + 0.587 * pal_f_dk[:, 1] + 0.299 * pal_f_dk[:, 2]

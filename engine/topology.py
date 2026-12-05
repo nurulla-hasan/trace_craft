@@ -1009,7 +1009,9 @@ def align_cocircular_tjunctions(
             continue
         loop_vs = []
         pts_chunks = []
+        body_chunks = []
         per_tot = 0.0
+        m_trim = max(1, int(round(2.0 * S)))
         for ci, rev in loop:
             arr = np.asarray(chains[ci]['pts'], dtype=np.float64)
             ori = arr[::-1] if rev else arr
@@ -1018,6 +1020,8 @@ def align_cocircular_tjunctions(
                 break
             per_tot += float(np.hypot(*np.diff(ori, axis=0).T).sum())
             pts_chunks.append(ori[:-1])
+            if len(ori) > 2 * m_trim + 2:
+                body_chunks.append(ori[m_trim:-m_trim])
             loop_vs.append(chains[ci]['v'][-1] if rev else chains[ci]['v'][0])
         if per_tot < 36.0 * S or not pts_chunks:
             continue
@@ -1027,13 +1031,24 @@ def align_cocircular_tjunctions(
         P_loop = np.vstack(pts_chunks)
         if len(P_loop) < 20:
             continue
-        cx, cy, R = _fit_circle_geom(P_loop)
+        P_body = np.vstack(body_chunks) if body_chunks else P_loop
+        P_fit = P_body if len(P_body) >= 24 else P_loop
+        cx, cy, R = _fit_circle_geom(P_fit)
         if not (6.0 * S <= R <= 180.0 * S):
             continue
         cen = np.array([cx, cy], dtype=np.float64)
         rad_vecs = P_loop - cen
-        errs = np.abs(np.hypot(rad_vecs[:, 0], rad_vecs[:, 1]) - R)
-        if float(np.percentile(errs, 95)) > 0.20 * S or float(errs.max()) > 0.45 * S:
+        all_errs = np.abs(np.hypot(rad_vecs[:, 0], rad_vecs[:, 1]) - R)
+        body_vecs = P_body - cen
+        body_errs = np.abs(np.hypot(body_vecs[:, 0], body_vecs[:, 1]) - R) if len(P_body) >= 24 else all_errs
+        body_p95 = float(np.percentile(body_errs, 95))
+        if (
+            body_p95 > 0.28 * S
+            or float(body_errs.max()) > 0.48 * S
+            or body_p95 > 0.012 * R
+            or float(np.percentile(all_errs, 95)) > 0.34 * S
+            or float(all_errs.max()) > 0.85 * S
+        ):
             continue
 
         # Monotonic angular progression around center totaling 2*pi
@@ -1085,15 +1100,86 @@ def align_cocircular_tjunctions(
                 shift_ok = False
                 break
             p_proj = cen + R * (dv / dn)
-            if float(np.hypot(*(p_proj - pv))) > 0.45 * S:
+            if float(np.hypot(*(p_proj - pv))) > 0.85 * S:
                 shift_ok = False
                 break
             v_new[v_id] = p_proj
         if not shift_ok:
             continue
 
-        # Apply exact watertight vertex projection to every chain incident to `v_new`
+        # Extrapolate hooked radial spokes out along their true body curve onto the fitted circle
         loop_set = set(c_ids)
+        unhooked_spokes: dict[tuple[int, bool], tuple[np.ndarray, int]] = {}
+        n_v = len(loop_vs)
+        i1_u = max(2, int(round(2.5 * S)))
+        min_ang_clr = 1.5 * S / max(R, 1e-6)
+        for idx_v, v_id in enumerate(loop_vs):
+            spokes = [(ci_i, at_e) for ci_i, at_e in v_inc.get(v_id, ()) if ci_i not in loop_set]
+            if len(spokes) != 1:
+                continue
+            ci_sp, sp_at_end = spokes[0]
+            pts_sp = np.asarray(chains[ci_sp]['pts'], dtype=np.float64)
+            if len(pts_sp) < max(12, int(round(8.0 * S))):
+                continue
+            ori_sp = pts_sp[::-1] if sp_at_end else pts_sp
+            i_fit = min(len(ori_sp) - 1, int(round(6.5 * S)))
+            i2_u = min(len(ori_sp) - 1, int(round(8.5 * S)))
+            if i_fit <= i1_u + 1 or i2_u <= i1_u:
+                continue
+            v_tip = ori_sp[i1_u] - ori_sp[0]
+            v_body = ori_sp[i2_u] - ori_sp[i1_u]
+            nt = float(np.hypot(v_tip[0], v_tip[1]))
+            nb = float(np.hypot(v_body[0], v_body[1]))
+            if nt < 1e-6 or nb < 1e-6:
+                continue
+            orig_ang = math.degrees(math.acos(max(-1.0, min(1.0, float((v_tip @ v_body) / (nt * nb))))))
+            if orig_ang < 18.0:
+                continue
+            body_seg = ori_sp[i1_u : i_fit + 1]
+            body_c = body_seg - body_seg.mean(axis=0)
+            _, _, vh = np.linalg.svd(body_c, full_matrices=False)
+            u_in = vh[0]
+            if float(u_in @ v_body) < 0.0:
+                u_in = -u_in
+            d_out = -u_in
+            p_anc = ori_sp[i1_u]
+            oc = p_anc - cen
+            b_q = float(oc @ d_out)
+            c_q = float(oc @ oc) - R * R
+            disc = b_q * b_q - c_q
+            if disc < 0.0:
+                continue
+            sq_d = math.sqrt(disc)
+            t_cands = [t_r for t_r in (-b_q - sq_d, -b_q + sq_d) if t_r > 0.0]
+            if not t_cands:
+                continue
+            t_hit = min(t_cands)
+            if not (0.0 < t_hit <= 4.5 * S):
+                continue
+            p_hit = p_anc + t_hit * d_out
+            if float(np.hypot(*(p_hit - v_new[v_id]))) > 2.8 * S:
+                continue
+            v_prev = loop_vs[(idx_v - 1) % n_v]
+            v_next = loop_vs[(idx_v + 1) % n_v]
+            a_prev = math.atan2(float(v_new[v_prev][1] - cy), float(v_new[v_prev][0] - cx))
+            a_next = math.atan2(float(v_new[v_next][1] - cy), float(v_new[v_next][0] - cx))
+            a_hit = math.atan2(float(p_hit[1] - cy), float(p_hit[0] - cx))
+            d_prev = (sgn_loop * (a_hit - a_prev)) % (2.0 * math.pi)
+            d_next = (sgn_loop * (a_next - a_hit)) % (2.0 * math.pi)
+            d_span = (sgn_loop * (a_next - a_prev)) % (2.0 * math.pi)
+            if d_prev <= min_ang_clr or d_next <= min_ang_clr or abs(d_prev + d_next - d_span) > 1e-3:
+                continue
+            v_new_tip = p_anc - p_hit
+            nnt = float(np.hypot(v_new_tip[0], v_new_tip[1]))
+            if nnt < 1e-6:
+                continue
+            new_ang = math.degrees(math.acos(max(-1.0, min(1.0, float((v_new_tip @ v_body) / (nnt * nb))))))
+            if new_ang >= 0.65 * orig_ang:
+                continue
+            v_new[v_id] = p_hit
+            unhooked_spokes[(ci_sp, sp_at_end)] = (p_hit, i1_u)
+
+        # Apply exact watertight vertex projection to every chain incident to `v_new`
         for v_id, p_proj in v_new.items():
             pinned_v.add(v_id)
             old_pt = v_pos[v_id]
@@ -1101,18 +1187,31 @@ def align_cocircular_tjunctions(
             v_pos[v_id] = p_proj
             for ci_i, at_end in v_inc.get(v_id, ()):
                 pts_i = np.asarray(chains[ci_i]['pts'], dtype=np.float64).copy()
-                if at_end:
-                    pts_i[-1] = p_proj
-                    if ci_i not in loop_set and len(pts_i) >= 4:
-                        for w_idx, w_val in ((2, 0.55), (3, 0.25)):
-                            if len(pts_i) > w_idx:
-                                pts_i[-w_idx] += w_val * delta
+                uh = unhooked_spokes.get((ci_i, at_end))
+                if uh is not None:
+                    p_hit, i1_uh = uh
+                    if at_end:
+                        p_anc_u = pts_i[-(i1_uh + 1)].copy()
+                        for j in range(i1_uh):
+                            t_j = j / float(i1_uh)
+                            pts_i[-(j + 1)] = (1.0 - t_j) * p_hit + t_j * p_anc_u
+                    else:
+                        p_anc_u = pts_i[i1_uh].copy()
+                        for j in range(i1_uh):
+                            t_j = j / float(i1_uh)
+                            pts_i[j] = (1.0 - t_j) * p_hit + t_j * p_anc_u
                 else:
-                    pts_i[0] = p_proj
-                    if ci_i not in loop_set and len(pts_i) >= 4:
-                        for w_idx, w_val in ((1, 0.55), (2, 0.25)):
-                            if len(pts_i) > w_idx + 1:
-                                pts_i[w_idx] += w_val * delta
+                    k_taper = min(len(pts_i) // 2, max(3, int(round(3.0 * S)))) if ci_i not in loop_set else 0
+                    if at_end:
+                        pts_i[-1] = p_proj
+                        for j in range(1, k_taper):
+                            w = ((k_taper - j) / float(k_taper)) ** 2
+                            pts_i[-(j + 1)] += w * delta
+                    else:
+                        pts_i[0] = p_proj
+                        for j in range(1, k_taper):
+                            w = ((k_taper - j) / float(k_taper)) ** 2
+                            pts_i[j] += w * delta
                 chains[ci_i]['pts'] = pts_i
 
         # Build exact circular arc cubics for each chain on the loop

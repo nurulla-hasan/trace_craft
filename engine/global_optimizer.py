@@ -950,7 +950,7 @@ def _align_mild_g1(segs: list[np.ndarray], kinds: list[str] | None, closed: bool
         t1, t2 = v1 / n1, v2 / n2
         if not s1 and not s2:
             dot = float(t1 @ t2)
-            if 0.965 < dot < 0.999985:
+            if 0.951 < dot < 0.999985:
                 tm = _unit(t1 + t2)
                 new1 = c1[3] - n1 * tm
                 new2 = c2[0] + n2 * tm
@@ -958,13 +958,13 @@ def _align_mild_g1(segs: list[np.ndarray], kinds: list[str] | None, closed: bool
                 sh2 = 0.375 * float(np.hypot(*(new2 - c2[1])))
                 chL1 = float(np.hypot(*(c1[3] - c1[0])))
                 chL2 = float(np.hypot(*(c2[3] - c2[0])))
-                if sh1 <= 0.105 * S and sh2 <= 0.105 * S and n1 <= 0.95 * max(chL1, 1e-6) and n2 <= 0.95 * max(chL2, 1e-6):
+                if sh1 <= 0.125 * S and sh2 <= 0.125 * S and n1 <= 0.95 * max(chL1, 1e-6) and n2 <= 0.95 * max(chL2, 1e-6):
                     c1[2] = new1
                     c2[1] = new2
         elif s1 and not s2:
             u_l = _unit(c1[3] - c1[0])
             dot = float(u_l @ t2)
-            if 0.965 <= dot < 0.999985 and float((c2[3] - c2[0]) @ u_l) > 0.0:
+            if 0.951 <= dot < 0.999985 and float((c2[3] - c2[0]) @ u_l) > 0.0:
                 n2_proj = n2 * dot
                 new2 = c2[0] + n2_proj * u_l
                 sh_lim = 0.24 * S if n2 <= 3.5 * S else 0.125 * S
@@ -973,7 +973,7 @@ def _align_mild_g1(segs: list[np.ndarray], kinds: list[str] | None, closed: bool
         elif s2 and not s1:
             u_l = _unit(c2[3] - c2[0])
             dot = float(t1 @ u_l)
-            if 0.965 <= dot < 0.999985 and float((c1[3] - c1[0]) @ u_l) > 0.0:
+            if 0.951 <= dot < 0.999985 and float((c1[3] - c1[0]) @ u_l) > 0.0:
                 n1_proj = n1 * dot
                 new1 = c1[3] - n1_proj * u_l
                 sh_lim = 0.24 * S if n1 <= 3.5 * S else 0.125 * S
@@ -1245,7 +1245,7 @@ def polish_chain_g1_and_coalesce(
         both_short = (L1 < 1.8 * S and L2 < 1.8 * S)
         t1_e = _unit(c1[3] - c1[2])
         t2_s = _unit(c2[1] - c2[0])
-        min_dot = 0.86 if both_short else (0.883 if min(L1, L2) < 1.35 * S else 0.966)
+        min_dot = 0.86 if both_short else (0.883 if min(L1, L2) < 1.55 * S else 0.940)
         if float(t1_e @ t2_s) < min_dot:
             return None
         t_s = _unit(c1[1] - c1[0])
@@ -1260,7 +1260,7 @@ def polish_chain_g1_and_coalesce(
         arc_l = float(np.hypot(*np.diff(pts17, axis=0).T).sum())
         if arc_l > (2.05 if both_short else 1.9) * chL:
             return None
-        err_b_pair = (0.145 * S) if both_short else ((0.125 * S) if min(L1, L2) < 1.5 * S else (0.095 * S))
+        err_b_pair = (0.16 * S) if both_short else ((0.14 * S) if min(L1, L2) < 1.65 * S else (0.115 * S))
         r1 = _cubic_curv_roughness(c1, S=S)
         r2 = _cubic_curv_roughness(c2, S=S)
 
@@ -1348,7 +1348,65 @@ def polish_chain_g1_and_coalesce(
 
     _deloop_short_cubics(cur, clamp_bulge=False)
 
-    # Pass B3: Smooth remaining 1..15 deg L-L kinks (legs >= 2*S) via G1-bisector cubics (<=0.06px max dev, 0.0 deg G1)
+    # Pass B3a: Collapse short-leg (<2.0*S) 1..15 deg L-L kinks (including ones flattened by _deloop_short_cubics)
+    def _try_coalesce_short_ll(ia: int, ib: int, seg_list: list[np.ndarray]) -> np.ndarray | None:
+        if _is_locked_hv_idx(ia, seg_list) or _is_locked_hv_idx(ib, seg_list):
+            return None
+        ca, cb = seg_list[ia], seg_list[ib]
+        if not (_is_straight_cubic(ca, S=S, tol=0.09) and _is_straight_cubic(cb, S=S, tol=0.09)):
+            return None
+        La = float(np.hypot(*(ca[3] - ca[0])))
+        Lb = float(np.hypot(*(cb[3] - cb[0])))
+        if min(La, Lb) >= 2.0 * S or max(La, Lb) > 22.0 * S or min(La, Lb) < 1e-4:
+            return None
+        dot_ab = float(_unit(ca[3] - ca[0]) @ _unit(cb[3] - cb[0]))
+        if not (0.965 <= dot_ab <= 0.99985):
+            return None
+        p0, pm, p2 = ca[0], ca[3], cb[3]
+        ch = p2 - p0
+        chL = float(np.hypot(ch[0], ch[1]))
+        if chL < 1e-6:
+            return None
+        u_ch = ch / chL
+        nn_ch = np.array([-u_ch[1], u_ch[0]], dtype=np.float64)
+        h_mid = abs(float((pm - p0) @ nn_ch))
+        if h_mid <= 0.10 * S:
+            return np.array([p0, p0 + ch / 3.0, p0 + 2.0 * ch / 3.0, p2], dtype=np.float64)
+        if 0.5 * h_mid <= 0.14 * S:
+            return np.array([p0, (p0 + 2.0 * pm) / 3.0, (p2 + 2.0 * pm) / 3.0, p2], dtype=np.float64)
+        return None
+
+    for _ in range(2):
+        if len(cur) < 2 or (closed and len(cur) <= 3):
+            break
+        nxt_b3a: list[np.ndarray] = []
+        changed_b3a = False
+        k_a = 0
+        nc_a = len(cur)
+        while k_a < nc_a:
+            if k_a == nc_a - 1 or (closed and nc_a - int(changed_b3a) <= 3):
+                nxt_b3a.append(cur[k_a])
+                k_a += 1
+                continue
+            c_ll = _try_coalesce_short_ll(k_a, k_a + 1, cur)
+            if c_ll is not None:
+                nxt_b3a.append(c_ll)
+                k_a += 2
+                changed_b3a = True
+                continue
+            nxt_b3a.append(cur[k_a])
+            k_a += 1
+        if closed and len(nxt_b3a) >= 4:
+            c_wrap_ll = _try_coalesce_short_ll(len(nxt_b3a) - 1, 0, nxt_b3a)
+            if c_wrap_ll is not None:
+                nxt_b3a[-1] = c_wrap_ll
+                nxt_b3a.pop(0)
+                changed_b3a = True
+        cur = nxt_b3a
+        if not changed_b3a:
+            break
+
+    # Pass B3: Smooth remaining 1..15 deg L-L kinks (legs >= 1.2*S) via G1-bisector cubics (<=0.06px max dev, 0.0 deg G1)
     if len(cur) >= 2:
         n_b3 = len(cur)
         n_j_b3 = n_b3 if closed else (n_b3 - 1)
@@ -1359,7 +1417,7 @@ def polish_chain_g1_and_coalesce(
                 continue
             La = float(np.hypot(*(c_a[3] - c_a[0])))
             Lb = float(np.hypot(*(c_b[3] - c_b[0])))
-            if La < 2.0 * S or Lb < 2.0 * S:
+            if La < 1.2 * S or Lb < 1.2 * S:
                 continue
             ua = _unit(c_a[3] - c_a[0])
             ub = _unit(c_b[3] - c_b[0])
