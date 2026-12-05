@@ -160,6 +160,9 @@ def _match_consolidated_rep(
             if shares_dark_seam and max(chi, rch) >= 8.0 and (abs(float(li[0] - rl[0])) >= 4.0 or abs(chi - rch) >= 4.0):
                 continue
             if float(li[0]) >= 8.0 and chi >= 8.0 and float(rl[0]) >= 8.0 and rch >= 8.0:
+                dh_dk = abs((hi - rhue + 180.0) % 360.0 - 180.0)
+                if area_i >= 2000 and max(chi, rch) >= 14.0 and (abs(chi - rch) >= 4.5 or dh_dk >= 12.0):
+                    continue
                 if (
                     (not shares_dark_seam)
                     and area_i < 2000

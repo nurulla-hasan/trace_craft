@@ -3967,6 +3967,56 @@ class TestTraceCraftEngineV4(unittest.TestCase):
         _, pal_p = PAL.build_adaptive_palette(den_p, lab_p, fc_p, rc_p, is_ai=True, mask=mask_p)
         self.assertGreaterEqual(len(pal_p), 2, f"Thick #29161d fill collapsed into outline: {pal_p.tolist()}")
 
+    def test_phase27b_pale_glow_rejects_warm_jpeg_bay_under_span30(self) -> None:
+        from . import segment as SEG
+
+        # Narrow warm-tinted JPEG glow bay (D=35 < 46, raw_diff=35 < 36, span=26 in [20, 30)) touching bg
+        # Use saturated interior (diff >= 65) so med >= 65 triggers the pale-glow filter!
+        crop = np.full((64, 64, 3), 255, dtype=np.uint8)
+        crop[10:54, 10:54] = (10, 8, 18)        # dark outline
+        crop[14:46, 14:50] = (30, 80, 180)      # saturated fill so med >= 65
+        crop[51:54, 28:36] = (220, 234, 246)    # 3px-tall warm-tinted JPEG glow bay (span=26) touching bg at y=54
+        up = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_NEAREST)
+        _, _, mask, _ = SEG.upscale_and_mask(crop, S=4, pad=8, up_4x=up)
+        py4, px4 = (52 + 8) * 4, (32 + 8) * 4
+        self.assertFalse(bool(mask[py4, px4]), "Warm-tinted JPEG glow bay (span=26 < 30) falsely kept as foreground!")
+
+        # True warm-cream rim (D=40 < 46, raw_diff=35 < 36, span=38 >= 30) must remain foreground
+        crop2 = np.full((64, 64, 3), 255, dtype=np.uint8)
+        crop2[10:54, 10:54] = (10, 8, 18)
+        crop2[14:46, 14:50] = (30, 80, 180)
+        crop2[46:54, 24:40] = (215, 239, 253)   # warm cream rim (span=38) touching bg at y=54
+        up2 = cv2.resize(crop2, (256, 256), interpolation=cv2.INTER_NEAREST)
+        _, _, mask2, _ = SEG.upscale_and_mask(crop2, S=4, pad=8, up_4x=up2)
+        py4_c, px4_c = (48 + 8) * 4, (32 + 8) * 4
+        self.assertTrue(bool(mask2[py4_c, px4_c]), "True warm cream rim (span=38 >= 30) falsely masked out!")
+
+    def test_phase27b_dark_chromatic_ink_preserves_distinct_maroon_vs_plum(self) -> None:
+        from . import build_planar as BP
+
+        # Warm dark maroon #331416 (ch=17.1, hue=20.6) shares a seam only with #130709,
+        # not with cool dark plum #291419 (ch=12.0, hue=4.8), so it must NOT collapse into #291419,
+        # while 1-LSB near-duplicate #281419 (ch=11.0, hue=5.2) still unifies into #291419.
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">'
+            '<g id="icon-01">'
+            '<path fill="#130709" d="M0 0"/><path fill="#291419" d="M1 0"/>'
+            '<path fill="none" stroke="SEAM:#130709:#291419" stroke-width="2" d="M1 0 L2 0"/>'
+            '<path fill="none" stroke="SEAM:#130709:#331416" stroke-width="2" d="M2 0 L3 0"/>'
+            '</g>'
+            '<g id="icon-02"><path fill="#281419" d="M0 0"/><path fill="#331416" d="M1 0"/></g>'
+            '</svg>'
+        )
+        regions = [
+            ("#130709", 80000),
+            ("#291419", 25000),
+            ("#331416", 8000),
+            ("#281419", 6000),
+        ]
+        _, cmap = BP.consolidate_colors_lab(svg, regions, de_tol=BP.CLEAN["palette_de"])
+        self.assertEqual(cmap["#281419"], "#291419", f"Near-duplicate cool plum #281419 split: {cmap}")
+        self.assertEqual(cmap["#331416"], "#331416", f"Distinct warm maroon #331416 collapsed into cool plum: {cmap}")
+
 
 if __name__ == "__main__":
     unittest.main()
